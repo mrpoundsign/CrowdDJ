@@ -10,32 +10,38 @@ import (
 
 	"github.com/gempir/go-twitch-irc/v4"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
+	"github.com/mrpoundsign/CrowdDJ/internal/secrets"
 )
 
-// TwitchClient manages the live Twitch IRC connection.
+// TwitchClient manages the live Twitch IRC connection and OAuth manager.
 type TwitchClient struct {
 	mu        sync.Mutex
 	cfg       *config.Config
 	processor *CommandProcessor
+	oauthMgr  *OAuthManager
 	client    *twitch.Client
 	channel   string
 	running   bool
 	connected bool
 	statusFn  func(status string, connected bool)
 	onAction  func(result CommandResult)
-
-	// OAuth credentials if connected via Broadcaster/Bot mode
-	botUser string
-	oauthToken string
 }
 
-// NewTwitchClient creates a Twitch chat client.
+// NewTwitchClient creates a Twitch chat client with system keyring OAuth persistence.
 func NewTwitchClient(cfg *config.Config, proc *CommandProcessor, onAction func(result CommandResult)) *TwitchClient {
+	store := secrets.NewKeyringStore(secrets.ServiceName)
+	oauthMgr := NewOAuthManager(cfg.Twitch.ClientID, store)
 	return &TwitchClient{
 		cfg:       cfg,
 		processor: proc,
+		oauthMgr:  oauthMgr,
 		onAction:  onAction,
 	}
+}
+
+// OAuth returns the Twitch OAuthManager.
+func (t *TwitchClient) OAuth() *OAuthManager {
+	return t.oauthMgr
 }
 
 // SetStatusCallback registers a callback for UI connection status updates.
@@ -62,23 +68,17 @@ func (t *TwitchClient) IsConnected() bool {
 	return t.connected
 }
 
-// HasOAuth reports whether Broadcaster/Bot OAuth credentials are set.
+// HasOAuth reports whether OAuth credentials are stored in the OS keyring.
 func (t *TwitchClient) HasOAuth() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.oauthToken != ""
-}
-
-// SetOAuth sets the OAuth credentials.
-func (t *TwitchClient) SetOAuth(botUser, token string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.botUser = botUser
-	t.oauthToken = strings.TrimPrefix(token, "oauth:")
+	if t.oauthMgr == nil {
+		return false
+	}
+	return t.oauthMgr.HasToken()
 }
 
 // Connect starts listening to the specified channel.
-// If botUser and token are empty, connects in Anonymous (Read-Only) mode.
+// If OAuth tokens are stored in the system keyring, connects as the authenticated user;
+// otherwise connects in Anonymous (Read-Only) mode.
 func (t *TwitchClient) Connect(ctx context.Context, channel string) error {
 	t.Disconnect()
 
@@ -92,8 +92,14 @@ func (t *TwitchClient) Connect(ctx context.Context, channel string) error {
 	t.running = true
 
 	var client *twitch.Client
-	if t.oauthToken != "" && t.botUser != "" {
-		client = twitch.NewClient(t.botUser, "oauth:"+t.oauthToken)
+	tok, tokErr := t.oauthMgr.GetValidAccessToken(ctx)
+	_, login, _ := t.oauthMgr.StoredUser()
+	if login == "" {
+		login = t.cfg.Twitch.BotUser
+	}
+
+	if tokErr == nil && tok != "" && login != "" {
+		client = twitch.NewClient(login, "oauth:"+strings.TrimPrefix(tok, "oauth:"))
 	} else {
 		client = twitch.NewAnonymousClient()
 	}
@@ -101,8 +107,12 @@ func (t *TwitchClient) Connect(ctx context.Context, channel string) error {
 	t.mu.Unlock()
 
 	client.OnConnect(func() {
-		t.reportStatus(fmt.Sprintf("Connected to #%s", cleanChan), true)
-		log.Printf("[Twitch] Connected to #%s", cleanChan)
+		mode := "Read-Only IRC"
+		if t.HasOAuth() {
+			mode = "OAuth Authenticated"
+		}
+		t.reportStatus(fmt.Sprintf("Connected to #%s (%s)", cleanChan, mode), true)
+		log.Printf("[Twitch] Connected to #%s (%s)", cleanChan, mode)
 	})
 
 	client.OnPrivateMessage(func(message twitch.PrivateMessage) {
@@ -162,7 +172,7 @@ func (t *TwitchClient) SendMessage(msg string) error {
 	if !t.connected || t.client == nil {
 		return fmt.Errorf("twitch not connected")
 	}
-	if t.oauthToken == "" {
+	if !t.oauthMgr.HasToken() {
 		return fmt.Errorf("cannot send chat message: anonymous read-only mode active")
 	}
 	t.client.Say(t.channel, msg)

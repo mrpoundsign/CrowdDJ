@@ -132,11 +132,11 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	v.deviceAuthBtn.Importance = widget.HighImportance
 
 	v.disconnectBtn = widget.NewButtonWithIcon("Disconnect OAuth", theme.CancelIcon(), func() {
-		v.cfg.Twitch.AccessToken = ""
-		v.cfg.Twitch.RefreshToken = ""
 		v.cfg.Twitch.BotUser = ""
 		_ = v.cfg.Save()
-		v.twitchClient.SetOAuth("", "")
+		if v.twitchClient.OAuth() != nil {
+			_ = v.twitchClient.OAuth().ClearTokens()
+		}
 		v.twitchClient.Disconnect()
 		v.syncOAuthState()
 		v.twitchStatusLbl.SetText("⚪ Twitch: Disconnected")
@@ -160,11 +160,6 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	}
 
 	v.rewardHint = widget.NewLabelWithStyle("🔒 Channel Points song redemptions require Twitch OAuth.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
-
-	// If token already stored in config, populate twitchClient
-	if v.cfg.Twitch.AccessToken != "" {
-		v.twitchClient.SetOAuth(v.cfg.Twitch.BotUser, v.cfg.Twitch.AccessToken)
-	}
 
 	v.twitchClient.SetStatusCallback(func(status string, connected bool) {
 		fyne.Do(func() {
@@ -342,12 +337,15 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 	v.cfg.Twitch.ClientID = cID
 	_ = v.cfg.Save()
 
+	oauthMgr := v.twitchClient.OAuth()
+	oauthMgr.SetClientID(cID)
+
 	v.deviceAuthBtn.Disable()
 	v.twitchStatusLbl.SetText("Requesting Twitch device code...")
 
 	go func() {
 		reqCtx, reqCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		dResp, err := platform.RequestDeviceCode(reqCtx, cID, nil)
+		dResp, err := oauthMgr.RequestDeviceCode(reqCtx, nil)
 		reqCancel()
 
 		if err != nil {
@@ -403,10 +401,10 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 			modal = dialog.NewCustomWithoutButtons("Authorize CrowdDJ on Twitch", container.NewVBox(content, cancelBtn), v.window)
 			modal.Show()
 
-			// Background polling routine
+			// Background polling routine (saves tokens directly into OS Keyring)
 			go func() {
 				defer pollCancel()
-				tResp, pollErr := platform.PollToken(pollCtx, cID, dResp.DeviceCode, dResp.Interval)
+				_, pollErr := oauthMgr.PollToken(pollCtx, dResp.DeviceCode, dResp.Interval)
 				fyne.Do(func() {
 					if modal != nil {
 						modal.Hide()
@@ -419,13 +417,7 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 						return
 					}
 
-					// Fetch user details
-					userCtx, userCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer userCancel()
-					_, login, _, _ := platform.FetchAuthenticatedUser(userCtx, cID, tResp.AccessToken)
-
-					v.cfg.Twitch.AccessToken = tResp.AccessToken
-					v.cfg.Twitch.RefreshToken = tResp.RefreshToken
+					_, login, _ := oauthMgr.StoredUser()
 					v.cfg.Twitch.BotUser = login
 					if v.cfg.Twitch.Channel == "" && login != "" {
 						v.cfg.Twitch.Channel = login
@@ -433,11 +425,10 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 					}
 					_ = v.cfg.Save()
 
-					v.twitchClient.SetOAuth(login, tResp.AccessToken)
 					_ = v.twitchClient.Connect(context.Background(), v.cfg.Twitch.Channel)
 					v.syncOAuthState()
 
-					dialog.ShowInformation("Twitch Connected", fmt.Sprintf("Successfully connected as @%s!", login), v.window)
+					dialog.ShowInformation("Twitch Connected", fmt.Sprintf("Successfully authorized as @%s! Credentials saved to OS Keyring.", login), v.window)
 				})
 			}()
 		})
@@ -445,7 +436,7 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 }
 
 func (v *ConnectionsTabView) syncOAuthState() {
-	hasOAuth := v.twitchClient.HasOAuth() || v.cfg.Twitch.AccessToken != ""
+	hasOAuth := v.twitchClient.HasOAuth()
 
 	if v.chatReplyCheck != nil {
 		if hasOAuth {

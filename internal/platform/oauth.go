@@ -8,14 +8,26 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/mrpoundsign/CrowdDJ/internal/config"
+	"github.com/mrpoundsign/CrowdDJ/internal/secrets"
 )
 
 const (
 	TwitchDeviceEndpoint = "https://id.twitch.tv/oauth2/device"
 	TwitchTokenEndpoint  = "https://id.twitch.tv/oauth2/token"
 	TwitchUsersEndpoint  = "https://api.twitch.tv/helix/users"
+
+	SecretTwitchAccessToken  = "twitch_access_token"
+	SecretTwitchRefreshToken = "twitch_refresh_token"
+	SecretTwitchTokenExpiry  = "twitch_token_expiry"
+	SecretTwitchUserID       = "twitch_user_id"
+	SecretTwitchUserLogin    = "twitch_user_login"
+	SecretTwitchDisplayName  = "twitch_display_name"
 )
 
 // DefaultTwitchScopes for CrowdDJ song requests, chat replies, and channel points redemptions.
@@ -47,27 +59,144 @@ type TokenResponse struct {
 	Status       int      `json:"status,omitempty"`
 }
 
-// RequestDeviceCode initiates RFC 8628 device code flow.
-func RequestDeviceCode(ctx context.Context, clientID string, scopes []string) (*DeviceCodeResponse, error) {
+// OAuthManager manages Twitch Device Code flow, token refreshing, and OS keyring persistence.
+type OAuthManager struct {
+	mu             sync.RWMutex
+	clientID       string
+	deviceEndpoint string
+	tokenEndpoint  string
+	usersEndpoint  string
+	httpClient     *http.Client
+	store          secrets.Store
+}
+
+// NewOAuthManager creates a new OAuthManager backed by the OS keyring store.
+func NewOAuthManager(clientID string, store secrets.Store) *OAuthManager {
 	if clientID == "" {
-		return nil, errors.New("client ID cannot be empty")
+		clientID = config.DefaultTwitchClientID
 	}
+	if store == nil {
+		store = secrets.NewKeyringStore(secrets.ServiceName)
+	}
+	return &OAuthManager{
+		clientID:       clientID,
+		deviceEndpoint: TwitchDeviceEndpoint,
+		tokenEndpoint:  TwitchTokenEndpoint,
+		usersEndpoint:  TwitchUsersEndpoint,
+		httpClient:     &http.Client{Timeout: 15 * time.Second},
+		store:          store,
+	}
+}
+
+// SetClientID updates the Twitch Client ID.
+func (m *OAuthManager) SetClientID(clientID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if clientID != "" {
+		m.clientID = clientID
+	}
+}
+
+// ClientID returns the current Twitch Client ID.
+func (m *OAuthManager) ClientID() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.clientID
+}
+
+// HasToken reports whether an access token is present in the secret store.
+func (m *OAuthManager) HasToken() bool {
+	tok, err := m.store.Get(SecretTwitchAccessToken)
+	return err == nil && tok != ""
+}
+
+// StoredUser returns the cached user ID, login, and display name from the secret store.
+func (m *OAuthManager) StoredUser() (userID, login, displayName string) {
+	userID, _ = m.store.Get(SecretTwitchUserID)
+	login, _ = m.store.Get(SecretTwitchUserLogin)
+	displayName, _ = m.store.Get(SecretTwitchDisplayName)
+	return userID, login, displayName
+}
+
+// SaveTokens saves the access token, refresh token, and expiry timestamp into the secret store.
+func (m *OAuthManager) SaveTokens(tokens *TokenResponse) error {
+	if tokens == nil || tokens.AccessToken == "" {
+		return errors.New("empty tokens cannot be saved")
+	}
+	if err := m.store.Set(SecretTwitchAccessToken, tokens.AccessToken); err != nil {
+		return fmt.Errorf("save access token: %w", err)
+	}
+	if tokens.RefreshToken != "" {
+		if err := m.store.Set(SecretTwitchRefreshToken, tokens.RefreshToken); err != nil {
+			return fmt.Errorf("save refresh token: %w", err)
+		}
+	}
+	if tokens.ExpiresIn > 0 {
+		expiryUnix := time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix()
+		_ = m.store.Set(SecretTwitchTokenExpiry, strconv.FormatInt(expiryUnix, 10))
+	}
+	return nil
+}
+
+// ClearTokens removes all stored Twitch credentials from the OS keyring.
+func (m *OAuthManager) ClearTokens() error {
+	_ = m.store.Delete(SecretTwitchAccessToken)
+	_ = m.store.Delete(SecretTwitchRefreshToken)
+	_ = m.store.Delete(SecretTwitchTokenExpiry)
+	_ = m.store.Delete(SecretTwitchUserID)
+	_ = m.store.Delete(SecretTwitchUserLogin)
+	_ = m.store.Delete(SecretTwitchDisplayName)
+	return nil
+}
+
+// GetValidAccessToken returns a valid access token from the keyring, refreshing automatically if near expiry.
+func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) {
+	accessTok, err := m.store.Get(SecretTwitchAccessToken)
+	if err != nil || accessTok == "" {
+		return "", errors.New("no Twitch access token stored; OAuth authorization required")
+	}
+
+	expiryStr, err := m.store.Get(SecretTwitchTokenExpiry)
+	if err == nil && expiryStr != "" {
+		if expUnix, parseErr := strconv.ParseInt(expiryStr, 10, 64); parseErr == nil {
+			expiryTime := time.Unix(expUnix, 0)
+			if time.Until(expiryTime) < 60*time.Second {
+				refreshTok, rErr := m.store.Get(SecretTwitchRefreshToken)
+				if rErr == nil && refreshTok != "" {
+					if refreshed, refErr := m.RefreshToken(ctx, refreshTok); refErr == nil {
+						return refreshed.AccessToken, nil
+					}
+				}
+			}
+		}
+	}
+
+	return accessTok, nil
+}
+
+// RequestDeviceCode initiates RFC 8628 device code flow.
+func (m *OAuthManager) RequestDeviceCode(ctx context.Context, scopes []string) (*DeviceCodeResponse, error) {
+	m.mu.RLock()
+	cID := m.clientID
+	endpoint := m.deviceEndpoint
+	client := m.httpClient
+	m.mu.RUnlock()
+
 	if len(scopes) == 0 {
 		scopes = DefaultTwitchScopes
 	}
 
 	data := url.Values{
-		"client_id": {clientID},
+		"client_id": {cID},
 		"scopes":    {strings.Join(scopes, " ")},
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", TwitchDeviceEndpoint, strings.NewReader(data.Encode()))
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request device code: %w", err)
@@ -92,15 +221,20 @@ func RequestDeviceCode(ctx context.Context, clientID string, scopes []string) (*
 	return &dResp, nil
 }
 
-// PollToken continuously polls Twitch's token endpoint until the user authorizes or context expires.
-func PollToken(ctx context.Context, clientID, deviceCode string, interval int) (*TokenResponse, error) {
+// PollToken continuously polls Twitch's token endpoint until the user authorizes or context expires,
+// and saves the resulting tokens into the OS keyring.
+func (m *OAuthManager) PollToken(ctx context.Context, deviceCode string, interval int) (*TokenResponse, error) {
+	m.mu.RLock()
+	cID := m.clientID
+	endpoint := m.tokenEndpoint
+	client := m.httpClient
+	m.mu.RUnlock()
+
 	if interval < 1 {
 		interval = 5
 	}
 	ticker := time.NewTicker(time.Duration(interval) * time.Second)
 	defer ticker.Stop()
-
-	client := &http.Client{Timeout: 10 * time.Second}
 
 	for {
 		select {
@@ -108,13 +242,13 @@ func PollToken(ctx context.Context, clientID, deviceCode string, interval int) (
 			return nil, ctx.Err()
 		case <-ticker.C:
 			data := url.Values{
-				"client_id":   {clientID},
+				"client_id":   {cID},
 				"scopes":      {strings.Join(DefaultTwitchScopes, " ")},
 				"device_code": {deviceCode},
 				"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
 			}
 
-			req, err := http.NewRequestWithContext(ctx, "POST", TwitchTokenEndpoint, strings.NewReader(data.Encode()))
+			req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(data.Encode()))
 			if err != nil {
 				return nil, err
 			}
@@ -122,7 +256,7 @@ func PollToken(ctx context.Context, clientID, deviceCode string, interval int) (
 
 			resp, err := client.Do(req)
 			if err != nil {
-				continue // retry next tick
+				continue
 			}
 
 			body, _ := io.ReadAll(resp.Body)
@@ -131,6 +265,10 @@ func PollToken(ctx context.Context, clientID, deviceCode string, interval int) (
 			if resp.StatusCode == http.StatusOK {
 				var tResp TokenResponse
 				if err := json.Unmarshal(body, &tResp); err == nil && tResp.AccessToken != "" {
+					if saveErr := m.SaveTokens(&tResp); saveErr != nil {
+						return &tResp, saveErr
+					}
+					_, _, _, _ = m.FetchAuthenticatedUser(ctx)
 					return &tResp, nil
 				}
 			}
@@ -156,17 +294,69 @@ func PollToken(ctx context.Context, clientID, deviceCode string, interval int) (
 	}
 }
 
-// FetchAuthenticatedUser returns the user login and display name for a Twitch access token.
-func FetchAuthenticatedUser(ctx context.Context, clientID, token string) (userID, login, displayName string, err error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", TwitchUsersEndpoint, nil)
+// RefreshToken exchanges a refresh token for a new access token and stores it in the OS keyring.
+func (m *OAuthManager) RefreshToken(ctx context.Context, refreshToken string) (*TokenResponse, error) {
+	m.mu.RLock()
+	cID := m.clientID
+	endpoint := m.tokenEndpoint
+	client := m.httpClient
+	m.mu.RUnlock()
+
+	data := url.Values{
+		"client_id":     {cID},
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("refresh token: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			_ = m.ClearTokens()
+		}
+		return nil, fmt.Errorf("refresh token failed (%d): %s", resp.StatusCode, string(body))
+	}
+
+	var tResp TokenResponse
+	if err := json.Unmarshal(body, &tResp); err != nil {
+		return nil, err
+	}
+	_ = m.SaveTokens(&tResp)
+	return &tResp, nil
+}
+
+// FetchAuthenticatedUser fetches the authenticated user's profile and saves it in the secret store.
+func (m *OAuthManager) FetchAuthenticatedUser(ctx context.Context) (userID, login, displayName string, err error) {
+	tok, err := m.store.Get(SecretTwitchAccessToken)
+	if err != nil || tok == "" {
+		return "", "", "", errors.New("no access token stored")
+	}
+
+	m.mu.RLock()
+	cID := m.clientID
+	endpoint := m.usersEndpoint
+	client := m.httpClient
+	m.mu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
 		return "", "", "", err
 	}
-	cleanToken := strings.TrimPrefix(token, "oauth:")
-	req.Header.Set("Client-Id", clientID)
+	cleanToken := strings.TrimPrefix(tok, "oauth:")
+	req.Header.Set("Client-Id", cID)
 	req.Header.Set("Authorization", "Bearer "+cleanToken)
 
-	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", "", fmt.Errorf("fetch user info: %w", err)
@@ -194,5 +384,9 @@ func FetchAuthenticatedUser(ctx context.Context, clientID, token string) (userID
 	}
 
 	u := root.Data[0]
+	_ = m.store.Set(SecretTwitchUserID, u.ID)
+	_ = m.store.Set(SecretTwitchUserLogin, u.Login)
+	_ = m.store.Set(SecretTwitchDisplayName, u.DisplayName)
+
 	return u.ID, u.Login, u.DisplayName, nil
 }
