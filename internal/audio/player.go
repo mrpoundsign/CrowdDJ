@@ -18,6 +18,7 @@ import (
 
 	"github.com/gen2brain/malgo"
 	"github.com/mrpoundsign/CrowdDJ/internal/deps"
+	"github.com/mrpoundsign/CrowdDJ/internal/proc"
 )
 
 // StreamPlayer plays streaming or file audio through a selected sound device with volume and pause control.
@@ -298,6 +299,7 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 	}
 
 	cmd := exec.CommandContext(streamCtx, ffmpegBin, args...)
+	proc.HideWindow(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()

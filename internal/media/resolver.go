@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/CrowdDJ/internal/deps"
+	"github.com/mrpoundsign/CrowdDJ/internal/proc"
 )
 
 // Resolver resolves search queries or URLs into Track metadata.
@@ -78,6 +79,7 @@ func (r *YtDlpResolver) Resolve(ctx context.Context, query string) (*Track, erro
 	}
 
 	cmd := exec.CommandContext(ctx, r.binPath, args...)
+	proc.HideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -157,6 +159,7 @@ func (r *YtDlpResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL stri
 	}
 
 	cmd := exec.CommandContext(ctx, r.binPath, args...)
+	proc.HideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -187,6 +190,7 @@ func (r *YtDlpResolver) FetchPlaylist(ctx context.Context, playlistURL string) (
 	}
 
 	cmd := exec.CommandContext(ctx, r.binPath, args...)
+	proc.HideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

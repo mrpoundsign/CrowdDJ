@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# CrowdDJ Build Script (WSL / Linux)
+# Compiles Windows GUI binary using MinGW-w64 GCC and CGO
+# Usage:
+#   ./build.sh          # Build Windows GUI executable into ./crowddj.exe
+#   ./build.sh win      # Build Windows GUI executable into ./crowddj.exe
+#   ./build.sh test     # Run unit tests
+#   ./build.sh clean    # Clean build outputs
+
+TARGET="${1:-win}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN_OUTPUT="$ROOT_DIR/crowddj.exe"
+
+# Ensure asdf, brew, and local go tools are in PATH
+for dir in "/home/linuxbrew/.linuxbrew/bin" "/home/linuxbrew/.linuxbrew/sbin" "$HOME/.asdf/shims" "$HOME/.asdf/bin" "$HOME/go/bin" "/usr/local/go/bin"; do
+    if [ -d "$dir" ] && [[ ":$PATH:" != *":$dir:"* ]]; then
+        export PATH="$dir:$PATH"
+    fi
+done
+
+run_test() {
+    echo "==> Running unit tests in WSL..."
+    CGO_ENABLED=1 go test -v ./...
+    echo "✓ All tests passed!"
+}
+
+build_win() {
+    echo "==> Building Windows GUI executable (MinGW CGO)..."
+    if ! command -v x86_64-w64-mingw32-gcc &>/dev/null; then
+        echo "Error: x86_64-w64-mingw32-gcc cross-compiler not found in WSL PATH."
+        exit 1
+    fi
+
+    CC=x86_64-w64-mingw32-gcc \
+    CGO_ENABLED=1 \
+    GOOS=windows \
+    GOARCH=amd64 \
+        go build -trimpath \
+        -ldflags="-H windowsgui -s -w -extldflags '-static-libgcc'" \
+        -o "$BIN_OUTPUT" \
+        ./cmd/crowddj
+
+    echo "✓ Successfully built $BIN_OUTPUT"
+}
+
+case "$TARGET" in
+    win|all)
+        build_win
+        ;;
+    test)
+        run_test
+        ;;
+    clean)
+        echo "==> Cleaning build artifacts..."
+        rm -f "$BIN_OUTPUT"
+        echo "✓ Clean complete."
+        ;;
+    *)
+        echo "Unknown target: $TARGET (use: win, test, clean)"
+        exit 1
+        ;;
+esac

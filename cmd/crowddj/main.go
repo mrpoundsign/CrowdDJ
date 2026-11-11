@@ -4,11 +4,20 @@ import (
 	"log"
 
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
+	"github.com/mrpoundsign/CrowdDJ/internal/logging"
 	"github.com/mrpoundsign/CrowdDJ/internal/media"
 	"github.com/mrpoundsign/CrowdDJ/internal/ui"
 )
 
 func main() {
+	logPath, err := logging.Init("")
+	if err != nil {
+		log.Printf("Warning: failed to initialize log file: %v", err)
+	} else {
+		log.Printf("=== CrowdDJ Starting (Log: %s) ===", logPath)
+	}
+	defer logging.Close()
+
 	cfg, err := config.Load()
 	if err != nil {
 		log.Printf("Notice: could not load config, using defaults: %v", err)
