@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <defs>
+    <linearGradient id="dj-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="136" height="136" rx="24" fill="#0F172A" stroke="#334155" stroke-width="4"/>
+  <!-- Vinyl disc background -->
+  <circle cx="72" cy="62" r="38" fill="#1E293B" stroke="url(#dj-grad)" stroke-width="3"/>
+  <circle cx="72" cy="62" r="26" fill="none" stroke="#334155" stroke-width="2"/>
+  <circle cx="72" cy="62" r="14" fill="#0F172A" stroke="#475569" stroke-width="2"/>
+  <circle cx="72" cy="62" r="5" fill="#06B6D4"/>
+  <!-- Headphones headband -->
+  <path d="M42 66 C42 42 102 42 102 66" fill="none" stroke="#F8FAFC" stroke-width="4" stroke-linecap="round"/>
+  <!-- Ear cups -->
+  <rect x="36" y="58" width="10" height="20" rx="4" fill="url(#dj-grad)"/>
+  <rect x="98" y="58" width="10" height="20" rx="4" fill="url(#dj-grad)"/>
+  <!-- Title text -->
+  <text x="72" y="118" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="800" fill="#F8FAFC" text-anchor="middle" letter-spacing="1">CROWDDJ</text>
+</svg>

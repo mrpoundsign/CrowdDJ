@@ -603,3 +603,10 @@ func (v *SettingsTabView) autoSave() {
 		v.onSave()
 	}
 }
+
+// Refresh synchronizes settings tab controls with the current configuration values.
+func (v *SettingsTabView) Refresh() {
+	if v.acceptingCheck != nil {
+		v.acceptingCheck.SetChecked(v.cfg.AcceptingRequests)
+	}
+}

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <rect x="4" y="4" width="136" height="136" rx="24" fill="#0F172A" stroke="#10B981" stroke-width="4"/>
+  <!-- Chat request circle + checkmark -->
+  <circle cx="72" cy="52" r="22" stroke="#10B981" stroke-width="4" fill="none"/>
+  <path d="M62 52 L68 58 L82 44" stroke="#34D399" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <!-- Labels -->
+  <text x="72" y="104" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC" text-anchor="middle">REQUESTS</text>
+  <text x="72" y="124" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" fill="#34D399" text-anchor="middle">OPEN / CLOSE</text>
+</svg>

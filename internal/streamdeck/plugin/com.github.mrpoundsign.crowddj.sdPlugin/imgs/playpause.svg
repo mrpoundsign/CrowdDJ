@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <rect x="4" y="4" width="136" height="136" rx="24" fill="#0F172A" stroke="#22C55E" stroke-width="4"/>
+  <!-- Play triangle -->
+  <polygon points="44,38 72,56 44,74" fill="#22C55E"/>
+  <!-- Pause bars -->
+  <rect x="80" y="38" width="8" height="36" rx="3" fill="#22C55E"/>
+  <rect x="94" y="38" width="8" height="36" rx="3" fill="#22C55E"/>
+  <!-- Labels -->
+  <text x="72" y="104" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC" text-anchor="middle">PLAY / PAUSE</text>
+  <text x="72" y="124" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" fill="#22C55E" text-anchor="middle">PLAYBACK</text>
+</svg>

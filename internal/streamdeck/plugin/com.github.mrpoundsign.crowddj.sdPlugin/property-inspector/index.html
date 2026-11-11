@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>CrowdDJ Property Inspector</title>
+  <style>
+    body {
+      background-color: #0F172A;
+      color: #F8FAFC;
+      font-family: "Segoe UI", sans-serif;
+      font-size: 12px;
+      margin: 12px;
+    }
+    h3 {
+      color: #38BDF8;
+      font-size: 13px;
+      margin: 10px 0 6px 0;
+      border-bottom: 1px solid #334155;
+      padding-bottom: 4px;
+    }
+    .field {
+      margin-bottom: 8px;
+      display: flex;
+      flex-direction: column;
+    }
+    label {
+      color: #94A3B8;
+      margin-bottom: 3px;
+    }
+    input, select {
+      background: #1E293B;
+      color: #F8FAFC;
+      border: 1px solid #475569;
+      border-radius: 4px;
+      padding: 5px 7px;
+      font-size: 12px;
+    }
+    input:focus, select:focus {
+      outline: none;
+      border-color: #38BDF8;
+    }
+    .hint {
+      font-size: 11px;
+      color: #64748B;
+      margin-top: 3px;
+    }
+  </style>
+</head>
+<body>
+  <!-- Play / Pause Action Settings -->
+  <div data-action="com.github.mrpoundsign.crowddj.playpause" style="display:none">
+    <h3>Play / Pause Settings</h3>
+    <div class="field">
+      <label>Key Press Behavior</label>
+      <select data-setting="keyBehavior">
+        <option value="toggle">Toggle Play / Pause</option>
+        <option value="play">Play (Resume)</option>
+        <option value="pause">Pause</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- Skip Action Settings -->
+  <div data-action="com.github.mrpoundsign.crowddj.skip" style="display:none">
+    <h3>Skip Track Settings</h3>
+    <div class="field">
+      <label>Action</label>
+      <select data-setting="operation">
+        <option value="skip">Skip Current Track</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- Song Requests Action Settings -->
+  <div data-action="com.github.mrpoundsign.crowddj.requests" style="display:none">
+    <h3>Song Requests Settings</h3>
+    <div class="field">
+      <label>Key Press Behavior</label>
+      <select data-setting="keyBehavior">
+        <option value="toggle">Toggle Open / Closed</option>
+        <option value="open">Open Requests (!sr on)</option>
+        <option value="close">Close Requests (!sr off)</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- Volume Control Settings -->
+  <div data-action="com.github.mrpoundsign.crowddj.volume" style="display:none">
+    <h3>Volume Control Settings</h3>
+    <div class="field">
+      <label>Keypad Press Action</label>
+      <select data-setting="keypadAction">
+        <option value="mute_toggle">Toggle Mute / Unmute</option>
+        <option value="step_up">Step Volume Up</option>
+        <option value="step_down">Step Volume Down</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Step % per Press or Dial Tick</label>
+      <input type="number" min="1" max="50" data-setting="step" value="5" />
+      <span class="hint">Default: 5% (0.05) per rotation tick or step</span>
+    </div>
+  </div>
+
+  <!-- Global CrowdDJ Connection Settings -->
+  <h3>CrowdDJ Server Connection</h3>
+  <div class="field">
+    <label>Host</label>
+    <input type="text" id="crowddj-host" value="127.0.0.1" />
+  </div>
+  <div class="field">
+    <label>Port</label>
+    <input type="number" id="crowddj-port" value="8766" />
+  </div>
+  <div class="field">
+    <label>Auth Token (optional)</label>
+    <input type="password" id="crowddj-token" placeholder="Optional Bearer Token" />
+  </div>
+
+  <script src="pi.js"></script>
+</body>
+</html>

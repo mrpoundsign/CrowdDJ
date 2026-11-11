@@ -33,6 +33,16 @@ build_win() {
         exit 1
     fi
 
+    local core_syso="$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"
+    if command -v x86_64-w64-mingw32-windres &>/dev/null && [ -f "$ROOT_DIR/assets/icon.ico" ]; then
+        echo "==> Compiling Windows icon resources (.syso)..."
+        local rc_file="$ROOT_DIR/cmd/crowddj/icon.rc"
+        echo 'IDI_ICON1 ICON "../../assets/icon.ico"' > "$rc_file"
+        (cd "$ROOT_DIR/cmd/crowddj" && x86_64-w64-mingw32-windres icon.rc -O coff -o "$core_syso")
+        rm -f "$rc_file"
+        trap 'rm -f "$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"' RETURN
+    fi
+
     if [ -f "$BIN_OUTPUT" ]; then
         rm -f "$BIN_OUTPUT.old" 2>/dev/null || true
         mv -f "$BIN_OUTPUT" "$BIN_OUTPUT.old" 2>/dev/null || true
@@ -47,7 +57,8 @@ build_win() {
         -o "$BIN_OUTPUT" \
         ./cmd/crowddj
 
-    rm -f "$BIN_OUTPUT.old" 2>/dev/null || true
+    rm -f "$BIN_OUTPUT.old" "$core_syso" 2>/dev/null || true
+    trap - RETURN
 
     echo "✓ Successfully built $BIN_OUTPUT"
 }

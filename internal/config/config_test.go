@@ -102,3 +102,74 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 	_ = origConfigDir
 }
+
+func TestWebServerConfigDefaults(t *testing.T) {
+	cfg := DefaultConfig()
+	if !cfg.WebServer.Enabled {
+		t.Errorf("expected WebServer.Enabled to default to true")
+	}
+	if cfg.WebServer.Host != DefaultWebSocketHost {
+		t.Errorf("expected host %q, got %q", DefaultWebSocketHost, cfg.WebServer.Host)
+	}
+	if cfg.WebServer.Port != DefaultWebSocketPort {
+		t.Errorf("expected port %d, got %d", DefaultWebSocketPort, cfg.WebServer.Port)
+	}
+	if !cfg.WebServer.NowPlayingEnabled {
+		t.Errorf("expected NowPlayingEnabled true")
+	}
+	if cfg.WebServer.OverlayPosition != "Bottom-Left" {
+		t.Errorf("expected position 'Bottom-Left', got %q", cfg.WebServer.OverlayPosition)
+	}
+	if cfg.WebServer.OverlayScale != 100 {
+		t.Errorf("expected scale 100, got %d", cfg.WebServer.OverlayScale)
+	}
+	if cfg.WebServer.OverlayDisplayMode != "While Playing" {
+		t.Errorf("expected display mode 'While Playing', got %q", cfg.WebServer.OverlayDisplayMode)
+	}
+	if cfg.WebServer.OverlayAccentColor != "#6C5CE7" {
+		t.Errorf("expected accent color '#6C5CE7', got %q", cfg.WebServer.OverlayAccentColor)
+	}
+	if cfg.WebServer.OverlayBgOpacity != 90 {
+		t.Errorf("expected bg opacity 90, got %d", cfg.WebServer.OverlayBgOpacity)
+	}
+	if !cfg.WebServer.OverlayShowThumbnail || !cfg.WebServer.OverlayShowRequester || !cfg.WebServer.OverlayShowProgress {
+		t.Errorf("expected show thumbnail, requester, progress to default to true")
+	}
+}
+
+func TestWebServerLoadPopulatesMissingDefaults(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "crowddj-ws-cfg-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	t.Setenv("USERPROFILE", tmpDir)
+	t.Setenv("APPDATA", filepath.Join(tmpDir, "AppData", "Roaming"))
+
+	// Write empty json config
+	cfgPath, err := ConfigFilePath()
+	if err != nil {
+		t.Fatalf("failed to get config path: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"queue_limit": 15, "web_server": {}}`), 0644); err != nil {
+		t.Fatalf("failed to write test config: %v", err)
+	}
+
+	loaded, err := Load()
+	if err != nil {
+		t.Fatalf("failed to load: %v", err)
+	}
+	if loaded.QueueLimit != 15 {
+		t.Errorf("expected QueueLimit 15, got %d", loaded.QueueLimit)
+	}
+	if loaded.WebServer.Port != DefaultWebSocketPort {
+		t.Errorf("expected Port %d, got %d", DefaultWebSocketPort, loaded.WebServer.Port)
+	}
+	if loaded.WebServer.Host != DefaultWebSocketHost {
+		t.Errorf("expected Host %s, got %s", DefaultWebSocketHost, loaded.WebServer.Host)
+	}
+	if loaded.WebServer.OverlayPosition != "Bottom-Left" {
+		t.Errorf("expected default position 'Bottom-Left', got %s", loaded.WebServer.OverlayPosition)
+	}
+}

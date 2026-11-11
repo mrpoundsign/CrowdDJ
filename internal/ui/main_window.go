@@ -12,11 +12,13 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/mrpoundsign/CrowdDJ/assets"
 	"github.com/mrpoundsign/CrowdDJ/internal/audio"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/media"
 	"github.com/mrpoundsign/CrowdDJ/internal/platform"
 	"github.com/mrpoundsign/CrowdDJ/internal/queue"
+	"github.com/mrpoundsign/CrowdDJ/internal/ws"
 )
 
 // MainWindow coordinates the full CrowdDJ desktop application UI.
@@ -32,6 +34,7 @@ type MainWindow struct {
 	processor    *platform.CommandProcessor
 	twitchClient *platform.TwitchClient
 	simulator    *platform.Simulator
+	wsServer     *ws.Server
 
 	// Header
 	statusBadge   *widget.Label
@@ -55,6 +58,7 @@ type MainWindow struct {
 	settingsView    *SettingsTabView
 	connectionsView *ConnectionsTabView
 	simulatorView   *SimulatorTabView
+	overlaysView    *OverlaysTabView
 
 	curCancel  context.CancelFunc
 	playGen    uint64
@@ -64,6 +68,9 @@ type MainWindow struct {
 // NewMainWindow creates and initializes the CrowdDJ main window.
 func NewMainWindow(cfg *config.Config, res media.Resolver) (*MainWindow, error) {
 	a := app.NewWithID("com.mrpoundsign.crowddj")
+	if assets.AppIcon != nil {
+		a.SetIcon(assets.AppIcon)
+	}
 	a.Settings().SetTheme(&CrowdDJTheme{})
 	return NewMainWindowWithApp(a, cfg, res)
 }
@@ -72,6 +79,10 @@ func NewMainWindow(cfg *config.Config, res media.Resolver) (*MainWindow, error) 
 func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*MainWindow, error) {
 	w := a.NewWindow("CrowdDJ — Stream Song Request")
 	w.Resize(fyne.NewSize(1000, 720))
+	if assets.AppIcon != nil {
+		a.SetIcon(assets.AppIcon)
+		w.SetIcon(assets.AppIcon)
+	}
 
 	p, err := audio.NewStreamPlayer(cfg.AudioDeviceID)
 	if err != nil {
@@ -96,6 +107,7 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 		lastVol:    cfg.Volume,
 		tickerDone: make(chan struct{}),
 	}
+	mw.wsServer = ws.NewServer(cfg, mw)
 
 	// Action dispatcher for Twitch and Simulator
 	onAction := func(res platform.CommandResult) {
@@ -116,6 +128,9 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 				mw.volumeSlide.SetValue(float64(res.VolumeTarget * 100))
 			}
 			mw.refreshViews()
+			if mw.wsServer != nil {
+				mw.wsServer.BroadcastState()
+			}
 		})
 	}
 
@@ -124,7 +139,14 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 
 	mw.buildUI()
 
-	// 1. Auto-connect Twitch if authorized or channel configured
+	// 1. Auto-start local control & OBS overlay server if enabled
+	if mw.cfg.WebServer.Enabled && !mw.wsServer.IsRunning() {
+		if err := mw.wsServer.Start(); err != nil {
+			log.Printf("Warning: failed to start local web server: %v", err)
+		}
+	}
+
+	// 2. Auto-connect Twitch if authorized or channel configured
 	go func() {
 		channel := mw.cfg.Twitch.Channel
 		if channel == "" {
@@ -156,6 +178,9 @@ func (mw *MainWindow) buildUI() {
 		mw.cfg.AcceptingRequests = !mw.cfg.AcceptingRequests
 		_ = mw.cfg.Save()
 		mw.updateHeader()
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
+		}
 	})
 	mw.updateHeader()
 
@@ -178,6 +203,9 @@ func (mw *MainWindow) buildUI() {
 			mw.playNext(false)
 		}
 		mw.updateTransportUI()
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
+		}
 	})
 
 	mw.skipBtn = widget.NewButtonWithIcon("", theme.MediaFastForwardIcon(), func() {
@@ -189,6 +217,9 @@ func (mw *MainWindow) buildUI() {
 		mw.queueMgr.SetCurrentTrack(nil)
 		mw.updateTransportUI()
 		mw.refreshViews()
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
+		}
 	})
 
 	mw.volumeSlide = widget.NewSlider(0, 100)
@@ -198,6 +229,9 @@ func (mw *MainWindow) buildUI() {
 		mw.cfg.Volume = vol
 		mw.player.SetVolume(vol)
 		_ = mw.cfg.Save()
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
+		}
 	}
 
 	mw.muteBtn = widget.NewButtonWithIcon("", theme.VolumeUpIcon(), func() {
@@ -213,6 +247,9 @@ func (mw *MainWindow) buildUI() {
 			mw.player.SetVolume(mw.lastVol)
 			mw.volumeSlide.SetValue(float64(mw.lastVol * 100))
 			mw.muteBtn.SetIcon(theme.VolumeUpIcon())
+		}
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
 		}
 	})
 
@@ -242,12 +279,19 @@ func (mw *MainWindow) buildUI() {
 		mw.playerView.Refresh()
 		mw.updateTransportUI()
 	})
+	mw.overlaysView = NewOverlaysTabView(mw.Window, mw.cfg, mw.wsServer, func() {
+		mw.updateHeader()
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
+		}
+	})
 
 	mw.mainTabs = container.NewAppTabs(
 		container.NewTabItemWithIcon("Player", theme.MediaMusicIcon(), mw.playerView.Build()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), mw.settingsView.Build()),
 		container.NewTabItemWithIcon("Connections", theme.AccountIcon(), mw.connectionsView.Build()),
 		container.NewTabItemWithIcon("Chat Simulator", theme.ComputerIcon(), mw.simulatorView.Build()),
+		container.NewTabItemWithIcon("OBS & Stream Deck", theme.VisibilityIcon(), mw.overlaysView.Build()),
 	)
 
 	mw.Window.SetContent(container.NewBorder(headerBar, transportBar, nil, nil, mw.mainTabs))
@@ -306,6 +350,9 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 		mw.queueMgr.SetCurrentTrack(nil)
 		mw.updateTransportUI()
 		mw.refreshViews()
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
+		}
 		return
 	}
 
@@ -318,6 +365,9 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 	mw.voteSkip.Reset(next.ID)
 	mw.updateTransportUI()
 	mw.refreshViews()
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
 
 	mw.playGen++
 	currentGen := mw.playGen
@@ -363,6 +413,9 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 					mw.queueMgr.SetCurrentTrack(nil)
 					mw.updateTransportUI()
 					mw.refreshViews()
+					if mw.wsServer != nil {
+						mw.wsServer.BroadcastState()
+					}
 				}
 			})
 		})
@@ -390,9 +443,6 @@ func (mw *MainWindow) initBackupPlaylist() {
 		if mw.playerView != nil {
 			mw.playerView.Refresh()
 		}
-		if mw.cfg.Autoplay && !mw.player.IsPlaying() && mw.queueMgr.CurrentTrack() == nil {
-			mw.playNext(false)
-		}
 	}
 
 	// 2. Fetch fresh tracks from YouTube in background to stay in sync
@@ -408,9 +458,6 @@ func (mw *MainWindow) initBackupPlaylist() {
 				if mw.playerView != nil {
 					mw.playerView.Refresh()
 				}
-				if mw.cfg.Autoplay && !mw.player.IsPlaying() && mw.queueMgr.CurrentTrack() == nil {
-					mw.playNext(false)
-				}
 			})
 		}
 	}()
@@ -419,6 +466,9 @@ func (mw *MainWindow) initBackupPlaylist() {
 func (mw *MainWindow) refreshViews() {
 	if mw.playerView != nil {
 		mw.playerView.Refresh()
+	}
+	if mw.overlaysView != nil {
+		mw.overlaysView.Refresh()
 	}
 }
 
@@ -436,6 +486,9 @@ func (mw *MainWindow) startTicker() {
 						mw.updateTransportUI()
 					}
 				})
+				if mw.wsServer != nil && mw.player.IsPlaying() {
+					mw.wsServer.BroadcastState()
+				}
 			}
 		}
 	}()
@@ -447,6 +500,9 @@ func (mw *MainWindow) Close() {
 	case <-mw.tickerDone:
 	default:
 		close(mw.tickerDone)
+	}
+	if mw.wsServer != nil {
+		_ = mw.wsServer.Stop()
 	}
 	if mw.player != nil {
 		_ = mw.player.Close()
@@ -460,4 +516,218 @@ func (mw *MainWindow) Close() {
 func (mw *MainWindow) ShowAndRun() {
 	mw.startTicker()
 	mw.Window.ShowAndRun()
+}
+
+// ============================================================================
+// ws.Controller Implementation
+// ============================================================================
+
+// SnapshotState returns the full current playback and queue state for WebSocket/HTTP clients.
+func (mw *MainWindow) SnapshotState() ws.StateSnapshot {
+	snap := mw.queueMgr.Snapshot()
+	cur := snap.CurrentTrack
+	var durSec float64
+	if cur != nil {
+		durSec = cur.Duration.Seconds()
+	}
+	var isMuted bool
+	if mw.player != nil {
+		isMuted = mw.player.Volume() == 0
+	}
+
+	var elapsedSec float64
+	if mw.player != nil {
+		elapsedSec = mw.player.Elapsed().Seconds()
+	}
+
+	var isPlaying, isPaused bool
+	var vol float32 = mw.cfg.Volume
+	if mw.player != nil {
+		isPlaying = mw.player.IsPlaying()
+		isPaused = mw.player.IsPaused()
+		vol = mw.player.Volume()
+	}
+
+	return ws.StateSnapshot{
+		Playing:           isPlaying,
+		Paused:            isPaused,
+		Volume:            vol,
+		Muted:             isMuted,
+		AcceptingRequests: mw.cfg.AcceptingRequests,
+		QueueLength:       len(snap.RequestQueue),
+		BackupLength:      len(snap.BackupQueue),
+		ElapsedSec:        elapsedSec,
+		DurationSec:       durSec,
+		CurrentTrack:      cur,
+	}
+}
+
+// PlayPauseToggle toggles between playing and paused playback state.
+func (mw *MainWindow) PlayPauseToggle() {
+	fyne.Do(func() {
+		if mw.player.IsPlaying() {
+			mw.player.Pause()
+		} else if mw.player.IsPaused() {
+			mw.player.Resume()
+		} else {
+			mw.playNext(false)
+		}
+		mw.updateTransportUI()
+		mw.refreshViews()
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
+// Play resumes playback or starts the next track.
+func (mw *MainWindow) Play() {
+	fyne.Do(func() {
+		if mw.player.IsPaused() {
+			mw.player.Resume()
+		} else if !mw.player.IsPlaying() {
+			mw.playNext(false)
+		}
+		mw.updateTransportUI()
+		mw.refreshViews()
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
+// Pause pauses currently playing audio.
+func (mw *MainWindow) Pause() {
+	fyne.Do(func() {
+		if mw.player.IsPlaying() {
+			mw.player.Pause()
+			mw.updateTransportUI()
+			mw.refreshViews()
+		}
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
+// StopPlayback stops playback and clears the currently loaded track.
+func (mw *MainWindow) StopPlayback() {
+	fyne.Do(func() {
+		mw.player.Stop()
+		mw.queueMgr.SetCurrentTrack(nil)
+		mw.updateTransportUI()
+		mw.refreshViews()
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
+// Skip stops the current track and advances to the next requested or backup track.
+func (mw *MainWindow) Skip() {
+	fyne.Do(func() {
+		mw.skipCurrent()
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
+// AdjustVolume sets volume explicitly, applies a relative delta, or toggles mute.
+func (mw *MainWindow) AdjustVolume(volume *float32, delta *float32, muteToggle bool) {
+	fyne.Do(func() {
+		curVol := mw.player.Volume()
+		if muteToggle {
+			if curVol > 0 {
+				mw.lastVol = curVol
+				mw.player.SetVolume(0)
+				mw.cfg.Volume = 0
+				if mw.volumeSlide != nil {
+					mw.volumeSlide.SetValue(0)
+				}
+				if mw.muteBtn != nil {
+					mw.muteBtn.SetIcon(theme.VolumeMuteIcon())
+				}
+			} else {
+				target := mw.lastVol
+				if target <= 0 {
+					target = 0.8
+				}
+				mw.player.SetVolume(target)
+				mw.cfg.Volume = target
+				if mw.volumeSlide != nil {
+					mw.volumeSlide.SetValue(float64(target * 100))
+				}
+				if mw.muteBtn != nil {
+					mw.muteBtn.SetIcon(theme.VolumeUpIcon())
+				}
+			}
+			_ = mw.cfg.Save()
+			return
+		}
+
+		targetVol := curVol
+		if volume != nil {
+			targetVol = *volume
+		} else if delta != nil {
+			targetVol += *delta
+		}
+		if targetVol < 0 {
+			targetVol = 0
+		}
+		if targetVol > 1 {
+			targetVol = 1
+		}
+
+		mw.player.SetVolume(targetVol)
+		mw.cfg.Volume = targetVol
+		if targetVol > 0 {
+			mw.lastVol = targetVol
+		}
+		if mw.volumeSlide != nil {
+			mw.volumeSlide.SetValue(float64(targetVol * 100))
+		}
+		if mw.muteBtn != nil {
+			if targetVol == 0 {
+				mw.muteBtn.SetIcon(theme.VolumeMuteIcon())
+			} else {
+				mw.muteBtn.SetIcon(theme.VolumeUpIcon())
+			}
+		}
+		_ = mw.cfg.Save()
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
+// SetAcceptingRequests updates whether new viewer song requests are accepted.
+func (mw *MainWindow) SetAcceptingRequests(enabled *bool, toggle bool) {
+	fyne.Do(func() {
+		if toggle {
+			mw.cfg.AcceptingRequests = !mw.cfg.AcceptingRequests
+		} else if enabled != nil {
+			mw.cfg.AcceptingRequests = *enabled
+		}
+		_ = mw.cfg.Save()
+		mw.updateHeader()
+		if mw.settingsView != nil {
+			mw.settingsView.Refresh()
+		}
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
+// ClearQueue removes all viewer song requests from the active queue.
+func (mw *MainWindow) ClearQueue() {
+	fyne.Do(func() {
+		mw.queueMgr.ClearRequests()
+		mw.refreshViews()
+		mw.updateTransportUI()
+	})
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
 }

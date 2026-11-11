@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="linear-gradient-1" x1="488" y1="488" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#202136"/>
+      <stop offset="0.5" stop-color="#181827"/>
+      <stop offset="1" stop-color="#11111b"/>
+    </linearGradient>
+    <radialGradient id="radial-gradient-1" cx="256" cy="260" r="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7c3aed" stop-opacity="0.25"/>
+      <stop offset="0.6" stop-color="#06b6d4" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#181827" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="linear-gradient-2" x1="308" y1="327" x2="204" y2="223" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#c026d3"/>
+      <stop offset="0.45" stop-color="#7c3aed"/>
+      <stop offset="0.8" stop-color="#0284c7"/>
+      <stop offset="1" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-3" x1="134" y1="157.5" x2="378" y2="157.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#c026d3"/>
+      <stop offset="0.45" stop-color="#8b5cf6"/>
+      <stop offset="1" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-4" x1="173.5" y1="310.5" x2="102.5" y2="239.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2d2f47"/>
+      <stop offset="1" stop-color="#161726"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-5" x1="409.5" y1="310.5" x2="338.5" y2="239.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2d2f47"/>
+      <stop offset="1" stop-color="#161726"/>
+    </linearGradient>
+  </defs>
+  <title>Artboard 1</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path id="AppBadge" d="M132 24 L380 24 C439.647 24 488 72.353 488 132 L488 380 C488 439.647 439.647 488 380 488 L132 488 C72.353 488 24 439.647 24 380 L24 132 C24 72.353 72.353 24 132 24 Z" fill="url(#linear-gradient-1)" stroke="#3b3e5b" stroke-width="2.5" stroke-miterlimit="10"/>
+    <path id="InnerRim" d="M132 27 L380 27 C437.99 27 485 74.01 485 132 L485 380 C485 437.99 437.99 485 380 485 L132 485 C74.01 485 27 437.99 27 380 L27 132 C27 74.01 74.01 27 132 27 Z" fill="none" stroke="#89b4fa" stroke-width="1.5" stroke-miterlimit="10" opacity="0.35"/>
+    <circle id="CenterGlow" cx="256" cy="260" r="170" fill="url(#radial-gradient-1)"/>
+    <circle id="VinylPlatterBase" cx="256" cy="275" r="126" fill="#12131c" stroke="#2d3148" stroke-width="2.5" stroke-miterlimit="10"/>
+    <circle id="VinylBody" cx="256" cy="275" r="120" fill="#151624" stroke="#1e2032" stroke-width="1.5" stroke-miterlimit="10"/>
+    <circle id="Groove1" cx="256" cy="275" r="108" fill="none" stroke="#202235" stroke-width="1.2" stroke-miterlimit="10"/>
+    <circle id="Groove2" cx="256" cy="275" r="96" fill="none" stroke="#26283e" stroke-width="1.2" stroke-miterlimit="10"/>
+    <circle id="Groove3" cx="256" cy="275" r="84" fill="none" stroke="#202235" stroke-width="1.2" stroke-miterlimit="10"/>
+    <circle id="Groove4" cx="256" cy="275" r="72" fill="none" stroke="#272a44" stroke-width="1.2" stroke-miterlimit="10"/>
+    <circle id="Groove5" cx="256" cy="275" r="60" fill="none" stroke="#202235" stroke-width="1.2" stroke-miterlimit="10"/>
+    <path id="VinylSheen" d="M256 275 L352 195 C342.539 180.095 329.905 167.461 315 158 Z M256 275 L160 355 C169.461 369.905 182.095 382.539 197 392 Z" fill="#ffffff" opacity="0.07"/>
+    <circle id="CenterLabel" cx="256" cy="275" r="52" fill="url(#linear-gradient-2)" stroke="#c084fc" stroke-width="2" stroke-miterlimit="10"/>
+    <circle id="LabelTrackRing" cx="256" cy="275" r="44" fill="none" stroke="#ffffff" stroke-width="1.2" stroke-miterlimit="10" opacity="0.25"/>
+    <circle id="SpindleCollar" cx="256" cy="275" r="18" fill="#181825" stroke="#38bdf8" stroke-width="2" stroke-miterlimit="10"/>
+    <circle id="SpindleHole" cx="256" cy="275" r="7" fill="#0c0d15" stroke="#45475a" stroke-miterlimit="10"/>
+    <path id="HeadbandOuter" d="M134 226 C134 114 200 86 256 86 C312 86 378 114 378 226 C378 230 364 230 364 226 C364 124 306 102 256 102 C206 102 148 124 148 226 C148 230 134 230 134 226 Z" fill="url(#linear-gradient-3)"/>
+    <path id="HeadbandCushion" d="M152 222 C152 128 208 106 256 106 C304 106 360 128 360 222 C360 225 348 225 348 222 C348 138 302 118 256 118 C210 118 164 138 164 222 C164 225 152 225 152 222 Z" fill="#1e1f32" stroke="#31344e" stroke-width="1.5" stroke-miterlimit="10"/>
+    <path id="LeftHinge" d="M137 220 L147 220 C149.209 220 151 221.791 151 224 L151 240 C151 242.209 149.209 244 147 244 L137 244 C134.791 244 133 242.209 133 240 L133 224 C133 221.791 134.791 220 137 220 Z" fill="#282a40" stroke="#434768" stroke-width="1.5" stroke-miterlimit="10"/>
+    <path id="RightHinge" d="M365 220 L375 220 C377.209 220 379 221.791 379 224 L379 240 C379 242.209 377.209 244 375 244 L365 244 C362.791 244 361 242.209 361 240 L361 224 C361 221.791 362.791 220 365 220 Z" fill="#282a40" stroke="#434768" stroke-width="1.5" stroke-miterlimit="10"/>
+    <path id="LeftEarcupOuter" d="M138 227 L138 227 C150.703 227 161 237.297 161 250 L161 300 C161 312.703 150.703 323 138 323 L138 323 C125.297 323 115 312.703 115 300 L115 250 C115 237.297 125.297 227 138 227 Z" fill="url(#linear-gradient-4)" stroke="#a855f7" stroke-width="2.5" stroke-miterlimit="10"/>
+    <path id="LeftEarcupCushion" d="M142 237 L142 237 C148.075 237 153 241.925 153 248 L153 302 C153 308.075 148.075 313 142 313 L142 313 C135.925 313 131 308.075 131 302 L131 248 C131 241.925 135.925 237 142 237 Z" fill="#10111a" stroke="#2b2d42" stroke-width="1.2" stroke-miterlimit="10"/>
+    <path id="LeftEarcupLED" d="M125 247 L125 247 C128.314 247 131 249.686 131 253 L131 297 C131 300.314 128.314 303 125 303 L125 303 C121.686 303 119 300.314 119 297 L119 253 C119 249.686 121.686 247 125 247 Z" fill="#a855f7" stroke="#d8b4fe" stroke-miterlimit="10" opacity="0.75"/>
+    <path id="RightEarcupOuter" d="M374 227 L374 227 C386.703 227 397 237.297 397 250 L397 300 C397 312.703 386.703 323 374 323 L374 323 C361.297 323 351 312.703 351 300 L351 250 C351 237.297 361.297 227 374 227 Z" fill="url(#linear-gradient-5)" stroke="#00f5ff" stroke-width="2.5" stroke-miterlimit="10"/>
+    <path id="RightEarcupCushion" d="M370 237 L370 237 C376.075 237 381 241.925 381 248 L381 302 C381 308.075 376.075 313 370 313 L370 313 C363.925 313 359 308.075 359 302 L359 248 C359 241.925 363.925 237 370 237 Z" fill="#10111a" stroke="#2b2d42" stroke-width="1.2" stroke-miterlimit="10"/>
+    <path id="RightEarcupLED" d="M387 247 L387 247 C390.314 247 393 249.686 393 253 L393 297 C393 300.314 390.314 303 387 303 L387 303 C383.686 303 381 300.314 381 297 L381 253 C381 249.686 383.686 247 387 247 Z" fill="#00f5ff" stroke="#a5f3fc" stroke-miterlimit="10" opacity="0.75"/>
+    <path id="LeftSoundWave1" d="M90.4 247.5 C80.575 264.517 80.575 285.483 90.4 302.5" fill="none" stroke="#a855f7" stroke-width="3.5" stroke-linecap="round" stroke-miterlimit="10" opacity="0.7"/>
+    <path id="LeftSoundWave2" d="M79 234 C61.915 258.663 61.915 291.337 79 316" fill="none" stroke="#c084fc" stroke-width="2.5" stroke-linecap="round" stroke-miterlimit="10" opacity="0.45"/>
+    <path id="RightSoundWave1" d="M421.6 247.5 C431.425 264.517 431.425 285.483 421.6 302.5" fill="none" stroke="#00f5ff" stroke-width="3.5" stroke-linecap="round" stroke-miterlimit="10" opacity="0.7"/>
+    <path id="RightSoundWave2" d="M433 234 C450.085 258.663 450.085 291.337 433 316" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-miterlimit="10" opacity="0.45"/>
+    <path id="EQBar1" d="M198 416 L198 416 C200.209 416 202 417.791 202 420 L202 438 C202 440.209 200.209 442 198 442 L198 442 C195.791 442 194 440.209 194 438 L194 420 C194 417.791 195.791 416 198 416 Z" fill="#c026d3"/>
+    <path id="EQBar2" d="M212 400 L212 400 C214.209 400 216 401.791 216 404 L216 438 C216 440.209 214.209 442 212 442 L212 442 C209.791 442 208 440.209 208 438 L208 404 C208 401.791 209.791 400 212 400 Z" fill="#a855f7"/>
+    <path id="EQBar3" d="M226 386 L226 386 C228.209 386 230 387.791 230 390 L230 438 C230 440.209 228.209 442 226 442 L226 442 C223.791 442 222 440.209 222 438 L222 390 C222 387.791 223.791 386 226 386 Z" fill="#8b5cf6"/>
+    <path id="EQBar4" d="M240 370 L240 370 C242.209 370 244 371.791 244 374 L244 438 C244 440.209 242.209 442 240 442 L240 442 C237.791 442 236 440.209 236 438 L236 374 C236 371.791 237.791 370 240 370 Z" fill="#6366f1"/>
+    <path id="EQBar5" d="M256 358 L256 358 C258.209 358 260 359.791 260 362 L260 438 C260 440.209 258.209 442 256 442 L256 442 C253.791 442 252 440.209 252 438 L252 362 C252 359.791 253.791 358 256 358 Z" fill="#38bdf8"/>
+    <path id="EQBar6" d="M272 370 L272 370 C274.209 370 276 371.791 276 374 L276 438 C276 440.209 274.209 442 272 442 L272 442 C269.791 442 268 440.209 268 438 L268 374 C268 371.791 269.791 370 272 370 Z" fill="#0ea5e9"/>
+    <path id="EQBar7" d="M286 386 L286 386 C288.209 386 290 387.791 290 390 L290 438 C290 440.209 288.209 442 286 442 L286 442 C283.791 442 282 440.209 282 438 L282 390 C282 387.791 283.791 386 286 386 Z" fill="#06b6d4"/>
+    <path id="EQBar8" d="M300 400 L300 400 C302.209 400 304 401.791 304 404 L304 438 C304 440.209 302.209 442 300 442 L300 442 C297.791 442 296 440.209 296 438 L296 404 C296 401.791 297.791 400 300 400 Z" fill="#14b8a6"/>
+    <path id="EQBar9" d="M314 416 L314 416 C316.209 416 318 417.791 318 420 L318 438 C318 440.209 316.209 442 314 442 L314 442 C311.791 442 310 440.209 310 438 L310 420 C310 417.791 311.791 416 314 416 Z" fill="#00f5ff"/>
+    <polygon id="RightSparkle1" points="416,126 418.828,139.172 432,142 418.828,144.828 416,158 413.172,144.828 400,142 413.172,139.172" fill="#00f5ff" opacity="0.85"/>
+    <polygon id="RightSparkle2" points="438,167 439.556,173.444 446,175 439.556,176.556 438,183 436.444,176.556 430,175 436.444,173.444" fill="#38bdf8" opacity="0.65"/>
+    <polygon id="LeftSparkle1" points="96,126 98.828,139.172 112,142 98.828,144.828 96,158 93.172,144.828 80,142 93.172,139.172" fill="#c084fc" opacity="0.85"/>
+    <polygon id="LeftSparkle2" points="74,167 75.556,173.444 82,175 75.556,176.556 74,183 72.444,176.556 66,175 72.444,173.444" fill="#a855f7" opacity="0.65"/>
+  </g>
+</svg>

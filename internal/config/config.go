@@ -35,8 +35,32 @@ const (
 	AutoFilterHigh   = "high"
 )
 
+// DefaultWebSocketHost and DefaultWebSocketPort for local control & OBS overlay
+const (
+	DefaultWebSocketHost = "127.0.0.1"
+	DefaultWebSocketPort = 8766
+)
+
 // DefaultTwitchClientID provided by user.
 const DefaultTwitchClientID = "r5h2v3jra521oxub4np3z6268zlvhl"
+
+// WebServerConfig holds settings for the local HTTP / WebSocket / OBS Overlay server.
+type WebServerConfig struct {
+	Enabled              bool   `json:"enabled"`
+	Host                 string `json:"host"`
+	Port                 int    `json:"port"`
+	AuthToken            string `json:"auth_token"`
+	NowPlayingEnabled    bool   `json:"now_playing_enabled"`
+	OverlayPosition      string `json:"overlay_position"`
+	OverlayScale         int    `json:"overlay_scale"`
+	OverlayDisplayMode   string `json:"overlay_display_mode"`
+	OverlayAccentColor   string `json:"overlay_accent_color"`
+	OverlayBgOpacity     int    `json:"overlay_bg_opacity"`
+	OverlayShowThumbnail bool   `json:"overlay_show_thumbnail"`
+	OverlayShowRequester bool   `json:"overlay_show_requester"`
+	OverlayShowProgress  bool   `json:"overlay_show_progress"`
+	OverlayCustomCSS     string `json:"overlay_custom_css"`
+}
 
 // TwitchConfig holds settings for Twitch chat and EventSub integration.
 // Sensitive OAuth tokens are stored in the system keyring via internal/secrets.
@@ -97,6 +121,9 @@ type Config struct {
 	// Platform Integrations
 	Twitch TwitchConfig `json:"twitch"`
 
+	// Web Server & OBS Overlay
+	WebServer WebServerConfig `json:"web_server"`
+
 	// UI Scale
 	UIScale string `json:"ui_scale"`
 }
@@ -139,6 +166,22 @@ func DefaultConfig() *Config {
 			ReplyInChat: false,
 			RewardTitle: "Song Request",
 			RewardOnly:  false,
+		},
+		WebServer: WebServerConfig{
+			Enabled:              true,
+			Host:                 DefaultWebSocketHost,
+			Port:                 DefaultWebSocketPort,
+			AuthToken:            "",
+			NowPlayingEnabled:    true,
+			OverlayPosition:      "Bottom-Left",
+			OverlayScale:         100,
+			OverlayDisplayMode:   "While Playing",
+			OverlayAccentColor:   "#6C5CE7",
+			OverlayBgOpacity:     90,
+			OverlayShowThumbnail: true,
+			OverlayShowRequester: true,
+			OverlayShowProgress:  true,
+			OverlayCustomCSS:     "",
 		},
 		UIScale: "1.0",
 	}
@@ -194,6 +237,30 @@ func Load() (*Config, error) {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config json: %w", err)
 	}
+
+	// Ensure WebServer defaults if loaded from older config without web_server block
+	if cfg.WebServer.Port == 0 {
+		cfg.WebServer.Port = DefaultWebSocketPort
+	}
+	if cfg.WebServer.Host == "" {
+		cfg.WebServer.Host = DefaultWebSocketHost
+	}
+	if cfg.WebServer.OverlayPosition == "" {
+		cfg.WebServer.OverlayPosition = "Bottom-Left"
+	}
+	if cfg.WebServer.OverlayScale <= 0 {
+		cfg.WebServer.OverlayScale = 100
+	}
+	if cfg.WebServer.OverlayDisplayMode == "" {
+		cfg.WebServer.OverlayDisplayMode = "While Playing"
+	}
+	if cfg.WebServer.OverlayAccentColor == "" {
+		cfg.WebServer.OverlayAccentColor = "#6C5CE7"
+	}
+	if cfg.WebServer.OverlayBgOpacity <= 0 {
+		cfg.WebServer.OverlayBgOpacity = 90
+	}
+
 	return cfg, nil
 }
 
@@ -232,11 +299,39 @@ func (c *Config) Clone() *Config {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	clone := *c
-	clone.VideoBlacklist = append([]string(nil), c.VideoBlacklist...)
-	clone.BannedTags = append([]string(nil), c.BannedTags...)
-	clone.BannedUsers = append([]string(nil), c.BannedUsers...)
-	return &clone
+	return &Config{
+		AcceptingRequests:      c.AcceptingRequests,
+		RequestMode:            c.RequestMode,
+		ApproveRequestsFirst:   c.ApproveRequestsFirst,
+		QueueLimit:             c.QueueLimit,
+		MaxFreeDurationMinutes: c.MaxFreeDurationMinutes,
+		MaxFreeDurationSeconds: c.MaxFreeDurationSeconds,
+		MaxFreeRequestsPerUser: c.MaxFreeRequestsPerUser,
+		MaxPaidRequestsPerUser: c.MaxPaidRequestsPerUser,
+		BackupPlaylistURL:      c.BackupPlaylistURL,
+		ShuffleBackup:          c.ShuffleBackup,
+		RequestsCutIn:          c.RequestsCutIn,
+		LoyaltyCost:            c.LoyaltyCost,
+		SubscriberDiscount:     c.SubscriberDiscount,
+		MinimumUserLevel:       c.MinimumUserLevel,
+		ExemptUserLevel:        c.ExemptUserLevel,
+		EnableSkipVoting:       c.EnableSkipVoting,
+		VotesRequired:          c.VotesRequired,
+		Autoplay:               c.Autoplay,
+		DelayBetweenVideos:     c.DelayBetweenVideos,
+		AudioDeviceID:          c.AudioDeviceID,
+		AudioDeviceName:        c.AudioDeviceName,
+		Volume:                 c.Volume,
+		LimitToMusic:           c.LimitToMusic,
+		AutoFilter:             c.AutoFilter,
+		StreamLocation:         c.StreamLocation,
+		VideoBlacklist:         append([]string(nil), c.VideoBlacklist...),
+		BannedTags:             append([]string(nil), c.BannedTags...),
+		BannedUsers:            append([]string(nil), c.BannedUsers...),
+		Twitch:                 c.Twitch,
+		WebServer:              c.WebServer,
+		UIScale:                c.UIScale,
+	}
 }
 
 // IsUserBanned reports whether a user login is banned.

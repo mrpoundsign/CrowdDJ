@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <rect x="4" y="4" width="136" height="136" rx="24" fill="#0F172A" stroke="#06B6D4" stroke-width="4"/>
+  <!-- Fast-forward / Skip triangles + bar -->
+  <polygon points="44,38 68,56 44,74" fill="#06B6D4"/>
+  <polygon points="68,38 92,56 68,74" fill="#06B6D4"/>
+  <rect x="94" y="38" width="6" height="36" rx="2" fill="#06B6D4"/>
+  <!-- Labels -->
+  <text x="72" y="104" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#F8FAFC" text-anchor="middle">SKIP</text>
+  <text x="72" y="124" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" fill="#38BDF8" text-anchor="middle">NEXT SONG</text>
+</svg>

@@ -1,0 +1,95 @@
+{
+  "SDKVersion": 2,
+  "Author": "CrowdDJ",
+  "Name": "CrowdDJ Control",
+  "Description": "Control CrowdDJ playback, skip tracks, toggle song requests, and adjust volume via Stream Deck keypad and rotary dial.",
+  "Version": "1.0.0.0",
+  "Category": "CrowdDJ",
+  "CategoryIcon": "imgs/plugin",
+  "Icon": "imgs/plugin",
+  "CodePath": "bin/plugin.js",
+  "PropertyInspectorPath": "property-inspector/index.html",
+  "UUID": "com.github.mrpoundsign.crowddj",
+  "Nodejs": {
+    "Version": "20",
+    "Debug": "enabled"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "6.5"
+  },
+  "Actions": [
+    {
+      "UUID": "com.github.mrpoundsign.crowddj.playpause",
+      "Name": "Play / Pause",
+      "Tooltip": "Toggle CrowdDJ playback (Play / Pause / Resume)",
+      "Icon": "imgs/playpause",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/playpause",
+          "ShowTitle": false,
+          "TitleAlignment": "middle",
+          "FontSize": "11"
+        }
+      ]
+    },
+    {
+      "UUID": "com.github.mrpoundsign.crowddj.skip",
+      "Name": "Skip Song",
+      "Tooltip": "Skip current track in CrowdDJ",
+      "Icon": "imgs/skip",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/skip",
+          "ShowTitle": false,
+          "TitleAlignment": "middle",
+          "FontSize": "11"
+        }
+      ]
+    },
+    {
+      "UUID": "com.github.mrpoundsign.crowddj.requests",
+      "Name": "Toggle Song Requests",
+      "Tooltip": "Toggle whether !sr song requests are open or closed",
+      "Icon": "imgs/requests",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/requests",
+          "ShowTitle": false,
+          "TitleAlignment": "middle",
+          "FontSize": "11"
+        }
+      ]
+    },
+    {
+      "UUID": "com.github.mrpoundsign.crowddj.volume",
+      "Name": "Volume Control",
+      "Tooltip": "Adjust master volume or toggle mute via keypad or rotary dial",
+      "Icon": "imgs/volume",
+      "Controllers": ["Keypad", "Encoder"],
+      "Encoder": {
+        "layout": "$B1",
+        "TriggerDescription": {
+          "Rotate": "Adjust Volume",
+          "Push": "Toggle Mute"
+        }
+      },
+      "States": [
+        {
+          "Image": "imgs/volume",
+          "ShowTitle": false,
+          "TitleAlignment": "middle",
+          "FontSize": "11"
+        }
+      ]
+    }
+  ]
+}

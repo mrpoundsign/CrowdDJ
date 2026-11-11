@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <rect x="4" y="4" width="136" height="136" rx="24" fill="#0F172A" stroke="#8B5CF6" stroke-width="4"/>
+  <!-- Speaker -->
+  <path d="M48 44 L58 44 L70 34 L70 66 L58 56 L48 56 Z" fill="#8B5CF6"/>
+  <!-- Sound waves -->
+  <path d="M78 40 C84 46 84 54 78 60" stroke="#A78BFA" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <path d="M85 33 C95 44 95 56 85 67" stroke="#C4B5FD" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <!-- Labels -->
+  <text x="72" y="104" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC" text-anchor="middle">VOLUME</text>
+  <text x="72" y="124" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" fill="#A78BFA" text-anchor="middle">DIAL / KEY</text>
+</svg>
