@@ -3,7 +3,9 @@ package ui
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -24,10 +26,10 @@ type ConnectionsTabView struct {
 	twitchClient *platform.TwitchClient
 
 	// Audio Device
-	deviceSelect    *widget.Select
+	deviceSelect     *widget.Select
 	deviceRefreshBtn *widget.Button
-	testDeviceBtn   *widget.Button
-	deviceMap       map[string]string
+	testDeviceBtn    *widget.Button
+	deviceMap        map[string]string
 
 	// Dependencies (yt-dlp & ffmpeg)
 	depsStatusLbl   *widget.Label
@@ -39,9 +41,9 @@ type ConnectionsTabView struct {
 	twitchStatusLbl  *widget.Label
 	channelEntry     *widget.Entry
 	quickConnectBtn  *widget.Button
-	oauthUserEntry   *widget.Entry
-	oauthTokenEntry  *widget.Entry
-	oauthConnectBtn  *widget.Button
+	clientIDEntry    *widget.Entry
+	deviceAuthBtn    *widget.Button
+	disconnectBtn    *widget.Button
 	chatReplyCheck   *widget.Check
 	chatReplyHint    *widget.Label
 	rewardTitleEntry *widget.Entry
@@ -77,8 +79,7 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		v.refreshDevices()
 	})
 
-	v.testDeviceBtn = widget.NewButtonWithIcon("Test Device (Chime)", theme.MediaPlayIcon(), func() {
-		// Toggle volume or status
+	v.testDeviceBtn = widget.NewButtonWithIcon("Test Device", theme.MediaPlayIcon(), func() {
 		dialog.ShowInformation("Audio Test", fmt.Sprintf("Active Audio Device: %s\nID: %s", v.cfg.AudioDeviceName, v.cfg.AudioDeviceID), v.window)
 	})
 
@@ -119,14 +120,26 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		v.handleQuickConnect()
 	})
 
-	// Broadcaster / Bot OAuth
-	v.oauthUserEntry = widget.NewEntry()
-	v.oauthUserEntry.SetPlaceHolder("Bot account username (optional)...")
-	v.oauthTokenEntry = widget.NewPasswordEntry()
-	v.oauthTokenEntry.SetPlaceHolder("OAuth Token (oauth:xxxx)...")
+	v.clientIDEntry = widget.NewEntry()
+	if v.cfg.Twitch.ClientID == "" {
+		v.cfg.Twitch.ClientID = config.DefaultTwitchClientID
+	}
+	v.clientIDEntry.SetText(v.cfg.Twitch.ClientID)
 
-	v.oauthConnectBtn = widget.NewButtonWithIcon("Connect Broadcaster / Bot Mode", theme.AccountIcon(), func() {
-		v.handleOAuthConnect()
+	v.deviceAuthBtn = widget.NewButtonWithIcon("Authorize Twitch Account (Device Code Flow)", theme.AccountIcon(), func() {
+		v.handleDeviceCodeAuth()
+	})
+	v.deviceAuthBtn.Importance = widget.HighImportance
+
+	v.disconnectBtn = widget.NewButtonWithIcon("Disconnect OAuth", theme.CancelIcon(), func() {
+		v.cfg.Twitch.AccessToken = ""
+		v.cfg.Twitch.RefreshToken = ""
+		v.cfg.Twitch.BotUser = ""
+		_ = v.cfg.Save()
+		v.twitchClient.SetOAuth("", "")
+		v.twitchClient.Disconnect()
+		v.syncOAuthState()
+		v.twitchStatusLbl.SetText("⚪ Twitch: Disconnected")
 	})
 
 	// Gated Features
@@ -136,19 +149,28 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	})
 	v.chatReplyCheck.SetChecked(v.cfg.Twitch.ReplyInChat)
 
-	v.chatReplyHint = widget.NewLabelWithStyle("🔒 Chat replies require Twitch OAuth. Connect with OAuth to enable.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+	v.chatReplyHint = widget.NewLabelWithStyle("🔒 Chat replies require Twitch OAuth. Click Authorize above to enable.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 
 	v.rewardTitleEntry = widget.NewEntry()
 	v.rewardTitleEntry.SetPlaceHolder("Custom Reward title (e.g. Song Request)...")
 	v.rewardTitleEntry.SetText(v.cfg.Twitch.RewardTitle)
+	v.rewardTitleEntry.OnChanged = func(s string) {
+		v.cfg.Twitch.RewardTitle = s
+		_ = v.cfg.Save()
+	}
 
 	v.rewardHint = widget.NewLabelWithStyle("🔒 Channel Points song redemptions require Twitch OAuth.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+
+	// If token already stored in config, populate twitchClient
+	if v.cfg.Twitch.AccessToken != "" {
+		v.twitchClient.SetOAuth(v.cfg.Twitch.BotUser, v.cfg.Twitch.AccessToken)
+	}
 
 	v.twitchClient.SetStatusCallback(func(status string, connected bool) {
 		fyne.Do(func() {
 			if connected {
 				v.twitchStatusLbl.SetText("🟢 " + status)
-				v.quickConnectBtn.SetText("Disconnect")
+				v.quickConnectBtn.SetText("Disconnect Chat")
 			} else {
 				v.twitchStatusLbl.SetText("⚪ " + status)
 				v.quickConnectBtn.SetText("Quick Connect (Anonymous IRC)")
@@ -159,18 +181,19 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 
 	v.syncOAuthState()
 
+	oauthControls := container.NewHBox(v.deviceAuthBtn, v.disconnectBtn)
+
 	twitchBox := container.NewVBox(
 		v.twitchStatusLbl,
 		widget.NewLabel("Channel Name:"),
 		v.channelEntry,
 		v.quickConnectBtn,
 		widget.NewSeparator(),
-		widget.NewLabelWithStyle("Twitch Broadcaster / Bot OAuth (Unlocks Chat Replies & Channel Points)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabelWithStyle("Twitch Broadcaster / Bot Authorization (Device Code Flow)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		widget.NewForm(
-			widget.NewFormItem("Bot Username:", v.oauthUserEntry),
-			widget.NewFormItem("OAuth Token:", v.oauthTokenEntry),
+			widget.NewFormItem("Twitch Client ID:", v.clientIDEntry),
 		),
-		v.oauthConnectBtn,
+		oauthControls,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("OAuth Features", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		v.chatReplyCheck,
@@ -311,28 +334,118 @@ func (v *ConnectionsTabView) handleQuickConnect() {
 	_ = v.twitchClient.Connect(ctx, channel)
 }
 
-func (v *ConnectionsTabView) handleOAuthConnect() {
-	channel := strings.TrimSpace(v.channelEntry.Text)
-	user := strings.TrimSpace(v.oauthUserEntry.Text)
-	token := strings.TrimSpace(v.oauthTokenEntry.Text)
-
-	if channel == "" || user == "" || token == "" {
-		dialog.ShowInformation("Credentials Required", "Please fill in Channel, Bot Username, and OAuth Token.", v.window)
-		return
+func (v *ConnectionsTabView) handleDeviceCodeAuth() {
+	cID := strings.TrimSpace(v.clientIDEntry.Text)
+	if cID == "" {
+		cID = config.DefaultTwitchClientID
 	}
-
-	v.cfg.Twitch.Channel = channel
-	v.cfg.Twitch.Enabled = true
+	v.cfg.Twitch.ClientID = cID
 	_ = v.cfg.Save()
 
-	v.twitchClient.SetOAuth(user, token)
-	ctx := context.Background()
-	_ = v.twitchClient.Connect(ctx, channel)
-	v.syncOAuthState()
+	v.deviceAuthBtn.Disable()
+	v.twitchStatusLbl.SetText("Requesting Twitch device code...")
+
+	go func() {
+		reqCtx, reqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		dResp, err := platform.RequestDeviceCode(reqCtx, cID, nil)
+		reqCancel()
+
+		if err != nil {
+			fyne.Do(func() {
+				v.deviceAuthBtn.Enable()
+				v.twitchStatusLbl.SetText(fmt.Sprintf("OAuth error: %v", err))
+				dialog.ShowError(fmt.Errorf("failed to request Twitch device code: %w", err), v.window)
+			})
+			return
+		}
+
+		pollCtx, pollCancel := context.WithTimeout(context.Background(), time.Duration(dResp.ExpiresIn)*time.Second)
+
+		fyne.Do(func() {
+			v.deviceAuthBtn.Enable()
+
+			codeLabel := widget.NewLabelWithStyle(dResp.UserCode, fyne.TextAlignCenter, fyne.TextStyle{Bold: true, Monospace: true})
+			waitLabel := widget.NewLabelWithStyle("⏳ Waiting for authorization in browser...", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+
+			verifyURL := dResp.VerificationURI
+			if verifyURL == "" {
+				verifyURL = "https://www.twitch.tv/activate"
+			}
+
+			openBtn := widget.NewButtonWithIcon("Copy Code & Open twitch.tv/activate", theme.ContentCopyIcon(), func() {
+				if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
+					app.Clipboard().SetContent(dResp.UserCode)
+				}
+				if parsed, parseErr := url.Parse(verifyURL); parseErr == nil {
+					_ = fyne.CurrentApp().OpenURL(parsed)
+				}
+				waitLabel.SetText("✓ Code copied! Paste it on twitch.tv/activate and click Authorize.")
+			})
+			openBtn.Importance = widget.HighImportance
+
+			content := container.NewVBox(
+				widget.NewLabel("1. Click below to copy your activation code and open Twitch:"),
+				codeLabel,
+				openBtn,
+				widget.NewSeparator(),
+				waitLabel,
+			)
+
+			var modal dialog.Dialog
+			cancelBtn := widget.NewButton("Cancel", func() {
+				pollCancel()
+				if modal != nil {
+					modal.Hide()
+				}
+				v.twitchStatusLbl.SetText("Twitch OAuth cancelled.")
+			})
+
+			modal = dialog.NewCustomWithoutButtons("Authorize CrowdDJ on Twitch", container.NewVBox(content, cancelBtn), v.window)
+			modal.Show()
+
+			// Background polling routine
+			go func() {
+				defer pollCancel()
+				tResp, pollErr := platform.PollToken(pollCtx, cID, dResp.DeviceCode, dResp.Interval)
+				fyne.Do(func() {
+					if modal != nil {
+						modal.Hide()
+					}
+					if pollErr != nil {
+						if !strings.Contains(pollErr.Error(), "canceled") {
+							v.twitchStatusLbl.SetText(fmt.Sprintf("Twitch OAuth failed: %v", pollErr))
+							dialog.ShowError(fmt.Errorf("twitch authorization failed: %w", pollErr), v.window)
+						}
+						return
+					}
+
+					// Fetch user details
+					userCtx, userCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer userCancel()
+					_, login, _, _ := platform.FetchAuthenticatedUser(userCtx, cID, tResp.AccessToken)
+
+					v.cfg.Twitch.AccessToken = tResp.AccessToken
+					v.cfg.Twitch.RefreshToken = tResp.RefreshToken
+					v.cfg.Twitch.BotUser = login
+					if v.cfg.Twitch.Channel == "" && login != "" {
+						v.cfg.Twitch.Channel = login
+						v.channelEntry.SetText(login)
+					}
+					_ = v.cfg.Save()
+
+					v.twitchClient.SetOAuth(login, tResp.AccessToken)
+					_ = v.twitchClient.Connect(context.Background(), v.cfg.Twitch.Channel)
+					v.syncOAuthState()
+
+					dialog.ShowInformation("Twitch Connected", fmt.Sprintf("Successfully connected as @%s!", login), v.window)
+				})
+			}()
+		})
+	}()
 }
 
 func (v *ConnectionsTabView) syncOAuthState() {
-	hasOAuth := v.twitchClient.HasOAuth()
+	hasOAuth := v.twitchClient.HasOAuth() || v.cfg.Twitch.AccessToken != ""
 
 	if v.chatReplyCheck != nil {
 		if hasOAuth {
@@ -351,6 +464,14 @@ func (v *ConnectionsTabView) syncOAuthState() {
 		} else {
 			v.rewardTitleEntry.Disable()
 			v.rewardHint.Show()
+		}
+	}
+
+	if v.disconnectBtn != nil {
+		if hasOAuth {
+			v.disconnectBtn.Enable()
+		} else {
+			v.disconnectBtn.Disable()
 		}
 	}
 }

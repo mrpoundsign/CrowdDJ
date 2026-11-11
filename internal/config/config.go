@@ -35,13 +35,21 @@ const (
 	AutoFilterHigh   = "high"
 )
 
+// DefaultTwitchClientID provided by user.
+const DefaultTwitchClientID = "r5h2v3jra521oxub4np3z6268zlvhl"
+
 // TwitchConfig holds settings for Twitch chat and EventSub integration.
 type TwitchConfig struct {
-	Channel     string `json:"channel"`
-	Enabled     bool   `json:"enabled"`
-	ReplyInChat bool   `json:"reply_in_chat"` // Requires OAuth
-	RewardTitle string `json:"reward_title"`  // Channel Points custom reward title (e.g. "Song Request")
-	RewardOnly  bool   `json:"reward_only"`
+	Channel      string    `json:"channel"`
+	Enabled      bool      `json:"enabled"`
+	ClientID     string    `json:"client_id"`
+	AccessToken  string    `json:"access_token"`
+	RefreshToken string    `json:"refresh_token"`
+	TokenExpiry  time.Time `json:"token_expiry"`
+	BotUser      string    `json:"bot_user"`
+	ReplyInChat  bool      `json:"reply_in_chat"` // Requires OAuth
+	RewardTitle  string    `json:"reward_title"`  // Channel Points custom reward title (e.g. "Song Request")
+	RewardOnly   bool      `json:"reward_only"`
 }
 
 // Config represents all application and StreamElements MediaRequest-compatible settings.
@@ -129,6 +137,7 @@ func DefaultConfig() *Config {
 		Twitch: TwitchConfig{
 			Channel:     "",
 			Enabled:     false,
+			ClientID:    DefaultTwitchClientID,
 			ReplyInChat: false,
 			RewardTitle: "Song Request",
 			RewardOnly:  false,
