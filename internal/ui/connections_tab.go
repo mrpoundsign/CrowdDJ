@@ -41,7 +41,6 @@ type ConnectionsTabView struct {
 	twitchStatusLbl  *widget.Label
 	channelEntry     *widget.Entry
 	quickConnectBtn  *widget.Button
-	clientIDEntry    *widget.Entry
 	deviceAuthBtn    *widget.Button
 	disconnectBtn    *widget.Button
 	chatReplyCheck   *widget.Check
@@ -79,8 +78,10 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		v.refreshDevices()
 	})
 
-	v.testDeviceBtn = widget.NewButtonWithIcon("Test Device", theme.MediaPlayIcon(), func() {
-		dialog.ShowInformation("Audio Test", fmt.Sprintf("Active Audio Device: %s\nID: %s", v.cfg.AudioDeviceName, v.cfg.AudioDeviceID), v.window)
+	v.testDeviceBtn = widget.NewButtonWithIcon("Test Audio Output", theme.MediaPlayIcon(), func() {
+		if err := v.player.PlayTestChime(); err != nil {
+			dialog.ShowError(err, v.window)
+		}
 	})
 
 	devRow := container.NewBorder(nil, nil, nil, v.deviceRefreshBtn, v.deviceSelect)
@@ -120,11 +121,9 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		v.handleQuickConnect()
 	})
 
-	v.clientIDEntry = widget.NewEntry()
 	if v.cfg.Twitch.ClientID == "" {
 		v.cfg.Twitch.ClientID = config.DefaultTwitchClientID
 	}
-	v.clientIDEntry.SetText(v.cfg.Twitch.ClientID)
 
 	v.deviceAuthBtn = widget.NewButtonWithIcon("Authorize Twitch Account (Device Code Flow)", theme.AccountIcon(), func() {
 		v.handleDeviceCodeAuth()
@@ -185,9 +184,6 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		v.quickConnectBtn,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Twitch Broadcaster / Bot Authorization (Device Code Flow)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		widget.NewForm(
-			widget.NewFormItem("Twitch Client ID:", v.clientIDEntry),
-		),
 		oauthControls,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("OAuth Features", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -330,7 +326,7 @@ func (v *ConnectionsTabView) handleQuickConnect() {
 }
 
 func (v *ConnectionsTabView) handleDeviceCodeAuth() {
-	cID := strings.TrimSpace(v.clientIDEntry.Text)
+	cID := strings.TrimSpace(v.cfg.Twitch.ClientID)
 	if cID == "" {
 		cID = config.DefaultTwitchClientID
 	}

@@ -262,7 +262,13 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 		v.refreshAudioDevices()
 	})
 
-	deviceRow := container.NewBorder(nil, nil, nil, v.deviceRefreshBtn, v.deviceSelect)
+	deviceTestBtn := widget.NewButtonWithIcon("Test", theme.MediaPlayIcon(), func() {
+		if err := v.player.PlayTestChime(); err != nil {
+			dialog.ShowError(err, v.window)
+		}
+	})
+
+	deviceRow := container.NewBorder(nil, nil, nil, container.NewHBox(v.deviceRefreshBtn, deviceTestBtn), v.deviceSelect)
 	v.refreshAudioDevices()
 
 	playerForm := widget.NewForm(

@@ -92,6 +92,11 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 	return nil
 }
 
+func (p *StreamPlayer) PlayTestChime() error {
+	_ = SynthesizeTestChime()
+	return nil
+}
+
 func (p *StreamPlayer) Close() error {
 	p.Stop()
 	return nil

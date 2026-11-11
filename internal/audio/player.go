@@ -31,6 +31,8 @@ type StreamPlayer struct {
 	bufMu        sync.Mutex
 	buffer       []float32
 	cursor       int
+	chimeBuf     []float32
+	chimeCursor  int
 	totalFrames  atomic.Int64
 	playedFrames atomic.Int64
 
@@ -139,42 +141,72 @@ func (p *StreamPlayer) onAudioCallback(pOutput, pInput []byte, frameCount uint32
 	vol := p.Volume()
 	isPaused := p.paused.Load()
 
-	if isPaused || !p.playing.Load() {
-		for i := range outSamples {
-			outSamples[i] = 0
-		}
-		return
-	}
-
 	p.bufMu.Lock()
 	defer p.bufMu.Unlock()
 
 	neededSamples := numFrames * Channels
-	available := len(p.buffer) - p.cursor
 
-	toCopy := neededSamples
-	if available < toCopy {
-		toCopy = available
+	if isPaused || !p.playing.Load() {
+		for i := range outSamples {
+			outSamples[i] = 0
+		}
+	} else {
+		available := len(p.buffer) - p.cursor
+		toCopy := neededSamples
+		if available < toCopy {
+			toCopy = available
+		}
+
+		for i := 0; i < toCopy; i++ {
+			outSamples[i] = p.buffer[p.cursor] * vol
+			p.cursor++
+		}
+
+		// Pad with silence if underrun
+		for i := toCopy; i < neededSamples; i++ {
+			outSamples[i] = 0
+		}
+
+		// Advance played frame count
+		p.playedFrames.Add(int64(toCopy / Channels))
+
+		// Reclaim memory periodically if cursor has advanced significantly
+		if p.cursor > SampleRate*Channels*10 {
+			p.buffer = append(p.buffer[:0], p.buffer[p.cursor:]...)
+			p.cursor = 0
+		}
 	}
 
-	for i := 0; i < toCopy; i++ {
-		outSamples[i] = p.buffer[p.cursor] * vol
-		p.cursor++
+	// Mix any active test chime samples on top
+	if p.chimeCursor < len(p.chimeBuf) {
+		chimeAvail := len(p.chimeBuf) - p.chimeCursor
+		chimeCopy := neededSamples
+		if chimeAvail < chimeCopy {
+			chimeCopy = chimeAvail
+		}
+		chimeVol := vol
+		if chimeVol < 0.25 {
+			chimeVol = 0.5 // ensure test chime is audible even if slider is low
+		}
+		for i := 0; i < chimeCopy; i++ {
+			outSamples[i] += p.chimeBuf[p.chimeCursor] * chimeVol
+			p.chimeCursor++
+		}
+		if p.chimeCursor >= len(p.chimeBuf) {
+			p.chimeBuf = p.chimeBuf[:0]
+			p.chimeCursor = 0
+		}
 	}
+}
 
-	// Pad with silence if underrun
-	for i := toCopy; i < neededSamples; i++ {
-		outSamples[i] = 0
-	}
-
-	// Advance played frame count
-	p.playedFrames.Add(int64(toCopy / Channels))
-
-	// Reclaim memory periodically if cursor has advanced significantly
-	if p.cursor > SampleRate*Channels*10 {
-		p.buffer = append(p.buffer[:0], p.buffer[p.cursor:]...)
-		p.cursor = 0
-	}
+// PlayTestChime plays a synthesized harmonic chime through the active audio output device.
+func (p *StreamPlayer) PlayTestChime() error {
+	samples := SynthesizeTestChime()
+	p.bufMu.Lock()
+	p.chimeBuf = samples
+	p.chimeCursor = 0
+	p.bufMu.Unlock()
+	return nil
 }
 
 // SetVolume updates the master volume scalar (0.0 to 1.5).
@@ -317,6 +349,23 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 					break
 				}
 				return
+			}
+		}
+
+		// Wait for remaining buffered samples to finish playing
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-streamCtx.Done():
+				return
+			case <-ticker.C:
+				p.bufMu.Lock()
+				drained := p.cursor >= len(p.buffer)
+				p.bufMu.Unlock()
+				if drained {
+					return
+				}
 			}
 		}
 	}()

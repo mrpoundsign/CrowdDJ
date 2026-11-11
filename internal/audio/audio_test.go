@@ -41,4 +41,13 @@ func TestStreamPlayerBasics(t *testing.T) {
 	if player.Elapsed() != time.Duration(0) {
 		t.Errorf("expected 0 elapsed time after stop")
 	}
+
+	chime := SynthesizeTestChime()
+	if len(chime) == 0 || len(chime)%4 != 0 {
+		t.Fatalf("expected non-empty stereo s16le chime buffer, got %d bytes", len(chime))
+	}
+
+	if err := player.PlayTestChime(); err != nil {
+		t.Errorf("unexpected error playing test chime: %v", err)
+	}
 }
