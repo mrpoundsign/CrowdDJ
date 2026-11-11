@@ -39,6 +39,7 @@ type ConnectionsTabView struct {
 
 	// Twitch
 	twitchStatusLbl  *widget.Label
+	userBadgeLbl     *widget.Label
 	channelEntry     *ScrollFriendlyEntry
 	quickConnectBtn  *widget.Button
 	deviceAuthBtn    *widget.Button
@@ -160,6 +161,8 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 
 	v.rewardHint = widget.NewLabelWithStyle("🔒 Channel Points song redemptions require Twitch OAuth.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 
+	v.userBadgeLbl = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
 	v.twitchClient.SetStatusCallback(func(status string, connected bool) {
 		fyne.Do(func() {
 			if connected {
@@ -184,6 +187,7 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		v.quickConnectBtn,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Twitch Broadcaster / Bot Authorization (Device Code Flow)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		v.userBadgeLbl,
 		oauthControls,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("OAuth Features", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -433,6 +437,47 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 
 func (v *ConnectionsTabView) syncOAuthState() {
 	hasOAuth := v.twitchClient.HasOAuth()
+	_, login, displayName := v.twitchClient.OAuth().StoredUser()
+	if login == "" && v.cfg.Twitch.BotUser != "" {
+		login = v.cfg.Twitch.BotUser
+	}
+
+	if v.userBadgeLbl != nil {
+		if hasOAuth && login != "" {
+			name := login
+			if displayName != "" {
+				name = displayName
+			}
+			v.userBadgeLbl.SetText(fmt.Sprintf("✓ Account linked: @%s (stored in OS Keyring)", name))
+		} else {
+			v.userBadgeLbl.SetText("⚪ No account linked yet. Click below to authorize.")
+		}
+	}
+
+	if v.deviceAuthBtn != nil {
+		if hasOAuth {
+			v.deviceAuthBtn.SetText("Re-authorize Account")
+			v.deviceAuthBtn.Importance = widget.MediumImportance
+		} else {
+			v.deviceAuthBtn.SetText("Authorize Twitch Account (Device Code Flow)")
+			v.deviceAuthBtn.Importance = widget.HighImportance
+		}
+		v.deviceAuthBtn.Refresh()
+	}
+
+	if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" && login != "" {
+		v.channelEntry.SetText(login)
+		v.cfg.Twitch.Channel = login
+		_ = v.cfg.Save()
+	}
+
+	if v.twitchStatusLbl != nil && !v.twitchClient.IsConnected() {
+		if hasOAuth && login != "" {
+			v.twitchStatusLbl.SetText(fmt.Sprintf("⚪ Twitch: Disconnected (Authorized as @%s)", login))
+		} else {
+			v.twitchStatusLbl.SetText("⚪ Twitch: Disconnected")
+		}
+	}
 
 	if v.chatReplyCheck != nil {
 		if hasOAuth {

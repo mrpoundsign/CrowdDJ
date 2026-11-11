@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -122,6 +123,28 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 	mw.simulator = platform.NewSimulator(proc, onAction)
 
 	mw.buildUI()
+
+	// 1. Auto-connect Twitch if authorized or channel configured
+	go func() {
+		channel := mw.cfg.Twitch.Channel
+		if channel == "" {
+			_, login, _ := mw.twitchClient.OAuth().StoredUser()
+			if login == "" && mw.cfg.Twitch.BotUser != "" {
+				login = mw.cfg.Twitch.BotUser
+			}
+			if login != "" {
+				channel = login
+				mw.cfg.Twitch.Channel = login
+				_ = mw.cfg.Save()
+			}
+		}
+		if channel != "" {
+			_ = mw.twitchClient.Connect(context.Background(), channel)
+		}
+	}()
+
+	// 2. Auto-load backup playlist if configured
+	mw.initBackupPlaylist()
 
 	return mw, nil
 }
@@ -352,6 +375,45 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 func (mw *MainWindow) skipCurrent() {
 	mw.player.Stop()
 	mw.playNext(true)
+}
+
+func (mw *MainWindow) initBackupPlaylist() {
+	playlistURL := strings.TrimSpace(mw.cfg.BackupPlaylistURL)
+	if playlistURL == "" {
+		return
+	}
+
+	// 1. Try to load cached playlist immediately from disk
+	cached, err := media.LoadBackupPlaylistCache()
+	if err == nil && len(cached) > 0 {
+		mw.queueMgr.SetBackupPlaylist(cached, mw.cfg.ShuffleBackup)
+		if mw.playerView != nil {
+			mw.playerView.Refresh()
+		}
+		if mw.cfg.Autoplay && !mw.player.IsPlaying() && mw.queueMgr.CurrentTrack() == nil {
+			mw.playNext(false)
+		}
+	}
+
+	// 2. Fetch fresh tracks from YouTube in background to stay in sync
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		tracks, fetchErr := mw.resolver.FetchPlaylist(ctx, playlistURL)
+		if fetchErr == nil && len(tracks) > 0 {
+			_ = media.SaveBackupPlaylistCache(tracks)
+			mw.queueMgr.SetBackupPlaylist(tracks, mw.cfg.ShuffleBackup)
+			fyne.Do(func() {
+				if mw.playerView != nil {
+					mw.playerView.Refresh()
+				}
+				if mw.cfg.Autoplay && !mw.player.IsPlaying() && mw.queueMgr.CurrentTrack() == nil {
+					mw.playNext(false)
+				}
+			})
+		}
+	}()
 }
 
 func (mw *MainWindow) refreshViews() {

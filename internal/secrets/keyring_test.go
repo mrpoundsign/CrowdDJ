@@ -49,3 +49,15 @@ func TestKeyringStore(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestRealOSKeyring(t *testing.T) {
+	store := NewKeyringStore("CrowdDJ_TestReal")
+	if err := store.Set("test_real_key", "secret_value_123"); err != nil {
+		t.Fatalf("failed to set real keyring: %v", err)
+	}
+	val, err := store.Get("test_real_key")
+	if err != nil || val != "secret_value_123" {
+		t.Fatalf("failed to get real keyring: val=%q, err=%v", val, err)
+	}
+	_ = store.Delete("test_real_key")
+}

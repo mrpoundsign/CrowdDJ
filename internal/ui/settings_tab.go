@@ -532,6 +532,7 @@ func (v *SettingsTabView) loadBackupPlaylist() {
 				return
 			}
 			v.queueMgr.SetBackupPlaylist(tracks, v.cfg.ShuffleBackup)
+			_ = media.SaveBackupPlaylistCache(tracks)
 			v.backupStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d songs into Backup Playlist.", len(tracks)))
 			_ = v.cfg.Save()
 			if v.onSave != nil {

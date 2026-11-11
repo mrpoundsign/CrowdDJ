@@ -33,6 +33,11 @@ build_win() {
         exit 1
     fi
 
+    if [ -f "$BIN_OUTPUT" ]; then
+        rm -f "$BIN_OUTPUT.old" 2>/dev/null || true
+        mv -f "$BIN_OUTPUT" "$BIN_OUTPUT.old" 2>/dev/null || true
+    fi
+
     CC=x86_64-w64-mingw32-gcc \
     CGO_ENABLED=1 \
     GOOS=windows \
@@ -41,6 +46,8 @@ build_win() {
         -ldflags="-H windowsgui -s -w -extldflags '-static-libgcc'" \
         -o "$BIN_OUTPUT" \
         ./cmd/crowddj
+
+    rm -f "$BIN_OUTPUT.old" 2>/dev/null || true
 
     echo "✓ Successfully built $BIN_OUTPUT"
 }
