@@ -1,0 +1,23 @@
+# Binaries
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test artifacts
+*.test
+*.out
+*.prof
+
+# Temp and caches
+.cache/
+tmp/
+*.tmp
+*.log
+
+# CrowdDJ local data
+crowddj.log
+config.json.tmp

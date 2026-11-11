@@ -1,0 +1,11 @@
+Website = "https://github.com/mrpoundsign/CrowdDJ"
+
+[Details]
+  Icon = "assets/icon.png"
+  Name = "CrowdDJ"
+  ID = "com.github.mrpoundsign.crowddj"
+  Version = "0.1.0"
+  Build = 1
+
+[Migrations]
+  fyneDo = true

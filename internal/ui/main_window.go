@@ -1,0 +1,387 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+	"github.com/mrpoundsign/CrowdDJ/internal/audio"
+	"github.com/mrpoundsign/CrowdDJ/internal/config"
+	"github.com/mrpoundsign/CrowdDJ/internal/media"
+	"github.com/mrpoundsign/CrowdDJ/internal/platform"
+	"github.com/mrpoundsign/CrowdDJ/internal/queue"
+)
+
+// MainWindow coordinates the full CrowdDJ desktop application UI.
+type MainWindow struct {
+	App    fyne.App
+	Window fyne.Window
+
+	cfg          *config.Config
+	queueMgr     *queue.Manager
+	voteSkip     *queue.VoteSkip
+	player       *audio.StreamPlayer
+	resolver     media.Resolver
+	processor    *platform.CommandProcessor
+	twitchClient *platform.TwitchClient
+	simulator    *platform.Simulator
+
+	// Header
+	statusBadge   *widget.Label
+	acceptReqBtn  *widget.Button
+
+	// Transport Bar (Bottom)
+	nowTitleLbl   *widget.Label
+	nowSubLbl     *widget.Label
+	progressSlide *widget.Slider
+	timeLbl       *widget.Label
+	playPauseBtn  *widget.Button
+	skipBtn       *widget.Button
+	stopBtn       *widget.Button
+	volumeSlide   *widget.Slider
+	muteBtn       *widget.Button
+	lastVol       float32
+
+	// Tabs
+	mainTabs        *container.AppTabs
+	playerView      *PlayerTabView
+	settingsView    *SettingsTabView
+	connectionsView *ConnectionsTabView
+	simulatorView   *SimulatorTabView
+
+	curCancel  context.CancelFunc
+	tickerDone chan struct{}
+}
+
+// NewMainWindow creates and initializes the CrowdDJ main window.
+func NewMainWindow(cfg *config.Config, res media.Resolver) (*MainWindow, error) {
+	a := app.NewWithID("com.mrpoundsign.crowddj")
+	a.Settings().SetTheme(&CrowdDJTheme{})
+	return NewMainWindowWithApp(a, cfg, res)
+}
+
+// NewMainWindowWithApp creates a MainWindow using an existing Fyne application instance.
+func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*MainWindow, error) {
+	w := a.NewWindow("CrowdDJ — Stream Song Request")
+	w.Resize(fyne.NewSize(1000, 720))
+
+	p, err := audio.NewStreamPlayer(cfg.AudioDeviceID)
+	if err != nil {
+		log.Printf("Warning: hardware audio device init failed (%v), falling back to default", err)
+		p, _ = audio.NewStreamPlayer("")
+	}
+	p.SetVolume(cfg.Volume)
+
+	qm := queue.NewManager(cfg)
+	vs := queue.NewVoteSkip()
+	proc := platform.NewCommandProcessor(cfg, qm, vs, res)
+
+	mw := &MainWindow{
+		App:        a,
+		Window:     w,
+		cfg:        cfg,
+		queueMgr:   qm,
+		voteSkip:   vs,
+		player:     p,
+		resolver:   res,
+		processor:  proc,
+		lastVol:    cfg.Volume,
+		tickerDone: make(chan struct{}),
+	}
+
+	// Action dispatcher for Twitch and Simulator
+	onAction := func(res platform.CommandResult) {
+		fyne.Do(func() {
+			switch res.Action {
+			case platform.ActionPlay:
+				mw.playNext(true)
+			case platform.ActionSkip:
+				mw.skipCurrent()
+			case platform.ActionPause:
+				mw.player.Pause()
+				mw.updateTransportUI()
+			case platform.ActionResume:
+				mw.player.Resume()
+				mw.updateTransportUI()
+			case platform.ActionVolume:
+				mw.player.SetVolume(res.VolumeTarget)
+				mw.volumeSlide.SetValue(float64(res.VolumeTarget * 100))
+			}
+			mw.refreshViews()
+		})
+	}
+
+	mw.twitchClient = platform.NewTwitchClient(cfg, proc, onAction)
+	mw.simulator = platform.NewSimulator(proc, onAction)
+
+	mw.buildUI()
+
+	return mw, nil
+}
+
+func (mw *MainWindow) buildUI() {
+	// 1. Header Bar
+	mw.statusBadge = widget.NewLabelWithStyle("🟢 Accepting Requests", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	mw.acceptReqBtn = widget.NewButtonWithIcon("Toggle Requests", theme.MediaRecordIcon(), func() {
+		mw.cfg.AcceptingRequests = !mw.cfg.AcceptingRequests
+		_ = mw.cfg.Save()
+		mw.updateHeader()
+	})
+	mw.updateHeader()
+
+	headerBar := container.NewBorder(nil, nil, mw.statusBadge, mw.acceptReqBtn, widget.NewLabelWithStyle("CrowdDJ", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}))
+
+	// 2. Transport Controls (Bottom)
+	mw.nowTitleLbl = widget.NewLabelWithStyle("No track playing", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	mw.nowSubLbl = widget.NewLabel("Queue is empty")
+
+	mw.progressSlide = widget.NewSlider(0, 100)
+	mw.progressSlide.Step = 0.1
+	mw.timeLbl = widget.NewLabel("00:00 / 00:00")
+
+	mw.playPauseBtn = widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
+		if mw.player.IsPlaying() {
+			mw.player.Pause()
+		} else if mw.player.IsPaused() {
+			mw.player.Resume()
+		} else {
+			mw.playNext(false)
+		}
+		mw.updateTransportUI()
+	})
+
+	mw.skipBtn = widget.NewButtonWithIcon("", theme.MediaFastForwardIcon(), func() {
+		mw.skipCurrent()
+	})
+
+	mw.stopBtn = widget.NewButtonWithIcon("", theme.MediaStopIcon(), func() {
+		mw.player.Stop()
+		mw.queueMgr.SetCurrentTrack(nil)
+		mw.updateTransportUI()
+		mw.refreshViews()
+	})
+
+	mw.volumeSlide = widget.NewSlider(0, 100)
+	mw.volumeSlide.SetValue(float64(mw.cfg.Volume * 100))
+	mw.volumeSlide.OnChanged = func(v float64) {
+		vol := float32(v / 100.0)
+		mw.cfg.Volume = vol
+		mw.player.SetVolume(vol)
+		_ = mw.cfg.Save()
+	}
+
+	mw.muteBtn = widget.NewButtonWithIcon("", theme.VolumeUpIcon(), func() {
+		if mw.player.Volume() > 0 {
+			mw.lastVol = mw.player.Volume()
+			mw.player.SetVolume(0)
+			mw.volumeSlide.SetValue(0)
+			mw.muteBtn.SetIcon(theme.VolumeMuteIcon())
+		} else {
+			if mw.lastVol <= 0 {
+				mw.lastVol = 0.8
+			}
+			mw.player.SetVolume(mw.lastVol)
+			mw.volumeSlide.SetValue(float64(mw.lastVol * 100))
+			mw.muteBtn.SetIcon(theme.VolumeUpIcon())
+		}
+	})
+
+	transportControls := container.NewHBox(mw.playPauseBtn, mw.skipBtn, mw.stopBtn)
+	volBox := container.NewBorder(nil, nil, mw.muteBtn, nil, container.NewHBox(widget.NewLabel("Vol:"), mw.volumeSlide))
+	scrubRow := container.NewBorder(nil, nil, nil, mw.timeLbl, mw.progressSlide)
+
+	leftMeta := container.NewVBox(mw.nowTitleLbl, mw.nowSubLbl)
+	transportBar := container.NewVBox(
+		widget.NewSeparator(),
+		scrubRow,
+		container.NewBorder(nil, nil, leftMeta, volBox, container.NewCenter(transportControls)),
+	)
+
+	// 3. Tab Views
+	mw.playerView = NewPlayerTabView(mw.Window, mw.cfg, mw.queueMgr, mw.player, mw.resolver, func() {
+		mw.playNext(false)
+	})
+	mw.settingsView = NewSettingsTabView(mw.Window, mw.cfg, mw.queueMgr, mw.player, mw.resolver, func() {
+		mw.updateHeader()
+		mw.playerView.Refresh()
+	})
+	mw.connectionsView = NewConnectionsTabView(mw.Window, mw.cfg, mw.player, mw.twitchClient, func() {
+		mw.updateHeader()
+	})
+	mw.simulatorView = NewSimulatorTabView(mw.simulator, func() {
+		mw.playerView.Refresh()
+		mw.updateTransportUI()
+	})
+
+	mw.mainTabs = container.NewAppTabs(
+		container.NewTabItemWithIcon("Player", theme.MediaMusicIcon(), mw.playerView.Build()),
+		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), mw.settingsView.Build()),
+		container.NewTabItemWithIcon("Connections", theme.AccountIcon(), mw.connectionsView.Build()),
+		container.NewTabItemWithIcon("Chat Simulator", theme.ComputerIcon(), mw.simulatorView.Build()),
+	)
+
+	mw.Window.SetContent(container.NewBorder(headerBar, transportBar, nil, nil, mw.mainTabs))
+}
+
+func (mw *MainWindow) updateHeader() {
+	if mw.cfg.AcceptingRequests {
+		mw.statusBadge.SetText("🟢 Accepting Requests")
+		mw.acceptReqBtn.SetText("Close Requests")
+	} else {
+		mw.statusBadge.SetText("🔴 Requests Closed")
+		mw.acceptReqBtn.SetText("Accept Requests")
+	}
+}
+
+func (mw *MainWindow) updateTransportUI() {
+	curr := mw.queueMgr.CurrentTrack()
+	if curr == nil {
+		mw.nowTitleLbl.SetText("No track playing")
+		mw.nowSubLbl.SetText("Queue is empty")
+		mw.progressSlide.SetValue(0)
+		mw.timeLbl.SetText("00:00 / 00:00")
+		mw.playPauseBtn.SetIcon(theme.MediaPlayIcon())
+		return
+	}
+
+	mw.nowTitleLbl.SetText(curr.Title)
+	requester := curr.Requester
+	if requester == "" || curr.IsBackup {
+		requester = "Backup Playlist"
+	}
+	mw.nowSubLbl.SetText(fmt.Sprintf("%s • Requested by @%s", curr.Artist, requester))
+
+	if mw.player.IsPlaying() {
+		mw.playPauseBtn.SetIcon(theme.MediaPauseIcon())
+	} else {
+		mw.playPauseBtn.SetIcon(theme.MediaPlayIcon())
+	}
+
+	elapsed := mw.player.Elapsed()
+	total := curr.Duration
+	if total > 0 {
+		pct := float64(elapsed) / float64(total) * 100.0
+		if pct > 100 {
+			pct = 100
+		}
+		mw.progressSlide.SetValue(pct)
+	}
+	mw.timeLbl.SetText(fmt.Sprintf("%s / %s", media.FormatTime(elapsed), curr.DurationString()))
+}
+
+func (mw *MainWindow) playNext(forceInterrupt bool) {
+	next, interrupt := mw.queueMgr.NextTrack()
+	if next == nil {
+		mw.player.Stop()
+		mw.queueMgr.SetCurrentTrack(nil)
+		mw.updateTransportUI()
+		mw.refreshViews()
+		return
+	}
+
+	if !forceInterrupt && !interrupt && mw.player.IsPlaying() {
+		return // Keep playing current track
+	}
+
+	mw.player.Stop()
+	mw.queueMgr.SetCurrentTrack(next)
+	mw.voteSkip.Reset(next.ID)
+	mw.updateTransportUI()
+	mw.refreshViews()
+
+	go func() {
+		// Delay between videos if configured
+		if mw.cfg.DelayBetweenVideos > 0 {
+			time.Sleep(time.Duration(mw.cfg.DelayBetweenVideos) * time.Second)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		mw.curCancel = cancel
+
+		streamURL := next.StreamURL
+		if streamURL == "" {
+			u, err := mw.resolver.GetAudioStreamURL(ctx, next.ID)
+			if err != nil {
+				log.Printf("Failed to get stream url for %s: %v", next.ID, err)
+				fyne.Do(func() {
+					mw.playNext(false)
+				})
+				return
+			}
+			streamURL = u
+		}
+
+		err := mw.player.PlayStream(ctx, streamURL, func(streamErr error) {
+			fyne.Do(func() {
+				if mw.cfg.Autoplay {
+					mw.playNext(false)
+				} else {
+					mw.player.Stop()
+					mw.queueMgr.SetCurrentTrack(nil)
+					mw.updateTransportUI()
+					mw.refreshViews()
+				}
+			})
+		})
+		if err != nil {
+			log.Printf("PlayStream error: %v", err)
+		}
+	}()
+}
+
+func (mw *MainWindow) skipCurrent() {
+	mw.player.Stop()
+	mw.playNext(true)
+}
+
+func (mw *MainWindow) refreshViews() {
+	if mw.playerView != nil {
+		mw.playerView.Refresh()
+	}
+}
+
+func (mw *MainWindow) startTicker() {
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-mw.tickerDone:
+				return
+			case <-ticker.C:
+				fyne.Do(func() {
+					if mw.player.IsPlaying() {
+						mw.updateTransportUI()
+					}
+				})
+			}
+		}
+	}()
+}
+
+// Close shuts down background tickers and resources.
+func (mw *MainWindow) Close() {
+	select {
+	case <-mw.tickerDone:
+	default:
+		close(mw.tickerDone)
+	}
+	if mw.player != nil {
+		_ = mw.player.Close()
+	}
+	if mw.twitchClient != nil {
+		mw.twitchClient.Disconnect()
+	}
+}
+
+// ShowAndRun displays the window and starts the Fyne event loop.
+func (mw *MainWindow) ShowAndRun() {
+	mw.startTicker()
+	mw.Window.ShowAndRun()
+}
