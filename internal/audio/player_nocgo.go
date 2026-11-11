@@ -85,7 +85,7 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 	go func() {
 		<-ctx.Done()
 		p.playing.Store(false)
-		if onFinished != nil {
+		if onFinished != nil && ctx.Err() == nil {
 			onFinished(nil)
 		}
 	}()

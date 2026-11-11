@@ -17,7 +17,7 @@ import (
 	"github.com/mrpoundsign/CrowdDJ/internal/queue"
 )
 
-// PlayerTabView hosts the Quick Add bar and tabbed queue views (Requests, Backup Playlist, Approvals, History).
+// PlayerTabView hosts the unified Queue and History interface matching the reference design.
 type PlayerTabView struct {
 	window   fyne.Window
 	cfg      *config.Config
@@ -25,91 +25,121 @@ type PlayerTabView struct {
 	player   *audio.StreamPlayer
 	resolver media.Resolver
 
-	// Quick Add
-	addEntry    *widget.Entry
-	addReqBtn   *widget.Button
-	addBackBtn  *widget.Button
+	// View Mode: "queue" or "history"
+	viewMode string
+
+	// Top Bar controls
+	queueModeBtn   *widget.Button
+	historyModeBtn *widget.Button
+	approveCheck   *widget.Check
+	helpBtn        *widget.Button
+
+	// Quick Add Media Input
+	addEntry     *ScrollFriendlyEntry
+	addBtn       *widget.Button
 	addStatusLbl *widget.Label
 
-	// Queue Containers
-	reqListContainer  *fyne.Container
-	backListContainer *fyne.Container
-	apprListContainer *fyne.Container
-	histListContainer *fyne.Container
+	// Main list content
+	contentBox      *fyne.Container
+	scrollContainer *container.Scroll
 
-	// Subtabs
-	queueTabs *container.AppTabs
-	reqTab    *container.TabItem
-	backTab   *container.TabItem
-	apprTab   *container.TabItem
-	histTab   *container.TabItem
+	// Backup playlist display pagination
+	showMoreBackup bool
 
 	onTrackChanged func()
 }
 
-// NewPlayerTabView creates the Player tab view.
+// NewPlayerTabView creates a new unified player tab view.
 func NewPlayerTabView(w fyne.Window, cfg *config.Config, qm *queue.Manager, p *audio.StreamPlayer, res media.Resolver, onTrackChanged func()) *PlayerTabView {
-	v := &PlayerTabView{
+	return &PlayerTabView{
 		window:         w,
 		cfg:            cfg,
 		queueMgr:       qm,
 		player:         p,
 		resolver:       res,
+		viewMode:       "queue",
+		showMoreBackup: false,
 		onTrackChanged: onTrackChanged,
 	}
-	return v
 }
 
 // Build creates the Fyne canvas object for the Player tab.
 func (v *PlayerTabView) Build() fyne.CanvasObject {
-	// 1. Quick Add Bar
-	v.addEntry = widget.NewEntry()
-	v.addEntry.SetPlaceHolder("Enter YouTube URL, video ID, or song search keywords (e.g. Queen Bohemian Rhapsody)...")
-	v.addStatusLbl = widget.NewLabel("")
-
-	v.addReqBtn = widget.NewButtonWithIcon("Add Request", theme.ContentAddIcon(), func() {
-		v.handleAddSong(false)
+	// 1. Top Navigation Bar: [Queue] [History] on left, [Approve requests first (?)] on right
+	v.queueModeBtn = widget.NewButton("Queue", func() {
+		v.viewMode = "queue"
+		v.updateModeButtons()
+		v.Refresh()
 	})
-	v.addReqBtn.Importance = widget.HighImportance
+	v.historyModeBtn = widget.NewButton("History", func() {
+		v.viewMode = "history"
+		v.updateModeButtons()
+		v.Refresh()
+	})
+	v.updateModeButtons()
 
-	v.addBackBtn = widget.NewButtonWithIcon("Add to Backup", theme.MediaMusicIcon(), func() {
-		v.handleAddSong(true)
+	modeBox := container.NewHBox(v.queueModeBtn, v.historyModeBtn)
+
+	v.approveCheck = widget.NewCheck("Approve requests first", func(b bool) {
+		v.cfg.ApproveRequestsFirst = b
+		_ = v.cfg.Save()
+		v.Refresh()
+	})
+	v.approveCheck.SetChecked(v.cfg.ApproveRequestsFirst)
+
+	v.helpBtn = widget.NewButtonWithIcon("", theme.HelpIcon(), func() {
+		dialog.ShowInformation(
+			"Approve requests first",
+			"When enabled, incoming requests wait for you or a mod before joining the active queue.",
+			v.window,
+		)
 	})
 
+	rightControls := container.NewHBox(v.approveCheck, v.helpBtn)
+	topBar := container.NewBorder(nil, nil, modeBox, rightControls)
+
+	// 2. Add Media Input Bar: [Paste a YouTube link or video ID] [+ Add media]
+	v.addEntry = NewScrollEntry()
+	v.addEntry.SetPlaceHolder("Paste a YouTube link or video ID (or keywords to search)...")
 	v.addEntry.OnSubmitted = func(_ string) {
 		v.handleAddSong(false)
 	}
 
-	addButtons := container.NewHBox(v.addReqBtn, v.addBackBtn)
-	addRow := container.NewBorder(nil, nil, nil, addButtons, v.addEntry)
-	quickAddCard := container.NewVBox(
-		widget.NewLabelWithStyle("Manual Add Song (Streamer / Mod Quick Add)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		addRow,
+	v.addBtn = widget.NewButtonWithIcon("Add media", theme.ContentAddIcon(), func() {
+		v.handleAddSong(false)
+	})
+	v.addBtn.Importance = widget.HighImportance
+
+	v.addStatusLbl = widget.NewLabel("")
+
+	inputRow := container.NewBorder(nil, nil, nil, v.addBtn, v.addEntry)
+
+	headerBlock := container.NewVBox(
+		topBar,
+		inputRow,
 		v.addStatusLbl,
+		widget.NewSeparator(),
 	)
 
-	// 2. Queue lists containers
-	v.reqListContainer = container.NewVBox()
-	v.backListContainer = container.NewVBox()
-	v.apprListContainer = container.NewVBox()
-	v.histListContainer = container.NewVBox()
-
-	reqScroll := container.NewVScroll(v.reqListContainer)
-	backScroll := container.NewVScroll(v.backListContainer)
-	apprScroll := container.NewVScroll(v.apprListContainer)
-	histScroll := container.NewVScroll(v.histListContainer)
-
-	v.reqTab = container.NewTabItem("Requests (0)", reqScroll)
-	v.backTab = container.NewTabItem("Backup Playlist (0)", backScroll)
-	v.apprTab = container.NewTabItem("Approval Queue (0)", apprScroll)
-	v.histTab = container.NewTabItem("History (0)", histScroll)
-
-	v.queueTabs = container.NewAppTabs(v.reqTab, v.backTab, v.apprTab, v.histTab)
-	v.queueTabs.SetTabLocation(container.TabLocationTop)
+	// 3. Scrollable Content Area
+	v.contentBox = container.NewVBox()
+	v.scrollContainer = container.NewVScroll(v.contentBox)
 
 	v.Refresh()
 
-	return container.NewBorder(quickAddCard, nil, nil, nil, v.queueTabs)
+	return container.NewBorder(headerBlock, nil, nil, nil, v.scrollContainer)
+}
+
+func (v *PlayerTabView) updateModeButtons() {
+	if v.viewMode == "queue" {
+		v.queueModeBtn.Importance = widget.HighImportance
+		v.historyModeBtn.Importance = widget.MediumImportance
+	} else {
+		v.queueModeBtn.Importance = widget.MediumImportance
+		v.historyModeBtn.Importance = widget.HighImportance
+	}
+	v.queueModeBtn.Refresh()
+	v.historyModeBtn.Refresh()
 }
 
 func (v *PlayerTabView) handleAddSong(isBackup bool) {
@@ -119,8 +149,7 @@ func (v *PlayerTabView) handleAddSong(isBackup bool) {
 		return
 	}
 
-	v.addReqBtn.Disable()
-	v.addBackBtn.Disable()
+	v.addBtn.Disable()
 	v.addStatusLbl.SetText("Resolving track via zero-auth YouTube...")
 
 	go func() {
@@ -129,8 +158,7 @@ func (v *PlayerTabView) handleAddSong(isBackup bool) {
 
 		track, err := v.resolver.Resolve(ctx, query)
 		fyne.Do(func() {
-			v.addReqBtn.Enable()
-			v.addBackBtn.Enable()
+			v.addBtn.Enable()
 
 			if err != nil {
 				v.addStatusLbl.SetText(fmt.Sprintf("Failed to resolve track: %v", err))
@@ -160,124 +188,40 @@ func (v *PlayerTabView) handleAddSong(isBackup bool) {
 			v.addEntry.SetText("")
 			v.Refresh()
 
-			if v.queueMgr.CurrentTrack() == nil {
-				if v.onTrackChanged != nil {
-					v.onTrackChanged()
-				}
+			if v.queueMgr.CurrentTrack() == nil && v.onTrackChanged != nil {
+				v.onTrackChanged()
 			}
 		})
 	}()
 }
 
-// Refresh re-renders the contents of all queue tabs.
+// Refresh re-renders the unified content according to the active mode (Queue vs History).
 func (v *PlayerTabView) Refresh() {
+	if v.contentBox == nil {
+		return
+	}
+
+	v.contentBox.Objects = nil
 	snap := v.queueMgr.Snapshot()
 
-	// 1. Update tab titles
-	v.reqTab.Text = fmt.Sprintf("Requests (%d)", len(snap.RequestQueue))
-	v.backTab.Text = fmt.Sprintf("Backup Playlist (%d)", len(snap.BackupQueue))
-	v.apprTab.Text = fmt.Sprintf("Approval Queue (%d)", len(snap.ApprovalQueue))
-	v.histTab.Text = fmt.Sprintf("History (%d)", len(snap.History))
-	if v.queueTabs != nil {
-		v.queueTabs.Refresh()
+	if v.viewMode == "history" {
+		v.renderHistoryView(snap)
+	} else {
+		v.renderQueueView(snap)
 	}
 
-	// 2. Render Request Queue
-	v.reqListContainer.Objects = nil
-	if len(snap.RequestQueue) == 0 {
-		v.reqListContainer.Add(widget.NewLabelWithStyle("No songs currently in the request queue. Viewers can request with !sr in chat.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
-	} else {
-		for i, t := range snap.RequestQueue {
-			idx := i + 1
-			track := t
-			posLbl := widget.NewLabelWithStyle(fmt.Sprintf("#%d", idx), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
-			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), track.Requester))
-			infoBox := container.NewVBox(titleLbl, subLbl)
+	v.contentBox.Refresh()
+}
 
-			playNowBtn := widget.NewButtonWithIcon("Play Now", theme.MediaPlayIcon(), func() {
-				if _, err := v.queueMgr.RemoveRequest(track.ID); err == nil {
-					v.queueMgr.SetCurrentTrack(track)
-					if v.onTrackChanged != nil {
-						v.onTrackChanged()
-					}
-					v.Refresh()
-				}
-			})
+func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
+	// A. Pending Approvals section (if enabled and non-empty)
+	if v.cfg.ApproveRequestsFirst && len(snap.ApprovalQueue) > 0 {
+		apprHeader := widget.NewLabelWithStyle(fmt.Sprintf("PENDING APPROVAL (%d)", len(snap.ApprovalQueue)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		v.contentBox.Add(apprHeader)
 
-			bumpBtn := widget.NewButtonWithIcon("Top", theme.MoveUpIcon(), func() {
-				_ = v.queueMgr.BumpToTop(track.ID)
-				v.Refresh()
-			})
-
-			remBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_, _ = v.queueMgr.RemoveRequest(track.ID)
-				v.Refresh()
-			})
-
-			banBtn := widget.NewButtonWithIcon("Ban", theme.CancelIcon(), func() {
-				dialog.ShowConfirm("Ban Requester", fmt.Sprintf("Ban @%s from requesting songs?", track.Requester), func(confirm bool) {
-					if confirm {
-						v.cfg.BannedUsers = append(v.cfg.BannedUsers, track.Requester)
-						_ = v.cfg.Save()
-						_, _ = v.queueMgr.RemoveRequest(track.ID)
-						v.Refresh()
-					}
-				}, v.window)
-			})
-
-			actions := container.NewHBox(playNowBtn, bumpBtn, remBtn, banBtn)
-			row := container.NewBorder(nil, nil, posLbl, actions, infoBox)
-			v.reqListContainer.Add(row)
-			v.reqListContainer.Add(widget.NewSeparator())
-		}
-	}
-
-	// 3. Render Backup Playlist
-	v.backListContainer.Objects = nil
-	if len(snap.BackupQueue) == 0 {
-		v.backListContainer.Add(widget.NewLabelWithStyle("No backup playlist loaded. Set a public YouTube playlist in Settings.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
-	} else {
-		shuffleBtn := widget.NewButtonWithIcon("Shuffle Backup Playlist", theme.ViewRefreshIcon(), func() {
-			v.queueMgr.ShuffleBackup()
-			v.Refresh()
-		})
-		v.backListContainer.Add(container.NewHBox(shuffleBtn, widget.NewLabel(fmt.Sprintf("Playing track #%d of %d", snap.BackupIndex+1, len(snap.BackupQueue)))))
-		v.backListContainer.Add(widget.NewSeparator())
-
-		for i, t := range snap.BackupQueue {
-			idx := i + 1
-			track := t
-			prefix := fmt.Sprintf("%d.", idx)
-			if i == snap.BackupIndex {
-				prefix = "▶ " + prefix
-			}
-			posLbl := widget.NewLabelWithStyle(prefix, fyne.TextAlignCenter, fyne.TextStyle{Bold: i == snap.BackupIndex})
-			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: i == snap.BackupIndex})
-			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s", track.Artist, track.DurationString()))
-			infoBox := container.NewVBox(titleLbl, subLbl)
-
-			playBtn := widget.NewButtonWithIcon("Play", theme.MediaPlayIcon(), func() {
-				v.queueMgr.SetCurrentTrack(track)
-				if v.onTrackChanged != nil {
-					v.onTrackChanged()
-				}
-				v.Refresh()
-			})
-
-			row := container.NewBorder(nil, nil, posLbl, playBtn, infoBox)
-			v.backListContainer.Add(row)
-			v.backListContainer.Add(widget.NewSeparator())
-		}
-	}
-
-	// 4. Render Approval Queue
-	v.apprListContainer.Objects = nil
-	if len(snap.ApprovalQueue) == 0 {
-		v.apprListContainer.Add(widget.NewLabelWithStyle("No pending requests awaiting approval.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
-	} else {
 		for _, t := range snap.ApprovalQueue {
 			track := t
+			thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
 			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), track.Requester))
 			infoBox := container.NewVBox(titleLbl, subLbl)
@@ -304,40 +248,169 @@ func (v *PlayerTabView) Refresh() {
 			})
 
 			actions := container.NewHBox(appBtn, rejBtn, banBtn)
-			row := container.NewBorder(nil, nil, nil, actions, infoBox)
-			v.apprListContainer.Add(row)
-			v.apprListContainer.Add(widget.NewSeparator())
+			row := container.NewBorder(nil, nil, thumb, actions, infoBox)
+			v.contentBox.Add(row)
 		}
+		v.contentBox.Add(widget.NewSeparator())
 	}
 
-	// 5. Render History
-	v.histListContainer.Objects = nil
-	if len(snap.History) == 0 {
-		v.histListContainer.Add(widget.NewLabelWithStyle("No previously played songs yet.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
+	// B. UP NEXT Section
+	upNextHeader := container.NewBorder(
+		nil, nil,
+		widget.NewLabelWithStyle("UP NEXT", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewButtonWithIcon("", theme.MoreVerticalIcon(), func() {
+			v.showQueueOptionsMenu()
+		}),
+	)
+	v.contentBox.Add(upNextHeader)
+
+	if len(snap.RequestQueue) == 0 {
+		// Empty queue banner matching screenshot
+		emptyCard := widget.NewCard("", "", container.NewHBox(
+			widget.NewIcon(theme.MediaMusicIcon()),
+			widget.NewLabel("Your queue is empty, so your backup playlist is playing. Requests jump in ahead of it."),
+		))
+		v.contentBox.Add(emptyCard)
 	} else {
-		for _, t := range snap.History {
+		for i, t := range snap.RequestQueue {
+			idx := i + 1
 			track := t
-			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{})
-			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s", track.Artist, track.DurationString()))
+			dotsLbl := widget.NewLabelWithStyle(fmt.Sprintf("⋮⋮ #%d", idx), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+			thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
+			leftBox := container.NewHBox(dotsLbl, thumb)
+
+			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), track.Requester))
 			infoBox := container.NewVBox(titleLbl, subLbl)
 
-			requeueBtn := widget.NewButtonWithIcon("Re-queue", theme.MediaReplayIcon(), func() {
-				copyTrack := *track
-				copyTrack.IsBackup = false
-				copyTrack.Requester = "Streamer"
-				copyTrack.Paid = true
-				_, _, _ = v.queueMgr.AddRequest(&copyTrack, []string{config.UserLevelBroadcaster})
+			playNowBtn := widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
+				if _, err := v.queueMgr.RemoveRequest(track.ID); err == nil {
+					v.queueMgr.SetCurrentTrack(track)
+					if v.onTrackChanged != nil {
+						v.onTrackChanged()
+					}
+					v.Refresh()
+				}
+			})
+
+			bumpBtn := widget.NewButtonWithIcon("", theme.MoveUpIcon(), func() {
+				_ = v.queueMgr.BumpToTop(track.ID)
 				v.Refresh()
 			})
 
-			row := container.NewBorder(nil, nil, nil, requeueBtn, infoBox)
-			v.histListContainer.Add(row)
-			v.histListContainer.Add(widget.NewSeparator())
+			remBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				_, _ = v.queueMgr.RemoveRequest(track.ID)
+				v.Refresh()
+			})
+
+			actions := container.NewHBox(playNowBtn, bumpBtn, remBtn)
+			row := container.NewBorder(nil, nil, leftBox, actions, infoBox)
+			v.contentBox.Add(row)
 		}
 	}
 
-	v.reqListContainer.Refresh()
-	v.backListContainer.Refresh()
-	v.apprListContainer.Refresh()
-	v.histListContainer.Refresh()
+	v.contentBox.Add(widget.NewSeparator())
+
+	// C. THEN FROM YOUR BACKUP PLAYLIST Section
+	backupHeader := widget.NewLabelWithStyle("THEN FROM YOUR BACKUP PLAYLIST", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.contentBox.Add(backupHeader)
+
+	if len(snap.BackupQueue) == 0 {
+		emptyBackupLbl := widget.NewLabelWithStyle("No backup playlist loaded. Set a public YouTube playlist in Settings.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+		v.contentBox.Add(emptyBackupLbl)
+		return
+	}
+
+	// Calculate tracks to display starting from BackupIndex
+	totalBackup := len(snap.BackupQueue)
+	displayLimit := 5
+	if v.showMoreBackup {
+		displayLimit = 25
+	}
+
+	count := 0
+	for i := 0; i < totalBackup && count < displayLimit; i++ {
+		curIdx := (snap.BackupIndex + i) % totalBackup
+		track := snap.BackupQueue[curIdx]
+		count++
+
+		dotsLbl := widget.NewLabelWithStyle("⋮⋮", fyne.TextAlignCenter, fyne.TextStyle{})
+		thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
+		leftBox := container.NewHBox(dotsLbl, thumb)
+
+		titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: (i == 0)})
+		subLbl := widget.NewLabel(fmt.Sprintf("%s • %s", track.Artist, track.DurationString()))
+		infoBox := container.NewVBox(titleLbl, subLbl)
+
+		// "+" icon to add this backup song straight to the UP NEXT requests queue
+		addUpNextBtn := widget.NewButtonWithIcon("", theme.ContentAddIcon(), func() {
+			copyTrack := *track
+			copyTrack.IsBackup = false
+			copyTrack.Requester = "Streamer"
+			copyTrack.Paid = true
+			_, _, _ = v.queueMgr.AddRequest(&copyTrack, []string{config.UserLevelBroadcaster})
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Jumped %q into Up Next queue.", track.Title))
+			v.Refresh()
+		})
+
+		row := container.NewBorder(nil, nil, leftBox, addUpNextBtn, infoBox)
+		v.contentBox.Add(row)
+	}
+
+	if totalBackup > 5 {
+		moreBtnText := "Show more"
+		if v.showMoreBackup {
+			moreBtnText = "Show less"
+		}
+		showMoreBtn := widget.NewButton(moreBtnText, func() {
+			v.showMoreBackup = !v.showMoreBackup
+			v.Refresh()
+		})
+		v.contentBox.Add(container.NewCenter(showMoreBtn))
+	}
+}
+
+func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
+	histHeader := widget.NewLabelWithStyle("PLAYED HISTORY", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.contentBox.Add(histHeader)
+
+	if len(snap.History) == 0 {
+		v.contentBox.Add(widget.NewLabelWithStyle("No previously played songs yet.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
+		return
+	}
+
+	for _, t := range snap.History {
+		track := t
+		thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
+		titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		requester := track.Requester
+		if requester == "" || track.IsBackup {
+			requester = "Backup Playlist"
+		}
+		subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), requester))
+		infoBox := container.NewVBox(titleLbl, subLbl)
+
+		requeueBtn := widget.NewButtonWithIcon("Re-queue", theme.MediaReplayIcon(), func() {
+			copyTrack := *track
+			copyTrack.IsBackup = false
+			copyTrack.Requester = "Streamer"
+			copyTrack.Paid = true
+			_, _, _ = v.queueMgr.AddRequest(&copyTrack, []string{config.UserLevelBroadcaster})
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Re-queued %q to Up Next.", track.Title))
+			v.Refresh()
+		})
+
+		row := container.NewBorder(nil, nil, thumb, requeueBtn, infoBox)
+		v.contentBox.Add(row)
+		v.contentBox.Add(widget.NewSeparator())
+	}
+}
+
+func (v *PlayerTabView) showQueueOptionsMenu() {
+	dialog.ShowConfirm("Clear Requests Queue", "Are you sure you want to clear all viewer song requests?", func(confirm bool) {
+		if confirm {
+			v.queueMgr.ClearRequests()
+			v.Refresh()
+		}
+	}, v.window)
 }

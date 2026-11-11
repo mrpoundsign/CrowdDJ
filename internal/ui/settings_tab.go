@@ -32,30 +32,30 @@ type SettingsTabView struct {
 	approveCheck   *widget.Check
 
 	// Queue & Limits
-	queueLimitEntry   *widget.Entry
-	maxDurMinEntry    *widget.Entry
-	maxDurSecEntry    *widget.Entry
-	maxFreePerUserEnt *widget.Entry
-	maxPaidPerUserEnt *widget.Entry
+	queueLimitEntry   *ScrollFriendlyEntry
+	maxDurMinEntry    *ScrollFriendlyEntry
+	maxDurSecEntry    *ScrollFriendlyEntry
+	maxFreePerUserEnt *ScrollFriendlyEntry
+	maxPaidPerUserEnt *ScrollFriendlyEntry
 
 	// Backup Playlist
-	backupUrlEntry   *widget.Entry
+	backupUrlEntry   *ScrollFriendlyEntry
 	backupLoadBtn    *widget.Button
 	backupStatusLbl  *widget.Label
 	backupShuffleChk *widget.Check
 	requestsCutInChk *widget.Check
 
 	// Chat & Loyalty
-	loyaltyCostEntry *widget.Entry
-	subDiscountEntry *widget.Entry
+	loyaltyCostEntry *ScrollFriendlyEntry
+	subDiscountEntry *ScrollFriendlyEntry
 	minUserLevelSel  *widget.Select
 	exemptLevelSel   *widget.Select
 	skipVotingCheck  *widget.Check
-	votesReqEntry    *widget.Entry
+	votesReqEntry    *ScrollFriendlyEntry
 
 	// Player
 	autoplayCheck   *widget.Check
-	delayVideosEnt  *widget.Entry
+	delayVideosEnt  *ScrollFriendlyEntry
 	deviceSelect    *widget.Select
 	deviceRefreshBtn *widget.Button
 	deviceMap       map[string]string // friendly name -> device ID hex
@@ -63,10 +63,10 @@ type SettingsTabView struct {
 	// Content Filters
 	limitToMusicChk *widget.Check
 	autoFilterSel   *widget.Select
-	streamLocEntry  *widget.Entry
-	blacklistEntry  *widget.Entry
+	streamLocEntry  *ScrollFriendlyEntry
+	blacklistEntry  *ScrollFriendlyEntry
 	blacklistBox    *fyne.Container
-	bannedTagEntry  *widget.Entry
+	bannedTagEntry  *ScrollFriendlyEntry
 	bannedTagsBox   *fyne.Container
 
 	// Banned Users
@@ -137,19 +137,19 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	))
 
 	// 2. Queue and Limits
-	v.queueLimitEntry = widget.NewEntry()
+	v.queueLimitEntry = NewScrollEntry()
 	v.queueLimitEntry.SetText(strconv.Itoa(v.cfg.QueueLimit))
 
-	v.maxDurMinEntry = widget.NewEntry()
+	v.maxDurMinEntry = NewScrollEntry()
 	v.maxDurMinEntry.SetText(strconv.Itoa(v.cfg.MaxFreeDurationMinutes))
 
-	v.maxDurSecEntry = widget.NewEntry()
+	v.maxDurSecEntry = NewScrollEntry()
 	v.maxDurSecEntry.SetText(strconv.Itoa(v.cfg.MaxFreeDurationSeconds))
 
-	v.maxFreePerUserEnt = widget.NewEntry()
+	v.maxFreePerUserEnt = NewScrollEntry()
 	v.maxFreePerUserEnt.SetText(strconv.Itoa(v.cfg.MaxFreeRequestsPerUser))
 
-	v.maxPaidPerUserEnt = widget.NewEntry()
+	v.maxPaidPerUserEnt = NewScrollEntry()
 	v.maxPaidPerUserEnt.SetText(strconv.Itoa(v.cfg.MaxPaidRequestsPerUser))
 
 	limitsForm := widget.NewForm(
@@ -162,7 +162,7 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	limitsCard := widget.NewCard("Queue and limits", "How long the queue can get, how long a request can run, and how many each viewer gets", limitsForm)
 
 	// 3. Backup Playlist
-	v.backupUrlEntry = widget.NewEntry()
+	v.backupUrlEntry = NewScrollEntry()
 	v.backupUrlEntry.SetPlaceHolder("https://music.youtube.com/playlist?list=... or https://www.youtube.com/playlist?list=...")
 	v.backupUrlEntry.SetText(v.cfg.BackupPlaylistURL)
 
@@ -194,10 +194,10 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	backupCard := widget.NewCard("Backup playlist", "Plays when the queue is empty, so the stream is never silent", backupBox)
 
 	// 4. Chat and Loyalty
-	v.loyaltyCostEntry = widget.NewEntry()
+	v.loyaltyCostEntry = NewScrollEntry()
 	v.loyaltyCostEntry.SetText(strconv.Itoa(v.cfg.LoyaltyCost))
 
-	v.subDiscountEntry = widget.NewEntry()
+	v.subDiscountEntry = NewScrollEntry()
 	v.subDiscountEntry.SetText(strconv.Itoa(v.cfg.SubscriberDiscount))
 
 	roles := []string{
@@ -227,7 +227,7 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	})
 	v.skipVotingCheck.SetChecked(v.cfg.EnableSkipVoting)
 
-	v.votesReqEntry = widget.NewEntry()
+	v.votesReqEntry = NewScrollEntry()
 	v.votesReqEntry.SetText(strconv.Itoa(v.cfg.VotesRequired))
 
 	loyaltyForm := widget.NewForm(
@@ -247,7 +247,7 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	})
 	v.autoplayCheck.SetChecked(v.cfg.Autoplay)
 
-	v.delayVideosEnt = widget.NewEntry()
+	v.delayVideosEnt = NewScrollEntry()
 	v.delayVideosEnt.SetText(strconv.Itoa(v.cfg.DelayBetweenVideos))
 
 	v.deviceSelect = widget.NewSelect([]string{"Default Audio Device"}, func(s string) {
@@ -314,12 +314,12 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 		v.autoFilterSel.SetSelected(config.AutoFilterLow + " (65%+ rating, 5k+ views)")
 	}
 
-	v.streamLocEntry = widget.NewEntry()
+	v.streamLocEntry = NewScrollEntry()
 	v.streamLocEntry.SetPlaceHolder("Type country code (e.g. US, Any)")
 	v.streamLocEntry.SetText(v.cfg.StreamLocation)
 
 	// Video Blacklist UI
-	v.blacklistEntry = widget.NewEntry()
+	v.blacklistEntry = NewScrollEntry()
 	v.blacklistEntry.SetPlaceHolder("Enter YouTube URL or Video ID and click Add...")
 	v.blacklistBox = container.NewVBox()
 	v.refreshBlacklistBox()
@@ -336,7 +336,7 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	blacklistInput := container.NewBorder(nil, nil, nil, addBlacklistBtn, v.blacklistEntry)
 
 	// Banned Tags UI
-	v.bannedTagEntry = widget.NewEntry()
+	v.bannedTagEntry = NewScrollEntry()
 	v.bannedTagEntry.SetPlaceHolder("Enter tag (e.g. 4chan, troll) and click Add...")
 	v.bannedTagsBox = container.NewVBox()
 	v.refreshBannedTagsBox()

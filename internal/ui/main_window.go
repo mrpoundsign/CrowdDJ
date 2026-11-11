@@ -56,6 +56,7 @@ type MainWindow struct {
 	simulatorView   *SimulatorTabView
 
 	curCancel  context.CancelFunc
+	playGen    uint64
 	tickerDone chan struct{}
 }
 
@@ -295,6 +296,9 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 	mw.updateTransportUI()
 	mw.refreshViews()
 
+	mw.playGen++
+	currentGen := mw.playGen
+
 	go func() {
 		// Delay between videos if configured
 		if mw.cfg.DelayBetweenVideos > 0 {
@@ -310,15 +314,25 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 			if err != nil {
 				log.Printf("Failed to get stream url for %s: %v", next.ID, err)
 				fyne.Do(func() {
-					mw.playNext(false)
+					if mw.playGen == currentGen {
+						mw.playNext(false)
+					}
 				})
 				return
 			}
 			streamURL = u
 		}
 
+		if mw.playGen != currentGen {
+			cancel()
+			return
+		}
+
 		err := mw.player.PlayStream(ctx, streamURL, func(streamErr error) {
 			fyne.Do(func() {
+				if mw.playGen != currentGen {
+					return
+				}
 				if mw.cfg.Autoplay {
 					mw.playNext(false)
 				} else {

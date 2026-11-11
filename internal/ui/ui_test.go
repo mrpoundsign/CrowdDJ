@@ -3,6 +3,7 @@ package ui
 import (
 	"testing"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
 	"github.com/mrpoundsign/CrowdDJ/internal/audio"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
@@ -37,6 +38,12 @@ func TestUIComponentsBuild(t *testing.T) {
 	}
 	playerView.Refresh()
 
+	// Switch to history mode and back
+	playerView.viewMode = "history"
+	playerView.Refresh()
+	playerView.viewMode = "queue"
+	playerView.Refresh()
+
 	// 2. Test SettingsTabView build
 	settingsView := NewSettingsTabView(testWin, cfg, qm, p, res, nil)
 	settingsObj := settingsView.Build()
@@ -66,5 +73,19 @@ func TestUIComponentsBuild(t *testing.T) {
 	defer mw.Close()
 	if mw.Window == nil {
 		t.Errorf("MainWindow.Window is nil")
+	}
+
+	// 6. Test ScrollFriendlyEntry focus behaviors
+	entry := NewScrollEntry()
+	if entry.Scroll != fyne.ScrollNone {
+		t.Errorf("expected ScrollNone when unfocused, got %v", entry.Scroll)
+	}
+	entry.FocusGained()
+	if entry.Scroll != fyne.ScrollHorizontalOnly {
+		t.Errorf("expected ScrollHorizontalOnly when focused, got %v", entry.Scroll)
+	}
+	entry.FocusLost()
+	if entry.Scroll != fyne.ScrollNone {
+		t.Errorf("expected ScrollNone when focus lost, got %v", entry.Scroll)
 	}
 }

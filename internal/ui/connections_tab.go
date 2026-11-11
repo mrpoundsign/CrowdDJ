@@ -39,13 +39,13 @@ type ConnectionsTabView struct {
 
 	// Twitch
 	twitchStatusLbl  *widget.Label
-	channelEntry     *widget.Entry
+	channelEntry     *ScrollFriendlyEntry
 	quickConnectBtn  *widget.Button
 	deviceAuthBtn    *widget.Button
 	disconnectBtn    *widget.Button
 	chatReplyCheck   *widget.Check
 	chatReplyHint    *widget.Label
-	rewardTitleEntry *widget.Entry
+	rewardTitleEntry *ScrollFriendlyEntry
 	rewardHint       *widget.Label
 
 	onSave func()
@@ -113,7 +113,7 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 
 	// 3. Twitch Integration Card
 	v.twitchStatusLbl = widget.NewLabel("⚪ Twitch: Disconnected")
-	v.channelEntry = widget.NewEntry()
+	v.channelEntry = NewScrollEntry()
 	v.channelEntry.SetPlaceHolder("Enter Twitch channel name (e.g. mrpoundsign)...")
 	v.channelEntry.SetText(v.cfg.Twitch.Channel)
 
@@ -150,7 +150,7 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 
 	v.chatReplyHint = widget.NewLabelWithStyle("🔒 Chat replies require Twitch OAuth. Click Authorize above to enable.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 
-	v.rewardTitleEntry = widget.NewEntry()
+	v.rewardTitleEntry = NewScrollEntry()
 	v.rewardTitleEntry.SetPlaceHolder("Custom Reward title (e.g. Song Request)...")
 	v.rewardTitleEntry.SetText(v.cfg.Twitch.RewardTitle)
 	v.rewardTitleEntry.OnChanged = func(s string) {

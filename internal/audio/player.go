@@ -315,10 +315,11 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 	p.paused.Store(false)
 
 	go func() {
+		var naturalFinish bool
 		defer func() {
 			_ = cmd.Wait()
 			p.playing.Store(false)
-			if onFinished != nil {
+			if naturalFinish && onFinished != nil && streamCtx.Err() == nil {
 				onFinished(nil)
 			}
 		}()
@@ -366,6 +367,7 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 				drained := p.cursor >= len(p.buffer)
 				p.bufMu.Unlock()
 				if drained {
+					naturalFinish = true
 					return
 				}
 			}
