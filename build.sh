@@ -12,6 +12,9 @@ set -euo pipefail
 TARGET="${1:-win}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_OUTPUT="$ROOT_DIR/crowddj.exe"
+DIST_DIR="$ROOT_DIR/dist"
+VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION#v}"
 
 # Ensure asdf, brew, and local go tools are in PATH
 for dir in "/home/linuxbrew/.linuxbrew/bin" "/home/linuxbrew/.linuxbrew/sbin" "$HOME/.asdf/shims" "$HOME/.asdf/bin" "$HOME/go/bin" "/usr/local/go/bin"; do
@@ -53,7 +56,7 @@ build_win() {
     GOOS=windows \
     GOARCH=amd64 \
         go build -trimpath \
-        -ldflags="-H windowsgui -s -w -extldflags '-static-libgcc'" \
+        -ldflags="-H windowsgui -s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=v${VERSION} -extldflags '-static-libgcc'" \
         -o "$BIN_OUTPUT" \
         ./cmd/crowddj
 
@@ -63,20 +66,87 @@ build_win() {
     echo "✓ Successfully built $BIN_OUTPUT"
 }
 
+build_installer() {
+    build_win
+
+    local installer_syso="$ROOT_DIR/cmd/installer/rsrc_windows_amd64.syso"
+    if command -v x86_64-w64-mingw32-windres &>/dev/null && [ -f "$ROOT_DIR/assets/icon.ico" ]; then
+        echo "==> Compiling installer icon resources (.syso)..."
+        local rc_file="$ROOT_DIR/cmd/installer/icon.rc"
+        echo 'IDI_ICON1 ICON "../../assets/icon.ico"' > "$rc_file"
+        (cd "$ROOT_DIR/cmd/installer" && x86_64-w64-mingw32-windres icon.rc -O coff -o "$installer_syso")
+        rm -f "$rc_file"
+    fi
+
+    echo "==> Staging Windows payload for setup installer..."
+    local inst_payload_dir="$ROOT_DIR/cmd/installer/payload"
+    mkdir -p "$inst_payload_dir" "$DIST_DIR"
+    rm -f "$inst_payload_dir/crowddj-core"* "$inst_payload_dir/LICENSE" "$inst_payload_dir/FyneApp.toml"
+    cp -f "$BIN_OUTPUT" "$inst_payload_dir/crowddj-core.exe"
+    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$inst_payload_dir/"
+    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$inst_payload_dir/"
+
+    echo "==> Building Fyne GUI installer CrowdDJ-Setup.exe v${VERSION}..."
+    CC=x86_64-w64-mingw32-gcc \
+    CGO_ENABLED=1 \
+    GOOS=windows \
+    GOARCH=amd64 \
+        go build -trimpath \
+        -ldflags="-H windowsgui -s -w -X main.AppVersion=${VERSION} -extldflags '-static-libgcc'" \
+        -o "$ROOT_DIR/CrowdDJ-Setup.exe" \
+        ./cmd/installer
+
+    # Also copy to dist with versioned name for release
+    cp -f "$ROOT_DIR/CrowdDJ-Setup.exe" "$DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
+
+    rm -f "$inst_payload_dir/crowddj-core"* "$inst_payload_dir/LICENSE" "$inst_payload_dir/FyneApp.toml"
+    rm -f "$installer_syso"
+
+    echo "✓ Successfully built $ROOT_DIR/CrowdDJ-Setup.exe and $DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
+}
+
+package_all() {
+    build_installer
+
+    echo "==> Packaging portable zip distribution..."
+    mkdir -p "$DIST_DIR"
+    local zip_name="CrowdDJ-v${VERSION}-windows-amd64.zip"
+    rm -f "$DIST_DIR/$zip_name"
+    if command -v zip >/dev/null 2>&1; then
+        (cd "$ROOT_DIR" && zip -j "$DIST_DIR/$zip_name" "crowddj.exe" LICENSE FyneApp.toml)
+    elif command -v python3 >/dev/null 2>&1; then
+        (cd "$ROOT_DIR" && python3 -c "import zipfile, os; z = zipfile.ZipFile('$DIST_DIR/$zip_name', 'w', zipfile.ZIP_DEFLATED); [z.write(f, arcname=f) for f in ['crowddj.exe', 'LICENSE', 'FyneApp.toml'] if os.path.exists(f)]; z.close()")
+    elif command -v powershell.exe >/dev/null 2>&1; then
+        powershell.exe -NoProfile -Command "Compress-Archive -Path 'crowddj.exe', 'LICENSE', 'FyneApp.toml' -DestinationPath '$DIST_DIR/$zip_name' -Force"
+    fi
+
+    echo "==> Consolidating release checksums..."
+    (cd "$DIST_DIR" && rm -f checksums.txt SHA256SUMS.txt && sha256sum * >> checksums.txt && sort -k2 -o checksums.txt checksums.txt && cp -f checksums.txt SHA256SUMS.txt)
+    echo "✓ Release artifacts packaged in $DIST_DIR:"
+    ls -la "$DIST_DIR"
+}
+
 case "$TARGET" in
-    win|all)
+    win)
         build_win
+        ;;
+    installer)
+        build_installer
+        ;;
+    package|all)
+        package_all
         ;;
     test)
         run_test
         ;;
     clean)
         echo "==> Cleaning build artifacts..."
-        rm -f "$BIN_OUTPUT"
+        rm -f "$BIN_OUTPUT" "$ROOT_DIR/CrowdDJ-Setup.exe"
+        rm -rf "$DIST_DIR"
         echo "✓ Clean complete."
         ;;
     *)
-        echo "Unknown target: $TARGET (use: win, test, clean)"
+        echo "Unknown target: $TARGET (use: win, installer, package, all, test, clean)"
         exit 1
         ;;
 esac

@@ -1,0 +1,120 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Determine Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Compute Version & Tag
+        id: meta
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF#refs/tags/v}"
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          else
+            RAW_VER="${{ github.event.inputs.version || '0.1.0' }}"
+            RAW_VER="${RAW_VER#v}"
+            TAG_NAME="v${RAW_VER}"
+          fi
+          echo "version=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build & Package Desktop GUI (Windows)
+    needs: meta
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: false
+
+      - name: Cache Go Modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-1.27-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-1.27-
+          save-always: true
+
+      - name: Install Cross-Compilation Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 zip \
+            libgl1-mesa-dev xorg-dev libasound2-dev
+
+      - name: Download Go Modules
+        run: go mod download
+
+      - name: Run Unit Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test
+
+      - name: Build & Package Windows Distribution & Installer
+        run: |
+          chmod +x ./build.sh
+          ./build.sh package
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/
+
+  release:
+    name: Consolidate Artifacts & Publish Release
+    needs: [meta, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: dist
+
+      - name: Consolidate Checksums
+        run: |
+          cd dist
+          rm -f checksums.txt SHA256SUMS.txt
+          sha256sum * >> checksums.txt
+          sort -k2 -o checksums.txt checksums.txt
+          cp -f checksums.txt SHA256SUMS.txt
+          echo "=== Final Consolidated Checksums ==="
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: CrowdDJ ${{ needs.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/*

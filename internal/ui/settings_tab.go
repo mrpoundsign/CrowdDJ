@@ -374,6 +374,27 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	v.refreshBannedUsersBox()
 	bannedCard := widget.NewCard("Banned users", "Ban someone from a row on the Player tab. Remove them here to unban", v.bannedUsersBox)
 
+	// 8. Updates & Version
+	versionLbl := widget.NewLabel("Current Version: v" + AppVersion)
+	updateStatusLbl := widget.NewLabel("")
+	checkOnStartupChk := widget.NewCheck("Check for updates automatically on startup", func(b bool) {
+		v.cfg.Update.CheckOnStartup = b
+		v.autoSave()
+	})
+	checkOnStartupChk.SetChecked(v.cfg.Update.CheckOnStartup)
+
+	checkNowBtn := widget.NewButtonWithIcon("Check for Updates Now", theme.ViewRefreshIcon(), func() {
+		TriggerManualUpdateCheck(v.window, v.cfg, func(msg string) {
+			updateStatusLbl.SetText(msg)
+		})
+	})
+	updatesBox := container.NewVBox(
+		versionLbl,
+		checkOnStartupChk,
+		container.NewHBox(checkNowBtn, updateStatusLbl),
+	)
+	updatesCard := widget.NewCard("Updates & Version", "Self-updating and GitHub Releases version check", updatesBox)
+
 	// Save Button
 	v.saveBtn = widget.NewButtonWithIcon("Save All Settings", theme.DocumentSaveIcon(), func() {
 		v.applyEntriesToConfig()
@@ -396,6 +417,7 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 		playerCard,
 		filtersCard,
 		bannedCard,
+		updatesCard,
 		v.saveBtn,
 	)
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -168,6 +169,27 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 			_ = mw.twitchClient.Connect(context.Background(), channel)
 		}
 	}()
+
+	// 4. Background update check
+	if mw.cfg.Update.CheckOnStartup {
+		go func() {
+			if testing.Testing() {
+				return
+			}
+			time.Sleep(3 * time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			checker := NewCrowdDJUpdater()
+			rel, isNewer, err := checker.CheckLatest(ctx, AppVersion)
+			if err == nil && isNewer && rel != nil {
+				if rel.Version != mw.cfg.Update.SkippedVersion {
+					fyne.Do(func() {
+						ShowCrowdDJUpdateDialog(mw.Window, mw.cfg, rel)
+					})
+				}
+			}
+		}()
+	}
 
 	return mw, nil
 }

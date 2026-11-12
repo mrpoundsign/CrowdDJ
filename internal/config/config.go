@@ -129,8 +129,17 @@ type Config struct {
 	// Web Server & OBS Overlay
 	WebServer WebServerConfig `json:"web_server"`
 
+	// Updates & Version Checking
+	Update UpdateConfig `json:"update"`
+
 	// UI Scale
 	UIScale string `json:"ui_scale"`
+}
+
+// UpdateConfig configures application version checking and self-update preferences.
+type UpdateConfig struct {
+	CheckOnStartup bool   `json:"check_on_startup"`
+	SkippedVersion string `json:"skipped_version,omitempty"`
 }
 
 // DefaultConfig returns a new Config with StreamElements MediaRequest default values.
@@ -187,6 +196,9 @@ func DefaultConfig() *Config {
 			OverlayShowRequester: true,
 			OverlayShowProgress:  true,
 			OverlayCustomCSS:     "",
+		},
+		Update: UpdateConfig{
+			CheckOnStartup: true,
 		},
 		UIScale: "1.0",
 	}

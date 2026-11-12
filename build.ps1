@@ -20,7 +20,7 @@ $rest = $scriptDir.Substring(2) -replace '\\', '/'
 $wslPath = "/mnt/$drive$rest"
 
 Write-Host "==> Running CrowdDJ build in WSL ($Target)..." -ForegroundColor Cyan
-wsl -e bash -c "cd '$wslPath' && chmod +x ./build.sh && ./build.sh $Target"
+wsl -e bash -lc "cd '$wslPath' && chmod +x ./build.sh && ./build.sh $Target"
 
 if ($LASTEXITCODE -ne 0) {
     Write-Error "WSL build failed with exit code $LASTEXITCODE"
