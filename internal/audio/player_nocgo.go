@@ -4,6 +4,7 @@ package audio
 
 import (
 	"context"
+	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,24 @@ func (p *StreamPlayer) Elapsed() time.Duration {
 
 func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinished func(err error)) error {
 	p.Stop()
+	p.playing.Store(true)
+	p.paused.Store(false)
+
+	go func() {
+		<-ctx.Done()
+		p.playing.Store(false)
+		if onFinished != nil && ctx.Err() == nil {
+			onFinished(nil)
+		}
+	}()
+	return nil
+}
+
+func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinished func(err error)) error {
+	p.Stop()
+	if r != nil {
+		defer r.Close()
+	}
 	p.playing.Store(true)
 	p.paused.Store(false)
 

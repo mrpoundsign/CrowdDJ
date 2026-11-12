@@ -3,6 +3,7 @@ bin/
 dist/
 *.exe
 *.exe~
+*.exe.old
 *.dll
 *.so
 *.dylib

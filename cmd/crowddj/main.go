@@ -24,14 +24,7 @@ func main() {
 		cfg = config.DefaultConfig()
 	}
 
-	var resolver media.Resolver
-	ytRes, err := media.NewYtDlpResolver("")
-	if err != nil {
-		log.Printf("Notice: yt-dlp binary not found on PATH or AppData. Using mock resolver until installed via Connections tab: %v", err)
-		resolver = media.NewMockResolver()
-	} else {
-		resolver = ytRes
-	}
+	resolver := media.NewNativeResolver()
 
 	mainWindow, err := ui.NewMainWindow(cfg, resolver)
 	if err != nil {

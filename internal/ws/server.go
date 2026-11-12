@@ -174,11 +174,15 @@ func (s *Server) Start() error {
 		host = config.DefaultWebSocketHost
 	}
 	port := s.cfg.WebServer.Port
-	if port <= 0 {
-		port = config.DefaultWebSocketPort
+	var bindAddr string
+	if port < 0 {
+		bindAddr = fmt.Sprintf("%s:0", host)
+	} else {
+		if port == 0 {
+			port = config.DefaultWebSocketPort
+		}
+		bindAddr = fmt.Sprintf("%s:%d", host, port)
 	}
-
-	bindAddr := fmt.Sprintf("%s:%d", host, port)
 	ln, err := net.Listen("tcp", bindAddr)
 	if err != nil {
 		s.mu.Unlock()

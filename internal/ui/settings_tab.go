@@ -48,21 +48,21 @@ type SettingsTabView struct {
 	// Chat & Loyalty
 	loyaltyCostEntry *ScrollFriendlyEntry
 	subDiscountEntry *ScrollFriendlyEntry
-	minUserLevelSel  *widget.Select
-	exemptLevelSel   *widget.Select
+	minUserLevelSel  *ScrollFriendlySelect
+	exemptLevelSel   *ScrollFriendlySelect
 	skipVotingCheck  *widget.Check
 	votesReqEntry    *ScrollFriendlyEntry
 
 	// Player
-	autoplayCheck   *widget.Check
-	delayVideosEnt  *ScrollFriendlyEntry
-	deviceSelect    *widget.Select
+	autoplayCheck    *widget.Check
+	delayVideosEnt   *ScrollFriendlyEntry
+	deviceSelect     *ScrollFriendlySelect
 	deviceRefreshBtn *widget.Button
-	deviceMap       map[string]string // friendly name -> device ID hex
+	deviceMap        map[string]string // friendly name -> device ID hex
 
 	// Content Filters
 	limitToMusicChk *widget.Check
-	autoFilterSel   *widget.Select
+	autoFilterSel   *ScrollFriendlySelect
 	streamLocEntry  *ScrollFriendlyEntry
 	blacklistEntry  *ScrollFriendlyEntry
 	blacklistBox    *fyne.Container
@@ -209,13 +209,13 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 		config.UserLevelBroadcaster,
 	}
 
-	v.minUserLevelSel = widget.NewSelect(roles, func(s string) {
+	v.minUserLevelSel = NewScrollSelect(roles, func(s string) {
 		v.cfg.MinimumUserLevel = s
 		v.autoSave()
 	})
 	v.minUserLevelSel.SetSelected(v.cfg.MinimumUserLevel)
 
-	v.exemptLevelSel = widget.NewSelect(roles[2:], func(s string) {
+	v.exemptLevelSel = NewScrollSelect(roles[2:], func(s string) {
 		v.cfg.ExemptUserLevel = s
 		v.autoSave()
 	})
@@ -250,7 +250,7 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	v.delayVideosEnt = NewScrollEntry()
 	v.delayVideosEnt.SetText(strconv.Itoa(v.cfg.DelayBetweenVideos))
 
-	v.deviceSelect = widget.NewSelect([]string{"Default Audio Device"}, func(s string) {
+	v.deviceSelect = NewScrollSelect([]string{"Default Audio Device"}, func(s string) {
 		idHex := v.deviceMap[s]
 		v.cfg.AudioDeviceName = s
 		v.cfg.AudioDeviceID = idHex
@@ -285,7 +285,7 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	})
 	v.limitToMusicChk.SetChecked(v.cfg.LimitToMusic)
 
-	v.autoFilterSel = widget.NewSelect([]string{
+	v.autoFilterSel = NewScrollSelect([]string{
 		config.AutoFilterOff,
 		config.AutoFilterLow + " (65%+ rating, 5k+ views)",
 		config.AutoFilterMedium + " (25k+ views)",
@@ -399,7 +399,9 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 		v.saveBtn,
 	)
 
-	return container.NewVScroll(content)
+	scroll := container.NewVScroll(content)
+	AttachParentScroll(content, scroll)
+	return scroll
 }
 
 func (v *SettingsTabView) refreshAudioDevices() {

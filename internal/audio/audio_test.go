@@ -1,8 +1,16 @@
 package audio
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"math"
 	"testing"
 	"time"
+
+	"github.com/tphakala/go-opus/oggopus"
+	"github.com/tphakala/go-opus/opus"
 )
 
 func TestAudioEnumerate(t *testing.T) {
@@ -51,3 +59,180 @@ func TestStreamPlayerBasics(t *testing.T) {
 		t.Errorf("unexpected error playing test chime: %v", err)
 	}
 }
+
+func TestDecodeOggOpusAndPlayReader(t *testing.T) {
+	// Generate 100ms of 440Hz stereo 48kHz PCM (int16 little-endian)
+	const numFrames = 4800
+	pcmBytes := make([]byte, numFrames*2*2)
+	for i := 0; i < numFrames; i++ {
+		val := int16(math.Sin(2*math.Pi*440*float64(i)/48000.0) * 16000)
+		binary.LittleEndian.PutUint16(pcmBytes[i*4:i*4+2], uint16(val))
+		binary.LittleEndian.PutUint16(pcmBytes[i*4+2:i*4+4], uint16(val))
+	}
+
+	var oggBuf bytes.Buffer
+	err := oggopus.EncodeInterleaved(&oggBuf, oggopus.Config{
+		SampleRate: 48000,
+		Channels:   2,
+		Bitrate:    128000,
+	}, pcmBytes)
+	if err != nil {
+		t.Fatalf("failed to encode ogg opus: %v", err)
+	}
+
+	var decoded []float32
+	if err := DecodeAudioStream(context.Background(), bytes.NewReader(oggBuf.Bytes()), func(samples []float32) error {
+		decoded = append(decoded, samples...)
+		return nil
+	}); err != nil {
+		t.Fatalf("DecodeAudioStream failed on Ogg Opus: %v", err)
+	}
+
+	if len(decoded) < numFrames {
+		t.Fatalf("expected decoded samples >= %d, got %d", numFrames, len(decoded))
+	}
+
+	// Test PlayReader with the encoded stream
+	player, err := NewStreamPlayer("")
+	if err != nil {
+		t.Fatalf("NewStreamPlayer: %v", err)
+	}
+	defer player.Close()
+
+	done := make(chan error, 1)
+	if err := player.PlayReader(context.Background(), io.NopCloser(bytes.NewReader(oggBuf.Bytes())), func(err error) {
+		done <- err
+	}); err != nil {
+		t.Fatalf("PlayReader failed: %v", err)
+	}
+
+	select {
+	case finishErr := <-done:
+		if finishErr != nil {
+			t.Errorf("unexpected PlayReader finish err: %v", finishErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for PlayReader to finish")
+	}
+}
+
+func TestDecodeWebMOpus(t *testing.T) {
+	// Encode 2 frames (20ms = 960 samples per channel each) using opus.NewEncoder
+	enc, err := opus.NewEncoder(opus.EncoderConfig{
+		SampleRate: 48000,
+		Channels:   2,
+		Bitrate:    128000,
+	})
+	if err != nil {
+		t.Fatalf("opus.NewEncoder: %v", err)
+	}
+
+	pcmIn := make([]int16, 960*2)
+	for i := 0; i < 960; i++ {
+		v := int16(math.Sin(2*math.Pi*440*float64(i)/48000.0) * 14000)
+		pcmIn[i*2] = v
+		pcmIn[i*2+1] = v
+	}
+
+	pktBuf := make([]byte, 4000)
+	n1, err := enc.Encode(pcmIn, pktBuf)
+	if err != nil || n1 <= 0 {
+		t.Fatalf("opus encode frame 1 failed: %v", err)
+	}
+	frame1 := append([]byte(nil), pktBuf[:n1]...)
+
+	n2, err := enc.Encode(pcmIn, pktBuf)
+	if err != nil || n2 <= 0 {
+		t.Fatalf("opus encode frame 2 failed: %v", err)
+	}
+	frame2 := append([]byte(nil), pktBuf[:n2]...)
+
+	// Construct minimal valid WebM container with TrackEntry (A_OPUS) and Cluster SimpleBlocks
+	webmBytes := buildMinimalWebMOpus(1, 2, [][]byte{frame1, frame2})
+
+	var totalSamples int
+	err = DecodeAudioStream(context.Background(), bytes.NewReader(webmBytes), func(samples []float32) error {
+		totalSamples += len(samples)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DecodeAudioStream failed on WebM Opus: %v", err)
+	}
+	if totalSamples != 960*2*2 {
+		t.Errorf("expected %d stereo samples from 2x20ms Opus frames, got %d", 960*2*2, totalSamples)
+	}
+}
+
+func buildMinimalWebMOpus(trackNum byte, channels byte, frames [][]byte) []byte {
+	var buf bytes.Buffer
+
+	// 1. EBML Header (0x1A45DFA3) with empty payload
+	buf.Write([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x80})
+
+	// Build TrackEntry (0xAE)
+	var trackEntry bytes.Buffer
+	// TrackNumber (0xD7), size 1, val trackNum
+	trackEntry.Write([]byte{0xD7, 0x81, trackNum})
+	// TrackType (0x83), size 1, val 2 (audio)
+	trackEntry.Write([]byte{0x83, 0x81, 0x02})
+	// CodecID (0x86), size 6, "A_OPUS"
+	trackEntry.Write([]byte{0x86, 0x86})
+	trackEntry.WriteString("A_OPUS")
+	// Audio (0xE1), size 3 -> Channels (0x9F), size 1, val channels
+	trackEntry.Write([]byte{0xE1, 0x83, 0x9F, 0x81, channels})
+	// CodecPrivate (0x63A2), size 19, OpusHead with 0 preSkip
+	opusHead := make([]byte, 19)
+	copy(opusHead[0:8], "OpusHead")
+	opusHead[8] = 1
+	opusHead[9] = channels
+	binary.LittleEndian.PutUint16(opusHead[10:12], 0) // preSkip = 0
+	binary.LittleEndian.PutUint32(opusHead[12:16], 48000)
+	trackEntry.Write([]byte{0x63, 0xA2, byte(0x80 | len(opusHead))})
+	trackEntry.Write(opusHead)
+
+	var tracks bytes.Buffer
+	tracks.WriteByte(0xAE)
+	writeEBMLDataSize(&tracks, len(trackEntry.Bytes()))
+	tracks.Write(trackEntry.Bytes())
+
+	var cluster bytes.Buffer
+	for i, f := range frames {
+		// SimpleBlock (0xA3): track VINT (0x80|trackNum), int16 timecode, flags (0x80 keyframe, no lacing), frame bytes
+		blockLen := 4 + len(f)
+		cluster.WriteByte(0xA3)
+		writeEBMLDataSize(&cluster, blockLen)
+		cluster.WriteByte(0x80 | trackNum)
+		tc := uint16(i * 20)
+		cluster.WriteByte(byte(tc >> 8))
+		cluster.WriteByte(byte(tc))
+		cluster.WriteByte(0x80)
+		cluster.Write(f)
+	}
+
+	var segment bytes.Buffer
+	// Tracks (0x1654AE6B)
+	segment.Write([]byte{0x16, 0x54, 0xAE, 0x6B})
+	writeEBMLDataSize(&segment, len(tracks.Bytes()))
+	segment.Write(tracks.Bytes())
+	// Cluster (0x1F43B675)
+	segment.Write([]byte{0x1F, 0x43, 0xB6, 0x75})
+	writeEBMLDataSize(&segment, len(cluster.Bytes()))
+	segment.Write(cluster.Bytes())
+
+	// Segment (0x18538067)
+	buf.Write([]byte{0x18, 0x53, 0x80, 0x67})
+	writeEBMLDataSize(&buf, len(segment.Bytes()))
+	buf.Write(segment.Bytes())
+
+	return buf.Bytes()
+}
+
+func writeEBMLDataSize(w *bytes.Buffer, n int) {
+	if n < 127 {
+		w.WriteByte(byte(0x80 | n))
+		return
+	}
+	w.WriteByte(byte(0x40 | ((n >> 8) & 0x3F)))
+	w.WriteByte(byte(n & 0xFF))
+}
+

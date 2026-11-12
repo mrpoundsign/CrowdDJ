@@ -14,11 +14,10 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/CrowdDJ/internal/audio"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
-	"github.com/mrpoundsign/CrowdDJ/internal/deps"
 	"github.com/mrpoundsign/CrowdDJ/internal/platform"
 )
 
-// ConnectionsTabView configures Audio Output Device routing, Dependencies, and Twitch chat integration.
+// ConnectionsTabView configures Audio Output Device routing and Twitch chat integration.
 type ConnectionsTabView struct {
 	window       fyne.Window
 	cfg          *config.Config
@@ -30,12 +29,6 @@ type ConnectionsTabView struct {
 	deviceRefreshBtn *widget.Button
 	testDeviceBtn    *widget.Button
 	deviceMap        map[string]string
-
-	// Dependencies (yt-dlp & ffmpeg)
-	depsStatusLbl   *widget.Label
-	installDepsBtn  *widget.Button
-	depsProgressBar *widget.ProgressBar
-	depsProgressBox *fyne.Container
 
 	// Twitch
 	twitchStatusLbl  *widget.Label
@@ -93,26 +86,7 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		container.NewHBox(v.testDeviceBtn),
 	))
 
-	// 2. Dependencies Card (yt-dlp & FFmpeg)
-	v.depsStatusLbl = widget.NewLabel("")
-	v.depsProgressBar = widget.NewProgressBar()
-	v.depsProgressBar.SetValue(0)
-	v.depsProgressBox = container.NewVBox(v.depsProgressBar)
-	v.depsProgressBox.Hide()
-
-	v.installDepsBtn = widget.NewButtonWithIcon("Download & Install Dependencies", theme.DownloadIcon(), func() {
-		v.downloadDependencies()
-	})
-
-	v.updateDepsStatus()
-
-	depsCard := widget.NewCard("Media Engines (Zero-Auth YT & Audio Decoder)", "Required for zero-auth YouTube streaming and search without API keys", container.NewVBox(
-		v.depsStatusLbl,
-		container.NewHBox(v.installDepsBtn),
-		v.depsProgressBox,
-	))
-
-	// 3. Twitch Integration Card
+	// 2. Twitch Integration Card
 	v.twitchStatusLbl = widget.NewLabel("⚪ Twitch: Disconnected")
 	v.channelEntry = NewScrollEntry()
 	v.channelEntry.SetPlaceHolder("Enter Twitch channel name (e.g. mrpoundsign)...")
@@ -201,7 +175,6 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 
 	content := container.NewVBox(
 		audioCard,
-		depsCard,
 		twitchCard,
 	)
 
@@ -240,73 +213,6 @@ func (v *ConnectionsTabView) refreshDevices() {
 		}
 		v.deviceSelect.Refresh()
 	}
-}
-
-func (v *ConnectionsTabView) updateDepsStatus() {
-	st := deps.CheckStatus()
-	var b strings.Builder
-	if st.YtDlpFound {
-		b.WriteString("✓ yt-dlp: Found (" + st.YtDlpPath + ")\n")
-	} else {
-		b.WriteString("⚠ yt-dlp: Not Found\n")
-	}
-
-	if st.FFmpegFound {
-		b.WriteString("✓ FFmpeg: Found (" + st.FFmpegPath + ")")
-	} else {
-		b.WriteString("⚠ FFmpeg: Not Found")
-	}
-
-	if v.depsStatusLbl != nil {
-		v.depsStatusLbl.SetText(b.String())
-	}
-}
-
-func (v *ConnectionsTabView) downloadDependencies() {
-	v.installDepsBtn.Disable()
-	v.depsProgressBox.Show()
-	v.depsProgressBar.SetValue(0)
-
-	go func() {
-		ctx := context.Background()
-		var downloadErr error
-
-		st := deps.CheckStatus()
-		if !st.YtDlpFound {
-			_, err := deps.DownloadYtDlp(ctx, func(msg string, pct float64) {
-				fyne.Do(func() {
-					v.depsStatusLbl.SetText("yt-dlp: " + msg)
-					v.depsProgressBar.SetValue(pct * 0.5)
-				})
-			})
-			if err != nil {
-				downloadErr = err
-			}
-		}
-
-		if downloadErr == nil && !st.FFmpegFound {
-			_, err := deps.DownloadFFmpeg(ctx, func(msg string, pct float64) {
-				fyne.Do(func() {
-					v.depsStatusLbl.SetText("FFmpeg: " + msg)
-					v.depsProgressBar.SetValue(0.5 + pct*0.5)
-				})
-			})
-			if err != nil {
-				downloadErr = err
-			}
-		}
-
-		fyne.Do(func() {
-			v.installDepsBtn.Enable()
-			v.depsProgressBox.Hide()
-			if downloadErr != nil {
-				dialog.ShowError(downloadErr, v.window)
-			} else {
-				dialog.ShowInformation("Dependencies Ready", "yt-dlp and FFmpeg are installed and ready!", v.window)
-			}
-			v.updateDepsStatus()
-		})
-	}()
 }
 
 func (v *ConnectionsTabView) handleQuickConnect() {

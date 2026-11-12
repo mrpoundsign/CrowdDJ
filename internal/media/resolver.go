@@ -6,219 +6,427 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/mrpoundsign/CrowdDJ/internal/deps"
+	"github.com/kkdai/youtube/v2"
+	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/proc"
 )
 
-// Resolver resolves search queries or URLs into Track metadata.
+// Resolver resolves search queries or URLs into Track metadata and audio streams.
 type Resolver interface {
 	Resolve(ctx context.Context, query string) (*Track, error)
 	GetAudioStreamURL(ctx context.Context, videoIDOrURL string) (string, error)
+	OpenAudioStream(ctx context.Context, videoIDOrURL string) (io.ReadCloser, error)
 	FetchPlaylist(ctx context.Context, playlistURL string) ([]*Track, error)
 }
 
-// YtDlpJSON represents the JSON output from yt-dlp.
-type YtDlpJSON struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Uploader    string   `json:"uploader"`
-	Artist      string   `json:"artist"`
-	Duration    float64  `json:"duration"`
-	Thumbnail   string   `json:"thumbnail"`
-	WebpageURL  string   `json:"webpage_url"`
-	URL         string   `json:"url"`
-	Categories  []string `json:"categories"`
-	ViewCount   int64    `json:"view_count"`
-	LikeCount   int64    `json:"like_count"`
-	Tags        []string `json:"tags"`
-	DirectURL   string   `json:"direct_url"`
-	IsLive      bool     `json:"is_live"`
-	Entries     []YtDlpJSON `json:"entries"`
+var (
+	videoIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+	watchResponseR = regexp.MustCompile(`var ytInitialPlayerResponse\s*=\s*(\{.+?\});`)
+)
+
+// extraVideoMeta holds fields present in YouTube's InnerTube player response
+// that are not exposed directly on youtube.Video.
+type extraVideoMeta struct {
+	Category      string
+	Tags          []string
+	IsLiveContent bool
+	ViewCount     int64
 }
 
-// YtDlpResolver implements Resolver using the yt-dlp binary.
-type YtDlpResolver struct {
-	binPath string
+// metaInterceptTransport wraps http.RoundTripper to capture extra metadata fields
+// (Category, Keywords/Tags, IsLiveContent) from InnerTube player JSON responses
+// without making duplicate network requests.
+type metaInterceptTransport struct {
+	base http.RoundTripper
+	mu   sync.RWMutex
+	meta map[string]extraVideoMeta
 }
 
-// NewYtDlpResolver creates a resolver using the located yt-dlp binary.
-func NewYtDlpResolver(binPath string) (*YtDlpResolver, error) {
-	if binPath == "" {
-		p, err := deps.FindBinary("yt-dlp")
-		if err != nil {
-			return nil, err
-		}
-		binPath = p
+func newMetaInterceptTransport(base http.RoundTripper) *metaInterceptTransport {
+	if base == nil {
+		base = http.DefaultTransport
 	}
-	return &YtDlpResolver{binPath: binPath}, nil
+	return &metaInterceptTransport{
+		base: base,
+		meta: make(map[string]extraVideoMeta),
+	}
 }
 
-// Resolve fetches track metadata for a query (URL or search keywords).
-func (r *YtDlpResolver) Resolve(ctx context.Context, query string) (*Track, error) {
+func (t *metaInterceptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+
+	u := req.URL.String()
+	isPlayerAPI := strings.Contains(u, "/youtubei/v1/player")
+	isWatchPage := strings.Contains(u, "youtube.com/watch")
+
+	if !isPlayerAPI && !isWatchPage {
+		return resp, nil
+	}
+
+	bodyBytes, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+
+	jsonSlice := bodyBytes
+	if isWatchPage {
+		if m := watchResponseR.FindSubmatch(bodyBytes); len(m) >= 2 {
+			jsonSlice = m[1]
+		} else {
+			return resp, nil
+		}
+	}
+
+	var parsed struct {
+		VideoDetails struct {
+			VideoID       string   `json:"videoId"`
+			Keywords      []string `json:"keywords"`
+			ViewCount     string   `json:"viewCount"`
+			IsLiveContent bool     `json:"isLiveContent"`
+		} `json:"videoDetails"`
+		Microformat struct {
+			PlayerMicroformatRenderer struct {
+				Category  string `json:"category"`
+				ViewCount string `json:"viewCount"`
+			} `json:"playerMicroformatRenderer"`
+		} `json:"microformat"`
+	}
+
+	if json.Unmarshal(jsonSlice, &parsed) == nil && parsed.VideoDetails.VideoID != "" {
+		vid := parsed.VideoDetails.VideoID
+		t.mu.Lock()
+		existing := t.meta[vid]
+		if parsed.Microformat.PlayerMicroformatRenderer.Category != "" {
+			existing.Category = parsed.Microformat.PlayerMicroformatRenderer.Category
+		}
+		if len(parsed.VideoDetails.Keywords) > 0 {
+			existing.Tags = parsed.VideoDetails.Keywords
+		}
+		if parsed.VideoDetails.IsLiveContent {
+			existing.IsLiveContent = true
+		}
+		if vc, err := strconv.ParseInt(parsed.VideoDetails.ViewCount, 10, 64); err == nil && vc > 0 {
+			existing.ViewCount = vc
+		} else if vc, err := strconv.ParseInt(parsed.Microformat.PlayerMicroformatRenderer.ViewCount, 10, 64); err == nil && vc > 0 {
+			existing.ViewCount = vc
+		}
+		t.meta[vid] = existing
+		t.mu.Unlock()
+	}
+
+	return resp, nil
+}
+
+func (t *metaInterceptTransport) getMeta(videoID string) extraVideoMeta {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.meta[videoID]
+}
+
+// NativeResolver implements Resolver purely in Go using YouTube's InnerTube API
+// and github.com/kkdai/youtube/v2, with yt-dlp unthrottled streaming when available.
+type NativeResolver struct {
+	httpClient   *http.Client // For API/metadata requests (30s timeout)
+	streamClient *http.Client // For continuous audio playback (Timeout: 0)
+	transport    *metaInterceptTransport
+}
+
+// NewNativeResolver creates a YouTube resolver with separated metadata and streaming clients.
+func NewNativeResolver() *NativeResolver {
+	tr := newMetaInterceptTransport(http.DefaultTransport)
+	return &NativeResolver{
+		httpClient: &http.Client{
+			Transport: tr,
+			Timeout:   30 * time.Second,
+		},
+		streamClient: &http.Client{
+			Transport: tr,
+			Timeout:   0, // No client-level deadline so audio streams play to completion
+		},
+		transport: tr,
+	}
+}
+
+// NewYtDlpResolver is retained as an alias for NewNativeResolver for backward compatibility.
+func NewYtDlpResolver(_ string) (*NativeResolver, error) {
+	return NewNativeResolver(), nil
+}
+
+func (r *NativeResolver) newYouTubeClient() *youtube.Client {
+	return &youtube.Client{
+		HTTPClient:  r.streamClient,
+		MaxRoutines: 1,
+		ChunkSize:   512 * 1024, // 512KB chunks
+	}
+}
+
+// Resolve fetches track metadata for a query (YouTube URL, video ID, or search keywords).
+func (r *NativeResolver) Resolve(ctx context.Context, query string) (*Track, error) {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
 		return nil, errors.New("empty query")
 	}
 
-	target := trimmed
-	// If not an http(s) URL, use YouTube search (first result)
+	var videoID string
+	if isDirectVideoTarget(trimmed) {
+		if id, err := youtube.ExtractVideoID(trimmed); err == nil && videoIDPattern.MatchString(id) {
+			videoID = id
+		}
+	}
+
+	// If not a direct URL/ID (or if direct ID lookup fails), search via InnerTube
+	var video *youtube.Video
+	var err error
+	if videoID != "" {
+		video, err = r.newYouTubeClient().GetVideoContext(ctx, videoID)
+	}
+
+	if video == nil || err != nil {
+		searchedID, searchErr := r.searchVideoID(ctx, trimmed)
+		if searchErr != nil {
+			if err != nil {
+				return nil, fmt.Errorf("resolve failed: %w", err)
+			}
+			return nil, fmt.Errorf("search failed: %w", searchErr)
+		}
+		videoID = searchedID
+		video, err = r.newYouTubeClient().GetVideoContext(ctx, videoID)
+		if err != nil {
+			return nil, fmt.Errorf("fetch video metadata (%s): %w", videoID, err)
+		}
+	}
+
+	if video.ID == "" {
+		return nil, errors.New("no matching video found")
+	}
+
+	extra := r.transport.getMeta(video.ID)
+	if extra.IsLiveContent || video.Duration == 0 {
+		return nil, errors.New("live streams cannot be requested")
+	}
+
+	viewCount := int64(video.Views)
+	if viewCount == 0 && extra.ViewCount > 0 {
+		viewCount = extra.ViewCount
+	}
+
+	thumbURL := bestThumbnailURL(video.Thumbnails, video.ID)
+
+	return &Track{
+		ID:           video.ID,
+		Title:        video.Title,
+		Artist:       video.Author,
+		Duration:     video.Duration,
+		ThumbnailURL: thumbURL,
+		WebpageURL:   "https://www.youtube.com/watch?v=" + video.ID,
+		Category:     extra.Category,
+		ViewCount:    viewCount,
+		Tags:         extra.Tags,
+		AddedAt:      time.Now(),
+	}, nil
+}
+
+// findYtDlpBinary locates yt-dlp either in CrowdDJ's AppData bin directory or on the system PATH.
+func findYtDlpBinary() string {
+	if dir, err := config.ConfigDir(); err == nil {
+		candidates := []string{
+			filepath.Join(dir, "bin", "yt-dlp.exe"),
+			filepath.Join(dir, "bin", "yt-dlp"),
+		}
+		for _, c := range candidates {
+			if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+				return c
+			}
+		}
+	}
+	if p, err := exec.LookPath("yt-dlp"); err == nil {
+		return p
+	}
+	return ""
+}
+
+// getYtDlpStreamURL invokes yt-dlp to extract the deciphered, unthrottled direct audio stream URL.
+func getYtDlpStreamURL(ctx context.Context, binPath, target string) (string, error) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return "", errors.New("empty target")
+	}
 	if !strings.HasPrefix(strings.ToLower(trimmed), "http://") && !strings.HasPrefix(strings.ToLower(trimmed), "https://") {
-		target = "ytsearch1:" + trimmed
+		trimmed = "https://www.youtube.com/watch?v=" + trimmed
 	}
 
-	args := []string{
-		"--dump-json",
-		"--no-playlist",
+	cmd := exec.CommandContext(ctx, binPath,
+		"-g",
+		"-f", "bestaudio[ext=webm]/bestaudio/best",
 		"--no-warnings",
-		"--default-search", "ytsearch",
-		target,
-	}
-
-	cmd := exec.CommandContext(ctx, r.binPath, args...)
+		trimmed,
+	)
 	proc.HideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("yt-dlp resolve failed (%w): %s", err, stderr.String())
+		return "", fmt.Errorf("yt-dlp stream url: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 
-	// Parse first JSON object from stdout
-	var meta YtDlpJSON
-	decoder := json.NewDecoder(&stdout)
-	if err := decoder.Decode(&meta); err != nil {
-		return nil, fmt.Errorf("failed to parse yt-dlp JSON: %w", err)
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		return "", errors.New("yt-dlp returned no stream URL")
 	}
-
-	// If result came from search, it might be nested in entries
-	if len(meta.Entries) > 0 {
-		meta = meta.Entries[0]
-	}
-
-	if meta.ID == "" {
-		return nil, errors.New("no matching video found")
-	}
-	if meta.IsLive {
-		return nil, errors.New("live streams cannot be requested")
-	}
-
-	artist := meta.Artist
-	if artist == "" {
-		artist = meta.Uploader
-	}
-
-	category := ""
-	if len(meta.Categories) > 0 {
-		category = meta.Categories[0]
-	}
-
-	webURL := meta.WebpageURL
-	if webURL == "" {
-		webURL = "https://www.youtube.com/watch?v= " + meta.ID
-	}
-
-	track := &Track{
-		ID:           meta.ID,
-		Title:        meta.Title,
-		Artist:       artist,
-		Duration:     time.Duration(meta.Duration * float64(time.Second)),
-		ThumbnailURL: meta.Thumbnail,
-		WebpageURL:   webURL,
-		Category:     category,
-		ViewCount:    meta.ViewCount,
-		LikeCount:    meta.LikeCount,
-		Tags:         meta.Tags,
-		AddedAt:      time.Now(),
-	}
-
-	return track, nil
+	return strings.TrimSpace(lines[0]), nil
 }
 
-// GetAudioStreamURL extracts direct audio stream URL for a given video ID or URL.
-func (r *YtDlpResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL string) (string, error) {
+// GetAudioStreamURL extracts the direct audio stream URL for a given video ID or URL.
+func (r *NativeResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL string) (string, error) {
 	trimmed := strings.TrimSpace(videoIDOrURL)
 	if trimmed == "" {
 		return "", errors.New("empty video ID or URL")
 	}
 
-	target := trimmed
-	if !strings.HasPrefix(strings.ToLower(trimmed), "http://") && !strings.HasPrefix(strings.ToLower(trimmed), "https://") {
-		target = "https://www.youtube.com/watch?v=" + trimmed
+	// 1. Try yt-dlp first if available to get deciphered, unthrottled streaming URL
+	if ytBin := findYtDlpBinary(); ytBin != "" {
+		if streamURL, err := getYtDlpStreamURL(ctx, ytBin, trimmed); err == nil && streamURL != "" {
+			return streamURL, nil
+		}
 	}
 
-	args := []string{
-		"-g",
-		"-f", "bestaudio/best",
-		"--no-warnings",
-		target,
+	// 2. Fall back to pure-Go youtube client
+	ytClient := r.newYouTubeClient()
+	video, err := ytClient.GetVideoContext(ctx, trimmed)
+	if err != nil {
+		return "", fmt.Errorf("get video info: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, r.binPath, args...)
-	proc.HideWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("extract audio stream url (%w): %s", err, stderr.String())
+	format, err := selectBestAudioFormat(video.Formats)
+	if err != nil {
+		return "", err
 	}
 
-	streamURL := strings.TrimSpace(strings.Split(stdout.String(), "\n")[0])
-	if streamURL == "" {
-		return "", errors.New("no audio stream URL returned")
+	streamURL, err := ytClient.GetStreamURLContext(ctx, video, format)
+	if err != nil {
+		return "", fmt.Errorf("get stream url: %w", err)
 	}
 	return streamURL, nil
 }
 
-// FetchPlaylist extracts track metadata list from a public YouTube playlist.
-func (r *YtDlpResolver) FetchPlaylist(ctx context.Context, playlistURL string) ([]*Track, error) {
+// OpenAudioStream opens a chunked HTTP stream reader for the best Opus/WebM audio track of videoIDOrURL.
+func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL string) (io.ReadCloser, error) {
+	trimmed := strings.TrimSpace(videoIDOrURL)
+	if trimmed == "" {
+		return nil, errors.New("empty video ID or URL")
+	}
+
+	// 1. If yt-dlp is available, retrieve the unthrottled direct stream URL and open an HTTP streaming body
+	if ytBin := findYtDlpBinary(); ytBin != "" {
+		if streamURL, err := getYtDlpStreamURL(ctx, ytBin, trimmed); err == nil && streamURL != "" {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
+			if err == nil {
+				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+				resp, doErr := r.streamClient.Do(req)
+				if doErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					return resp.Body, nil
+				}
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
+	}
+
+	// 2. Fall back to pure-Go youtube client
+	ytClient := r.newYouTubeClient()
+	video, err := ytClient.GetVideoContext(ctx, trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("get video info: %w", err)
+	}
+
+	format, err := selectBestAudioFormat(video.Formats)
+	if err != nil {
+		return nil, err
+	}
+
+	stream, _, err := ytClient.GetStreamContext(ctx, video, format)
+	if err != nil {
+		return nil, fmt.Errorf("open audio stream: %w", err)
+	}
+	return stream, nil
+}
+
+// selectBestAudioFormat picks the highest-bitrate WebM/Opus audio format (e.g. itag 251/250/249).
+func selectBestAudioFormat(formats youtube.FormatList) (*youtube.Format, error) {
+	var opusWebm []youtube.Format
+	var fallbackAudio []youtube.Format
+
+	for _, f := range formats {
+		mime := strings.ToLower(f.MimeType)
+		if strings.HasPrefix(mime, "audio/webm") && strings.Contains(mime, "opus") {
+			opusWebm = append(opusWebm, f)
+		} else if strings.HasPrefix(mime, "audio/") || (f.Width == 0 && f.AudioChannels > 0) {
+			fallbackAudio = append(fallbackAudio, f)
+		}
+	}
+
+	if len(opusWebm) > 0 {
+		sort.Slice(opusWebm, func(i, j int) bool {
+			return opusWebm[i].Bitrate > opusWebm[j].Bitrate
+		})
+		chosen := opusWebm[0]
+		return &chosen, nil
+	}
+
+	if len(fallbackAudio) > 0 {
+		sort.Slice(fallbackAudio, func(i, j int) bool {
+			return fallbackAudio[i].Bitrate > fallbackAudio[j].Bitrate
+		})
+		chosen := fallbackAudio[0]
+		return &chosen, nil
+	}
+
+	return nil, errors.New("no compatible audio stream format found")
+}
+
+// FetchPlaylist extracts track metadata list from a public YouTube or YouTube Music playlist.
+func (r *NativeResolver) FetchPlaylist(ctx context.Context, playlistURL string) ([]*Track, error) {
 	trimmed := strings.TrimSpace(playlistURL)
 	if trimmed == "" {
 		return nil, errors.New("empty playlist URL")
 	}
 
-	args := []string{
-		"--flat-playlist",
-		"--dump-single-json",
-		"--no-warnings",
-		trimmed,
+	ytClient := r.newYouTubeClient()
+	pl, err := ytClient.GetPlaylistContext(ctx, trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("fetch playlist: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, r.binPath, args...)
-	proc.HideWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("fetch playlist (%w): %s", err, stderr.String())
-	}
-
-	var root YtDlpJSON
-	if err := json.Unmarshal(stdout.Bytes(), &root); err != nil {
-		return nil, fmt.Errorf("parse playlist json: %w", err)
-	}
-
-	var tracks []*Track
-	for _, entry := range root.Entries {
-		if entry.ID == "" {
+	tracks := make([]*Track, 0, len(pl.Videos))
+	for _, entry := range pl.Videos {
+		if entry == nil || entry.ID == "" {
 			continue
-		}
-		artist := entry.Artist
-		if artist == "" {
-			artist = entry.Uploader
 		}
 		tracks = append(tracks, &Track{
 			ID:           entry.ID,
 			Title:        entry.Title,
-			Artist:       artist,
-			Duration:     time.Duration(entry.Duration * float64(time.Second)),
-			ThumbnailURL: entry.Thumbnail,
+			Artist:       entry.Author,
+			Duration:     entry.Duration,
+			ThumbnailURL: bestThumbnailURL(entry.Thumbnails, entry.ID),
 			WebpageURL:   "https://www.youtube.com/watch?v=" + entry.ID,
 			IsBackup:     true,
 			Requester:    "Backup Playlist",
@@ -226,7 +434,111 @@ func (r *YtDlpResolver) FetchPlaylist(ctx context.Context, playlistURL string) (
 		})
 	}
 
+	if len(tracks) == 0 {
+		return nil, errors.New("no tracks found in playlist")
+	}
+
 	return tracks, nil
+}
+
+// searchVideoID queries YouTube's InnerTube /youtubei/v1/search endpoint and returns the top matching video ID.
+func (r *NativeResolver) searchVideoID(ctx context.Context, query string) (string, error) {
+	payload := map[string]any{
+		"context": map[string]any{
+			"client": map[string]any{
+				"hl":            "en",
+				"gl":            "US",
+				"clientName":    "WEB",
+				"clientVersion": "2.20250101.00.00",
+			},
+		},
+		"query":  query,
+		"params": "EgIQAQ==", // Filter: Videos only
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("innertube search request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("innertube search HTTP %d", resp.StatusCode)
+	}
+
+	var root any
+	if err := json.NewDecoder(resp.Body).Decode(&root); err != nil {
+		return "", fmt.Errorf("decode search response: %w", err)
+	}
+
+	if id := findFirstVideoID(root); id != "" {
+		return id, nil
+	}
+
+	return "", errors.New("no matching video found for query")
+}
+
+func findFirstVideoID(node any) string {
+	switch v := node.(type) {
+	case map[string]any:
+		if vr, ok := v["videoRenderer"].(map[string]any); ok {
+			if id, ok := vr["videoId"].(string); ok && videoIDPattern.MatchString(id) {
+				// Skip live broadcasts if lengthText is missing
+				if _, hasLength := vr["lengthText"]; hasLength {
+					return id
+				}
+			}
+		}
+		for _, child := range v {
+			if id := findFirstVideoID(child); id != "" {
+				return id
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if id := findFirstVideoID(item); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func isDirectVideoTarget(s string) bool {
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+		strings.Contains(lower, "youtube.com/") || strings.Contains(lower, "youtu.be/") {
+		return true
+	}
+	// Bare 11-char ID without spaces
+	return videoIDPattern.MatchString(s) && !strings.ContainsAny(s, " \t\r\n")
+}
+
+func bestThumbnailURL(thumbs youtube.Thumbnails, videoID string) string {
+	bestURL := ""
+	var bestWidth uint
+	for _, t := range thumbs {
+		if t.URL != "" && t.Width >= bestWidth {
+			bestWidth = t.Width
+			bestURL = t.URL
+		}
+	}
+	if bestURL == "" && videoID != "" {
+		return "https://i.ytimg.com/vi/" + videoID + "/hqdefault.jpg"
+	}
+	return bestURL
 }
 
 // MockResolver implements Resolver for automated tests without network or external binaries.
@@ -298,6 +610,13 @@ func (m *MockResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL strin
 		return "", m.Err
 	}
 	return m.StreamURL, nil
+}
+
+func (m *MockResolver) OpenAudioStream(ctx context.Context, videoIDOrURL string) (io.ReadCloser, error) {
+	if m.Err != nil {
+		return nil, m.Err
+	}
+	return io.NopCloser(bytes.NewReader(nil)), nil
 }
 
 func (m *MockResolver) FetchPlaylist(ctx context.Context, playlistURL string) ([]*Track, error) {

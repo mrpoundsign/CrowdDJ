@@ -60,14 +60,15 @@ type MainWindow struct {
 	simulatorView   *SimulatorTabView
 	overlaysView    *OverlaysTabView
 
-	curCancel  context.CancelFunc
-	playGen    uint64
-	tickerDone chan struct{}
+	curCancel         context.CancelFunc
+	playGen           uint64
+	tickerDone        chan struct{}
+	consecutiveErrors int
 }
 
 // NewMainWindow creates and initializes the CrowdDJ main window.
 func NewMainWindow(cfg *config.Config, res media.Resolver) (*MainWindow, error) {
-	a := app.NewWithID("com.mrpoundsign.crowddj")
+	a := app.NewWithID(config.AppID)
 	if assets.AppIcon != nil {
 		a.SetIcon(assets.AppIcon)
 	}
@@ -137,16 +138,19 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 	mw.twitchClient = platform.NewTwitchClient(cfg, proc, onAction)
 	mw.simulator = platform.NewSimulator(proc, onAction)
 
+	// 1. Auto-load backup playlist if configured before building UI
+	mw.initBackupPlaylist()
+
 	mw.buildUI()
 
-	// 1. Auto-start local control & OBS overlay server if enabled
+	// 2. Auto-start local control & OBS overlay server if enabled
 	if mw.cfg.WebServer.Enabled && !mw.wsServer.IsRunning() {
 		if err := mw.wsServer.Start(); err != nil {
 			log.Printf("Warning: failed to start local web server: %v", err)
 		}
 	}
 
-	// 2. Auto-connect Twitch if authorized or channel configured
+	// 3. Auto-connect Twitch if authorized or channel configured
 	go func() {
 		channel := mw.cfg.Twitch.Channel
 		if channel == "" {
@@ -164,9 +168,6 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 			_ = mw.twitchClient.Connect(context.Background(), channel)
 		}
 	}()
-
-	// 2. Auto-load backup playlist if configured
-	mw.initBackupPlaylist()
 
 	return mw, nil
 }
@@ -340,6 +341,9 @@ func (mw *MainWindow) updateTransportUI() {
 		}
 		mw.progressSlide.SetValue(pct)
 	}
+	if elapsed > 3*time.Second {
+		mw.consecutiveErrors = 0
+	}
 	mw.timeLbl.SetText(fmt.Sprintf("%s / %s", media.FormatTime(elapsed), curr.DurationString()))
 }
 
@@ -381,31 +385,30 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 		ctx, cancel := context.WithCancel(context.Background())
 		mw.curCancel = cancel
 
-		streamURL := next.StreamURL
-		if streamURL == "" {
-			u, err := mw.resolver.GetAudioStreamURL(ctx, next.ID)
-			if err != nil {
-				log.Printf("Failed to get stream url for %s: %v", next.ID, err)
-				fyne.Do(func() {
-					if mw.playGen == currentGen {
-						mw.playNext(false)
-					}
-				})
-				return
-			}
-			streamURL = u
-		}
-
-		if mw.playGen != currentGen {
-			cancel()
-			return
-		}
-
-		err := mw.player.PlayStream(ctx, streamURL, func(streamErr error) {
+		onFinish := func(streamErr error) {
 			fyne.Do(func() {
 				if mw.playGen != currentGen {
 					return
 				}
+				if streamErr != nil {
+					log.Printf("Playback error for %s (%s): %v", next.Title, next.ID, streamErr)
+					mw.consecutiveErrors++
+					if mw.consecutiveErrors >= 3 {
+						log.Printf("Stopping playback: %d consecutive playback errors to prevent skip loop.", mw.consecutiveErrors)
+						mw.player.Stop()
+						mw.queueMgr.SetCurrentTrack(nil)
+						mw.updateTransportUI()
+						mw.refreshViews()
+						if mw.wsServer != nil {
+							mw.wsServer.BroadcastState()
+						}
+						return
+					}
+					time.Sleep(1 * time.Second)
+				} else {
+					mw.consecutiveErrors = 0
+				}
+
 				if mw.cfg.Autoplay {
 					mw.playNext(false)
 				} else {
@@ -418,24 +421,62 @@ func (mw *MainWindow) playNext(forceInterrupt bool) {
 					}
 				}
 			})
-		})
+		}
+
+		if next.StreamURL != "" {
+			if mw.playGen != currentGen {
+				cancel()
+				return
+			}
+			if err := mw.player.PlayStream(ctx, next.StreamURL, onFinish); err != nil {
+				log.Printf("PlayStream error: %v", err)
+			}
+			return
+		}
+
+		streamReader, err := mw.resolver.OpenAudioStream(ctx, next.ID)
 		if err != nil {
-			log.Printf("PlayStream error: %v", err)
+			log.Printf("Failed to open audio stream for %s (%s): %v", next.Title, next.ID, err)
+			time.Sleep(1 * time.Second)
+			fyne.Do(func() {
+				if mw.playGen == currentGen {
+					mw.consecutiveErrors++
+					if mw.consecutiveErrors >= 3 {
+						log.Printf("Stopping playback: %d consecutive track open errors.", mw.consecutiveErrors)
+						mw.player.Stop()
+						mw.queueMgr.SetCurrentTrack(nil)
+						mw.updateTransportUI()
+						mw.refreshViews()
+						if mw.wsServer != nil {
+							mw.wsServer.BroadcastState()
+						}
+						return
+					}
+					mw.playNext(false)
+				}
+			})
+			return
+		}
+
+		if mw.playGen != currentGen {
+			_ = streamReader.Close()
+			cancel()
+			return
+		}
+
+		if err := mw.player.PlayReader(ctx, streamReader, onFinish); err != nil {
+			log.Printf("PlayReader error: %v", err)
 		}
 	}()
 }
 
 func (mw *MainWindow) skipCurrent() {
+	mw.consecutiveErrors = 0
 	mw.player.Stop()
 	mw.playNext(true)
 }
 
 func (mw *MainWindow) initBackupPlaylist() {
-	playlistURL := strings.TrimSpace(mw.cfg.BackupPlaylistURL)
-	if playlistURL == "" {
-		return
-	}
-
 	// 1. Try to load cached playlist immediately from disk
 	cached, err := media.LoadBackupPlaylistCache()
 	if err == nil && len(cached) > 0 {
@@ -443,6 +484,11 @@ func (mw *MainWindow) initBackupPlaylist() {
 		if mw.playerView != nil {
 			mw.playerView.Refresh()
 		}
+	}
+
+	playlistURL := strings.TrimSpace(mw.cfg.BackupPlaylistURL)
+	if playlistURL == "" {
+		return
 	}
 
 	// 2. Fetch fresh tracks from YouTube in background to stay in sync

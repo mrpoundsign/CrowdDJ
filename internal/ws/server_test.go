@@ -156,7 +156,11 @@ func (m *mockController) ClearQueue() {
 func createTestServer(t *testing.T, port int, token string) (*Server, *mockController) {
 	cfg := config.DefaultConfig()
 	cfg.WebServer.Host = "127.0.0.1"
-	cfg.WebServer.Port = port
+	if port == 0 {
+		cfg.WebServer.Port = -1
+	} else {
+		cfg.WebServer.Port = port
+	}
 	cfg.WebServer.AuthToken = token
 
 	ctrl := newMockController()

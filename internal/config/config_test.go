@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -73,15 +74,8 @@ func TestFilters(t *testing.T) {
 }
 
 func TestSaveAndLoad(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "crowddj-test-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	origConfigDir := os.Getenv("USERPROFILE")
-	t.Setenv("USERPROFILE", tmpDir)
-	t.Setenv("APPDATA", filepath.Join(tmpDir, "AppData", "Roaming"))
+	tmpDir := t.TempDir()
+	t.Setenv("CROWDDJ_CONFIG_DIR", tmpDir)
 
 	cfg := DefaultConfig()
 	cfg.QueueLimit = 42
@@ -100,7 +94,6 @@ func TestSaveAndLoad(t *testing.T) {
 	if loaded.Twitch.Channel != "teststreamer" {
 		t.Errorf("expected Twitch.Channel 'teststreamer', got %q", loaded.Twitch.Channel)
 	}
-	_ = origConfigDir
 }
 
 func TestWebServerConfigDefaults(t *testing.T) {
@@ -138,14 +131,9 @@ func TestWebServerConfigDefaults(t *testing.T) {
 }
 
 func TestWebServerLoadPopulatesMissingDefaults(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "crowddj-ws-cfg-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	t.Setenv("USERPROFILE", tmpDir)
-	t.Setenv("APPDATA", filepath.Join(tmpDir, "AppData", "Roaming"))
+	tmpDir := t.TempDir()
+	cfgDir := filepath.Join(tmpDir, AppID)
+	t.Setenv("CROWDDJ_CONFIG_DIR", cfgDir)
 
 	// Write empty json config
 	cfgPath, err := ConfigFilePath()
@@ -171,5 +159,62 @@ func TestWebServerLoadPopulatesMissingDefaults(t *testing.T) {
 	}
 	if loaded.WebServer.OverlayPosition != "Bottom-Left" {
 		t.Errorf("expected default position 'Bottom-Left', got %s", loaded.WebServer.OverlayPosition)
+	}
+}
+
+func TestLegacyMigrationFromTownCrierPattern(t *testing.T) {
+	tempRoot := t.TempDir()
+	legacyDir := filepath.Join(tempRoot, "CrowdDJ")
+	_ = os.MkdirAll(legacyDir, 0755)
+	legacyPath := filepath.Join(legacyDir, "config.json")
+	_ = os.WriteFile(legacyPath, []byte(`{"queue_limit": 33, "twitch": {"channel": "streamer99"}}`), 0644)
+	legacyPlaylist := filepath.Join(legacyDir, "backup_playlist.json")
+	_ = os.WriteFile(legacyPlaylist, []byte(`[{"id":"song1","title":"Migrated Song"}]`), 0644)
+
+	// Direct UserConfigDir simulation via CROWDDJ_CONFIG_DIR pointing to new AppID
+	newAppDir := filepath.Join(tempRoot, AppID)
+	t.Setenv("CROWDDJ_CONFIG_DIR", newAppDir)
+
+	// Also simulate UserConfigDir lookup for legacy fallback
+	t.Setenv("APPDATA", tempRoot)
+	t.Setenv("XDG_CONFIG_HOME", tempRoot)
+	t.Setenv("USERPROFILE", tempRoot)
+
+	loaded, err := Load()
+	if err != nil {
+		t.Fatalf("failed to load during legacy migration: %v", err)
+	}
+	if loaded.QueueLimit != 33 {
+		t.Errorf("expected migrated QueueLimit 33, got %d", loaded.QueueLimit)
+	}
+	if loaded.Twitch.Channel != "streamer99" {
+		t.Errorf("expected Twitch.Channel 'streamer99', got %q", loaded.Twitch.Channel)
+	}
+
+	// Verify migrated playlist was also copied
+	migratedPl, err := os.ReadFile(filepath.Join(newAppDir, "backup_playlist.json"))
+	if err != nil || !strings.Contains(string(migratedPl), "Migrated Song") {
+		t.Errorf("expected backup_playlist.json to be migrated to %s", newAppDir)
+	}
+}
+
+func TestSaveUnitTestSafetyGuard(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home dir")
+	}
+	nonTempDir := filepath.Join(home, ".crowddj-safety-test")
+	_ = os.MkdirAll(nonTempDir, 0755)
+	defer os.RemoveAll(nonTempDir)
+
+	t.Setenv("CROWDDJ_CONFIG_DIR", nonTempDir)
+
+	cfg := DefaultConfig()
+	err = cfg.Save()
+	if err == nil {
+		t.Fatalf("expected Save() to be rejected outside os.TempDir() during unit tests, but it succeeded")
+	}
+	if !strings.Contains(err.Error(), "refusing to save configuration outside of temporary directory") {
+		t.Errorf("unexpected error message: %v", err)
 	}
 }

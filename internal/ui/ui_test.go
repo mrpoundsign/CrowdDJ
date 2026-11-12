@@ -15,6 +15,8 @@ import (
 )
 
 func TestUIComponentsBuild(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
 	testApp := test.NewApp()
 	testWin := testApp.NewWindow("Test CrowdDJ")
 

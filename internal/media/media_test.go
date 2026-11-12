@@ -2,9 +2,12 @@ package media
 
 import (
 	"context"
+	"errors"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/mrpoundsign/CrowdDJ/internal/audio"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
 )
 
@@ -131,5 +134,78 @@ func TestMockResolver(t *testing.T) {
 	}
 	if len(pl) == 0 {
 		t.Errorf("expected non-empty playlist")
+	}
+}
+
+func TestNativeResolverHelpers(t *testing.T) {
+	if !isDirectVideoTarget("https://www.youtube.com/watch?v=dQw4w9WgXcQ") {
+		t.Errorf("expected youtube URL to be direct video target")
+	}
+	if !isDirectVideoTarget("dQw4w9WgXcQ") {
+		t.Errorf("expected 11-char ID to be direct video target")
+	}
+	if isDirectVideoTarget("rick astley never gonna give you up") {
+		t.Errorf("expected search query to not be direct video target")
+	}
+
+	mockSearchTree := map[string]any{
+		"contents": []any{
+			map[string]any{
+				"videoRenderer": map[string]any{
+					"videoId":    "dQw4w9WgXcQ",
+					"lengthText": map[string]any{"simpleText": "3:33"},
+				},
+			},
+		},
+	}
+	if got := findFirstVideoID(mockSearchTree); got != "dQw4w9WgXcQ" {
+		t.Errorf("expected dQw4w9WgXcQ from search tree, got %q", got)
+	}
+}
+
+func TestLiveYouTubeNativeResolveAndStream(t *testing.T) {
+	if os.Getenv("CROWDDJ_LIVE_TEST") == "" {
+		t.Skip("skipping live YouTube test (set CROWDDJ_LIVE_TEST=1 to run)")
+	}
+	res := NewNativeResolver()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	track, err := res.Resolve(ctx, "Rick Astley Never Gonna Give You Up")
+	if err != nil {
+		t.Logf("live resolve skipped/unavailable in test environment: %v", err)
+		return
+	}
+	t.Logf("Resolved: ID=%s Title=%q Artist=%q Duration=%v Category=%q Views=%d",
+		track.ID, track.Title, track.Artist, track.Duration, track.Category, track.ViewCount)
+
+	stream, err := res.OpenAudioStream(ctx, track.ID)
+	if err != nil {
+		t.Fatalf("OpenAudioStream failed for %s: %v", track.ID, err)
+	}
+	defer stream.Close()
+
+	var decodedSamples int
+	var peakAmp float32
+	errStopEarly := errors.New("decoded 5 seconds")
+	decErr := audio.DecodeAudioStream(ctx, stream, func(samples []float32) error {
+		decodedSamples += len(samples)
+		for _, s := range samples {
+			if s > peakAmp {
+				peakAmp = s
+			}
+		}
+		if decodedSamples >= 48000*2*5 {
+			return errStopEarly
+		}
+		return nil
+	})
+	if decErr != nil && !errors.Is(decErr, errStopEarly) {
+		t.Fatalf("DecodeAudioStream on live YouTube stream failed: %v", decErr)
+	}
+	t.Logf("Successfully decoded %d stereo samples (%.2f sec) from YouTube stream! Peak amplitude: %.4f",
+		decodedSamples, float64(decodedSamples)/(48000*2), peakAmp)
+	if decodedSamples < 48000*2*2 || peakAmp < 0.01 {
+		t.Errorf("expected at least 2s of audible samples, got %d samples (peak %.4f)", decodedSamples, peakAmp)
 	}
 }

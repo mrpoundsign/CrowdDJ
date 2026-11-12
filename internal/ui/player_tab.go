@@ -100,7 +100,7 @@ func (v *PlayerTabView) Build() fyne.CanvasObject {
 
 	// 2. Add Media Input Bar: [Paste a YouTube link or video ID] [+ Add media]
 	v.addEntry = NewScrollEntry()
-	v.addEntry.SetPlaceHolder("Paste a YouTube link or video ID (or keywords to search)...")
+	v.addEntry.SetPlaceHolder("Paste a YouTube link or video ID")
 	v.addEntry.OnSubmitted = func(_ string) {
 		v.handleAddSong(false)
 	}
@@ -124,6 +124,7 @@ func (v *PlayerTabView) Build() fyne.CanvasObject {
 	// 3. Scrollable Content Area
 	v.contentBox = container.NewVBox()
 	v.scrollContainer = container.NewVScroll(v.contentBox)
+	AttachParentScroll(v.addEntry, v.scrollContainer)
 
 	v.Refresh()
 
@@ -338,8 +339,12 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 		thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
 		leftBox := container.NewHBox(dotsLbl, thumb)
 
-		titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: (i == 0)})
-		subLbl := widget.NewLabel(fmt.Sprintf("%s • %s", track.Artist, track.DurationString()))
+		titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		artistOrReq := track.Artist
+		if artistOrReq == "" {
+			artistOrReq = track.Requester
+		}
+		subLbl := widget.NewLabel(artistOrReq)
 		infoBox := container.NewVBox(titleLbl, subLbl)
 
 		// "+" icon to add this backup song straight to the UP NEXT requests queue

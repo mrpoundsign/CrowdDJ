@@ -2,11 +2,13 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -40,6 +42,9 @@ const (
 	DefaultWebSocketHost = "127.0.0.1"
 	DefaultWebSocketPort = 8766
 )
+
+// AppID is the official reverse-DNS application identifier matching FyneApp.toml and TownCrier conventions.
+const AppID = "com.github.mrpoundsign.crowddj"
 
 // DefaultTwitchClientID provided by user.
 const DefaultTwitchClientID = "r5h2v3jra521oxub4np3z6268zlvhl"
@@ -195,12 +200,20 @@ func (c *Config) MaxFreeDuration() time.Duration {
 }
 
 // ConfigDir returns the platform-specific directory where CrowdDJ stores configuration and cache.
+// It follows TownCrier's reverse-DNS app ID convention (%APPDATA%\com.github.mrpoundsign.crowddj on Windows,
+// ~/.config/com.github.mrpoundsign.crowddj on Linux/macOS).
 func ConfigDir() (string, error) {
+	if custom := os.Getenv("CROWDDJ_CONFIG_DIR"); custom != "" {
+		if err := os.MkdirAll(custom, 0755); err != nil {
+			return "", fmt.Errorf("create config dir: %w", err)
+		}
+		return custom, nil
+	}
 	baseDir, err := os.UserConfigDir()
 	if err != nil {
 		baseDir = os.TempDir()
 	}
-	appDir := filepath.Join(baseDir, "CrowdDJ")
+	appDir := filepath.Join(baseDir, AppID)
 	if err := os.MkdirAll(appDir, 0755); err != nil {
 		return "", fmt.Errorf("create config dir: %w", err)
 	}
@@ -217,6 +230,7 @@ func ConfigFilePath() (string, error) {
 }
 
 // Load loads the configuration from disk, creating default if not exists.
+// Follows TownCrier's pattern with automated migration fallback from legacy config locations.
 func Load() (*Config, error) {
 	path, err := ConfigFilePath()
 	if err != nil {
@@ -226,6 +240,30 @@ func Load() (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// Migration fallback: check if legacy config exists (like TownCrier)
+			if baseDir, errDir := os.UserConfigDir(); errDir == nil {
+				candidates := []string{
+					filepath.Join(baseDir, "CrowdDJ", "config.json"),
+					filepath.Join(baseDir, "com.mrpoundsign.crowddj", "config.json"),
+				}
+				for _, legacyPath := range candidates {
+					if legacyData, errLegacy := os.ReadFile(legacyPath); errLegacy == nil {
+						cfg := DefaultConfig()
+						if errParse := json.Unmarshal(legacyData, cfg); errParse == nil {
+							_ = cfg.Save() // Migrate immediately to new AppID location
+							// Also migrate backup_playlist.json if present
+							legacyPlaylist := filepath.Join(filepath.Dir(legacyPath), "backup_playlist.json")
+							if plData, errPl := os.ReadFile(legacyPlaylist); errPl == nil {
+								if newDir, errNew := ConfigDir(); errNew == nil {
+									_ = os.WriteFile(filepath.Join(newDir, "backup_playlist.json"), plData, 0644)
+								}
+							}
+							return cfg, nil
+						}
+					}
+				}
+			}
+
 			cfg := DefaultConfig()
 			_ = cfg.Save()
 			return cfg, nil
@@ -272,6 +310,18 @@ func (c *Config) Save() error {
 	path, err := ConfigFilePath()
 	if err != nil {
 		return err
+	}
+
+	if testing.Testing() {
+		// During unit tests, never write to the host user config.
+		// Only writes inside os.TempDir() are permitted (TownCrier safety pattern).
+		tempDir := filepath.Clean(os.TempDir())
+		cleanPath := filepath.Clean(path)
+		rel, err := filepath.Rel(tempDir, cleanPath)
+		isTemp := err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
+		if !isTemp {
+			return errors.New("refusing to save configuration outside of temporary directory during unit tests")
+		}
 	}
 
 	data, err := json.MarshalIndent(c, "", "  ")

@@ -6,6 +6,8 @@ import (
 )
 
 func TestBackupPlaylistCache(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
 	testTracks := []*Track{
 		{
 			ID:       "test1",
