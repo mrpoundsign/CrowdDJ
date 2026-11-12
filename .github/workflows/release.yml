@@ -61,14 +61,15 @@ jobs:
           key: ${{ runner.os }}-go-1.27-${{ hashFiles('**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-1.27-
-          save-always: true
 
       - name: Install Cross-Compilation Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 zip \
-            libgl1-mesa-dev xorg-dev libasound2-dev
+            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
+            libwayland-dev libxkbcommon-dev
 
       - name: Download Go Modules
         run: go mod download

@@ -1,5 +1,7 @@
 # Binaries
 bin/
+!internal/streamdeck/plugin/**/bin/
+!internal/streamdeck/plugin/**/bin/**
 dist/
 *.exe
 *.exe~
