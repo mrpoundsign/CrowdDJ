@@ -105,6 +105,108 @@ build_installer() {
     echo "✓ Successfully built $ROOT_DIR/CrowdDJ-Setup.exe and $DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
 }
 
+build_mac() {
+    local arch
+    arch="$(uname -m)"
+    local goarch="arm64"
+    if [ "$arch" = "x86_64" ]; then
+        goarch="amd64"
+    fi
+
+    echo "==> Building CrowdDJ v${VERSION} (macOS ${goarch} CGO)..."
+    CGO_ENABLED=1 GOOS=darwin GOARCH=${goarch} \
+        go build -trimpath \
+        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=v${VERSION}" \
+        -o "$ROOT_DIR/crowddj" \
+        ./cmd/crowddj
+    chmod +x "$ROOT_DIR/crowddj"
+    echo "✓ Built $ROOT_DIR/crowddj"
+}
+
+package_mac() {
+    if [ ! -f "$ROOT_DIR/crowddj" ]; then
+        build_mac
+    fi
+
+    local arch
+    arch="$(uname -m)"
+    local pkg_arch="arm64"
+    if [ "$arch" = "x86_64" ]; then
+        pkg_arch="amd64"
+    fi
+
+    mkdir -p "$DIST_DIR"
+    local tar_file="$DIST_DIR/CrowdDJ-v${VERSION}-darwin-${pkg_arch}.tar.gz"
+    echo "==> Packaging macOS (${pkg_arch}) CrowdDJ.app bundle into $tar_file..."
+    rm -f "$tar_file"
+
+    local staging="$ROOT_DIR/build/package_staging_mac"
+    local app_dir="$staging/CrowdDJ.app"
+    rm -rf "$staging"
+    mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
+
+    cp "$ROOT_DIR/crowddj" "$app_dir/Contents/MacOS/CrowdDJ"
+    chmod +x "$app_dir/Contents/MacOS/CrowdDJ"
+
+    # Convert assets/icon.png into icon.icns if sips + iconutil are available on macOS
+    if [ -f "$ROOT_DIR/assets/icon.png" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+        local iconset="$ROOT_DIR/build/CrowdDJ.iconset"
+        rm -rf "$iconset"
+        mkdir -p "$iconset"
+        sips -z 16 16     "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_16x16.png" >/dev/null 2>&1 || true
+        sips -z 32 32     "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_16x16@2x.png" >/dev/null 2>&1 || true
+        sips -z 32 32     "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_32x32.png" >/dev/null 2>&1 || true
+        sips -z 64 64     "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_32x32@2x.png" >/dev/null 2>&1 || true
+        sips -z 128 128   "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_128x128.png" >/dev/null 2>&1 || true
+        sips -z 256 256   "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_128x128@2x.png" >/dev/null 2>&1 || true
+        sips -z 256 256   "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_256x256.png" >/dev/null 2>&1 || true
+        sips -z 512 512   "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_256x256@2x.png" >/dev/null 2>&1 || true
+        iconutil -c icns "$iconset" -o "$app_dir/Contents/Resources/icon.icns" >/dev/null 2>&1 || true
+        rm -rf "$iconset"
+    elif [ -f "$ROOT_DIR/assets/icon.png" ]; then
+        cp "$ROOT_DIR/assets/icon.png" "$app_dir/Contents/Resources/icon.png"
+    fi
+
+    cat > "$app_dir/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>CrowdDJ</string>
+    <key>CFBundleDisplayName</key>
+    <string>CrowdDJ</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.github.mrpoundsign.crowddj</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>CrowdDJ</string>
+    <key>CFBundleIconFile</key>
+    <string>icon.icns</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+</dict>
+</plist>
+EOF
+
+    if command -v codesign >/dev/null 2>&1; then
+        codesign --force --deep --sign - "$app_dir" 2>/dev/null || true
+    fi
+
+    [ -f "$ROOT_DIR/LICENSE" ] && cp "$ROOT_DIR/LICENSE" "$staging/"
+    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp "$ROOT_DIR/FyneApp.toml" "$staging/"
+    (cd "$staging" && tar -czf "$tar_file" .)
+    rm -rf "$staging"
+    echo "✓ Successfully packaged $tar_file"
+}
+
 package_all() {
     build_installer
 
@@ -133,6 +235,12 @@ case "$TARGET" in
     installer)
         build_installer
         ;;
+    mac)
+        build_mac
+        ;;
+    package-mac)
+        package_mac
+        ;;
     package|all)
         package_all
         ;;
@@ -141,12 +249,12 @@ case "$TARGET" in
         ;;
     clean)
         echo "==> Cleaning build artifacts..."
-        rm -f "$BIN_OUTPUT" "$ROOT_DIR/CrowdDJ-Setup.exe"
-        rm -rf "$DIST_DIR"
+        rm -f "$BIN_OUTPUT" "$ROOT_DIR/crowddj" "$ROOT_DIR/CrowdDJ-Setup.exe"
+        rm -rf "$DIST_DIR" "$ROOT_DIR/build"
         echo "✓ Clean complete."
         ;;
     *)
-        echo "Unknown target: $TARGET (use: win, installer, package, all, test, clean)"
+        echo "Unknown target: $TARGET (use: win, installer, mac, package-mac, package, all, test, clean)"
         exit 1
         ;;
 esac

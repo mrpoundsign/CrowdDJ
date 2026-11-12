@@ -147,7 +147,7 @@ func (v *OverlaysTabView) buildServerCard() *widget.Card {
 		if v.onChange != nil {
 			v.onChange()
 		}
-		v.setFeedback("✓ Elgato Stream Deck plugin installed! Restart Elgato Stream Deck app to load.")
+		v.setFeedback("✓ Elgato Stream Deck plugin v" + streamdeck.BundledPluginVersion() + " installed & control server enabled.")
 	})
 	v.sdInstallBtn.Importance = widget.HighImportance
 
@@ -491,7 +491,7 @@ func (v *OverlaysTabView) refreshStreamDeckUI(justInstalledPath string) {
 	st := streamdeck.CheckPluginStatus(v.sdPluginsDir)
 	if !st.Installed {
 		if v.sdStatusLbl != nil {
-			v.sdStatusLbl.SetText("Stream Deck Plugin: Not installed in %APPDATA%\\Elgato\\StreamDeck\\Plugins (Bundled: v" + st.BundledVersion + ")")
+			v.sdStatusLbl.SetText("Stream Deck Plugin: Not installed (Bundled: v" + st.BundledVersion + ")")
 		}
 		if v.sdInstallBtn != nil {
 			v.sdInstallBtn.SetText("Install Elgato Stream Deck Plugin (v" + st.BundledVersion + ")")
@@ -502,7 +502,7 @@ func (v *OverlaysTabView) refreshStreamDeckUI(justInstalledPath string) {
 	}
 	if st.NeedsUpdate {
 		if v.sdStatusLbl != nil {
-			v.sdStatusLbl.SetText(fmt.Sprintf("⬆ Stream Deck Plugin update available: v%s -> v%s in %%APPDATA%%\\Elgato\\StreamDeck\\Plugins", st.InstalledVersion, st.BundledVersion))
+			v.sdStatusLbl.SetText(fmt.Sprintf("⬆ Stream Deck Plugin update available: v%s -> v%s", st.InstalledVersion, st.BundledVersion))
 		}
 		if v.sdInstallBtn != nil {
 			v.sdInstallBtn.SetText("Update Elgato Stream Deck Plugin to v" + st.BundledVersion)
@@ -517,7 +517,7 @@ func (v *OverlaysTabView) refreshStreamDeckUI(justInstalledPath string) {
 		}
 	} else {
 		if v.sdStatusLbl != nil {
-			v.sdStatusLbl.SetText("✓ Stream Deck Plugin v" + st.InstalledVersion + " installed in %APPDATA%\\Elgato\\StreamDeck\\Plugins (up to date)")
+			v.sdStatusLbl.SetText("✓ Stream Deck Plugin v" + st.InstalledVersion + " installed (up to date)")
 		}
 	}
 	if v.sdInstallBtn != nil {

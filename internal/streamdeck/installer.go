@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -114,9 +115,17 @@ func compareDotVersions(a, b string) int {
 	return 0
 }
 
-// DefaultPluginsDir returns the standard Windows Elgato Stream Deck Plugins directory
-// (%APPDATA%\Elgato\StreamDeck\Plugins).
+// DefaultPluginsDir returns the standard Elgato Stream Deck Plugins directory.
+// On macOS: ~/Library/Application Support/com.elgato.StreamDeck/Plugins
+// On Windows: %APPDATA%\Elgato\StreamDeck\Plugins
 func DefaultPluginsDir() (string, error) {
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("streamdeck: resolve user home dir: %w", err)
+		}
+		return filepath.Join(home, "Library", "Application Support", "com.elgato.StreamDeck", "Plugins"), nil
+	}
 	appData := os.Getenv("APPDATA")
 	if strings.TrimSpace(appData) == "" {
 		cfgDir, err := os.UserConfigDir()
