@@ -13,7 +13,7 @@ TARGET="${1:-win}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_OUTPUT="$ROOT_DIR/crowddj.exe"
 DIST_DIR="$ROOT_DIR/dist"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.0.1}"
 VERSION="${VERSION#v}"
 
 # Ensure asdf, brew, and local go tools are in PATH
