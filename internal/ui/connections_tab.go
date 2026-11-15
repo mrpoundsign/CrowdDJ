@@ -26,7 +26,7 @@ type ConnectionsTabView struct {
 
 	// Audio Device
 	deviceSelect     *widget.Select
-	deviceRefreshBtn *widget.Button
+	deviceRefreshBtn *TooltipButton
 	testDeviceBtn    *widget.Button
 	deviceMap        map[string]string
 
@@ -68,7 +68,7 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		_ = v.cfg.Save()
 	})
 
-	v.deviceRefreshBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
+	v.deviceRefreshBtn = NewTooltipIconButton(theme.ViewRefreshIcon(), "Refresh audio devices", func() {
 		v.refreshDevices()
 	})
 
@@ -91,6 +91,10 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	v.channelEntry = NewScrollEntry()
 	v.channelEntry.SetPlaceHolder("Enter Twitch channel name (e.g. mrpoundsign)...")
 	v.channelEntry.SetText(v.cfg.Twitch.Channel)
+	v.channelEntry.OnChanged = func(s string) {
+		v.cfg.Twitch.Channel = strings.TrimSpace(strings.TrimPrefix(s, "#"))
+		_ = v.cfg.Save()
+	}
 
 	v.quickConnectBtn = widget.NewButtonWithIcon("Quick Connect (Anonymous IRC)", theme.LoginIcon(), func() {
 		v.handleQuickConnect()
@@ -325,9 +329,18 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 
 					_, login, _ := oauthMgr.StoredUser()
 					v.cfg.Twitch.BotUser = login
+					if v.channelEntry != nil {
+						if typed := strings.TrimSpace(strings.TrimPrefix(v.channelEntry.Text, "#")); typed != "" {
+							v.cfg.Twitch.Channel = typed
+						}
+					}
 					if v.cfg.Twitch.Channel == "" && login != "" {
 						v.cfg.Twitch.Channel = login
 						v.channelEntry.SetText(login)
+					}
+					v.cfg.Twitch.ReplyInChat = true
+					if v.chatReplyCheck != nil {
+						v.chatReplyCheck.SetChecked(true)
 					}
 					_ = v.cfg.Save()
 
@@ -371,7 +384,15 @@ func (v *ConnectionsTabView) syncOAuthState() {
 		v.deviceAuthBtn.Refresh()
 	}
 
-	if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" && login != "" {
+	if v.quickConnectBtn != nil && !v.twitchClient.IsConnected() {
+		if hasOAuth {
+			v.quickConnectBtn.SetText("Connect Chat")
+		} else {
+			v.quickConnectBtn.SetText("Quick Connect (Anonymous IRC)")
+		}
+	}
+
+	if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" && strings.TrimSpace(v.cfg.Twitch.Channel) == "" && login != "" {
 		v.channelEntry.SetText(login)
 		v.cfg.Twitch.Channel = login
 		_ = v.cfg.Save()

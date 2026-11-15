@@ -109,6 +109,26 @@ func (m *Manager) AddRequest(track *media.Track, requesterRoles []string) (pos i
 	return len(m.requests), false, nil
 }
 
+// AddStreamerRequest directly enqueues a track from the streamer UI into the active request queue,
+// bypassing viewer request gates (AcceptingRequests, QueueLimit, approval queue, and user limits).
+func (m *Manager) AddStreamerRequest(track *media.Track) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if track.Requester == "" {
+		track.Requester = "Streamer"
+	}
+	if track.RequesterRole == "" {
+		track.RequesterRole = config.UserLevelBroadcaster
+	}
+	track.Paid = true
+	track.IsBackup = false
+	track.AddedAt = time.Now()
+
+	m.requests = append(m.requests, track)
+	return len(m.requests)
+}
+
 // AddBackupTrack manually adds a track to the backup playlist.
 func (m *Manager) AddBackupTrack(track *media.Track) {
 	m.mu.Lock()
@@ -207,26 +227,103 @@ func (m *Manager) ClearRequests() int {
 }
 
 // SetBackupPlaylist replaces the backup tracks and optionally shuffles them.
+// Skips nil tracks and blacklisted tracks, making shallow copies of each valid track.
 func (m *Manager) SetBackupPlaylist(tracks []*media.Track, shuffle bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.backup = make([]*media.Track, len(tracks))
-	copy(m.backup, tracks)
-	m.backupIndex = 0
-
-	for _, t := range m.backup {
-		t.IsBackup = true
-		if t.Requester == "" {
-			t.Requester = "Backup Playlist"
+	filtered := make([]*media.Track, 0, len(tracks))
+	for _, t := range tracks {
+		if t == nil {
+			continue
 		}
+		if m.cfg != nil && m.cfg.IsVideoBlacklisted(t.ID, t.WebpageURL) {
+			continue
+		}
+		cp := *t
+		cp.IsBackup = true
+		if cp.Requester == "" {
+			cp.Requester = "Backup Playlist"
+		}
+		filtered = append(filtered, &cp)
 	}
+
+	m.backup = filtered
+	m.backupIndex = 0
 
 	if shuffle && len(m.backup) > 1 {
 		m.rng.Shuffle(len(m.backup), func(i, j int) {
 			m.backup[i], m.backup[j] = m.backup[j], m.backup[i]
 		})
 	}
+
+	if m.currentTrack != nil && m.currentTrack.IsBackup && len(m.backup) > 1 && m.backup[0].ID == m.currentTrack.ID {
+		m.backupIndex = 1
+	}
+}
+
+// RemoveBackupTrack removes any track in the backup playlist matching trackID (or URL).
+// Decrements backupIndex for each removed element whose index < backupIndex,
+// and clamps backupIndex to [0, len(m.backup)-1] (or 0 if empty).
+func (m *Manager) RemoveBackupTrack(trackID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if trackID == "" || len(m.backup) == 0 {
+		return false
+	}
+
+	newBackup := make([]*media.Track, 0, len(m.backup))
+	removed := false
+
+	for i, t := range m.backup {
+		match := false
+		if t != nil {
+			if t.ID == trackID || (t.ID == "" && t.WebpageURL == trackID) || (trackID != "" && t.WebpageURL == trackID) {
+				match = true
+			}
+		}
+		if match {
+			removed = true
+			if i < m.backupIndex {
+				m.backupIndex--
+			}
+		} else {
+			newBackup = append(newBackup, t)
+		}
+	}
+
+	if !removed {
+		return false
+	}
+
+	m.backup = newBackup
+	if len(m.backup) == 0 {
+		m.backupIndex = 0
+	} else {
+		if m.backupIndex < 0 {
+			m.backupIndex = 0
+		} else if m.backupIndex >= len(m.backup) {
+			m.backupIndex = len(m.backup) - 1
+		}
+	}
+	return true
+}
+
+// HasBackupTrack reports whether trackID exists in the backup playlist.
+func (m *Manager) HasBackupTrack(trackID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if trackID == "" {
+		return false
+	}
+	for _, t := range m.backup {
+		if t != nil && t.ID == trackID {
+			return true
+		}
+	}
+	return false
 }
 
 // ShuffleBackup randomizes the backup playlist tracks.
@@ -294,6 +391,15 @@ func (m *Manager) SetCurrentTrack(track *media.Track) {
 	} else {
 		m.isPlayingBackup = false
 	}
+}
+
+// DiscardCurrentTrack clears currentTrack and isPlayingBackup without pushing currentTrack to history.
+func (m *Manager) DiscardCurrentTrack() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.currentTrack = nil
+	m.isPlayingBackup = false
 }
 
 // CurrentTrack returns the currently playing track.

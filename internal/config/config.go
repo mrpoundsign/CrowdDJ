@@ -177,7 +177,7 @@ func DefaultConfig() *Config {
 			Channel:     "",
 			Enabled:     false,
 			ClientID:    DefaultTwitchClientID,
-			ReplyInChat: false,
+			ReplyInChat: true,
 			RewardTitle: "Song Request",
 			RewardOnly:  false,
 		},

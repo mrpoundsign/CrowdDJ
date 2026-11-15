@@ -1,7 +1,12 @@
 package ui
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
@@ -217,5 +222,307 @@ func TestUIComponentsBuild(t *testing.T) {
 	entry.FocusLost()
 	if entry.Scroll != fyne.ScrollNone {
 		t.Errorf("expected ScrollNone when focus lost, got %v", entry.Scroll)
+	}
+}
+
+func TestBackupPlaylistLoadsOnStartupPaused(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	tracks := []*media.Track{
+		{
+			ID:        "track1",
+			Title:     "Track 1",
+			Artist:    "Artist 1",
+			Duration:  180 * time.Second,
+			IsBackup:  true,
+			Requester: "Backup Playlist",
+		},
+		{
+			ID:        "track2",
+			Title:     "Track 2",
+			Artist:    "Artist 2",
+			Duration:  200 * time.Second,
+			IsBackup:  true,
+			Requester: "Backup Playlist",
+		},
+	}
+	if err := media.SaveBackupPlaylistCache(tracks); err != nil {
+		t.Fatalf("failed to save backup cache: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = false
+	cfg.DelayBetweenVideos = 1
+	res := media.NewMockResolver()
+	testApp := test.NewApp()
+
+	mw, err := NewMainWindowWithApp(testApp, cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp failed: %v", err)
+	}
+	defer mw.Close()
+
+	curr := mw.queueMgr.CurrentTrack()
+	if curr == nil {
+		t.Fatalf("expected initial track to be cued, got nil")
+	}
+	if curr.ID != "track1" {
+		t.Errorf("expected track1 to be cued, got %s", curr.ID)
+	}
+
+	if mw.player.IsPlaying() {
+		t.Errorf("player should NOT be playing automatically on startup")
+	}
+
+	snap := mw.SnapshotState()
+	if !snap.Paused {
+		t.Errorf("expected SnapshotState.Paused == true on startup")
+	}
+	if snap.Playing {
+		t.Errorf("expected SnapshotState.Playing == false on startup")
+	}
+	if !mw.isPaused() {
+		t.Errorf("expected mw.isPaused() == true on startup")
+	}
+
+	// Calling Play() clears cuedPaused without skipping the initial cued track
+	mw.Play()
+
+	if mw.cuedPaused.Load() {
+		t.Errorf("expected mw.cuedPaused to be false after Play()")
+	}
+	currAfter := mw.queueMgr.CurrentTrack()
+	if currAfter == nil || currAfter.ID != "track1" {
+		t.Errorf("expected track1 to still be the current track after Play(), got %v", currAfter)
+	}
+}
+
+func TestBackupPlaylistReloadButton(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.BackupPlaylistURL = "https://www.youtube.com/playlist?list=PLTEST"
+	res := media.NewMockResolver()
+	testApp := test.NewApp()
+	mw, err := NewMainWindowWithApp(testApp, cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp failed: %v", err)
+	}
+	defer mw.Close()
+
+	if mw.playerView.reloadBackupBtn == nil {
+		t.Fatalf("reloadBackupBtn is nil")
+	}
+
+	test.Tap(mw.playerView.reloadBackupBtn)
+
+	deadline := time.Now().Add(2 * time.Second)
+	loaded := false
+	for time.Now().Before(deadline) {
+		if mw.queueMgr.Snapshot().TotalBackupCount == len(res.Tracks) {
+			loaded = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if !loaded {
+		t.Fatalf("timed out waiting for reload; count=%d, expected=%d",
+			mw.queueMgr.Snapshot().TotalBackupCount, len(res.Tracks))
+	}
+
+	time.Sleep(50 * time.Millisecond)
+
+	if mw.player.IsPlaying() {
+		t.Errorf("expected player not to be playing after reload")
+	}
+	if !mw.SnapshotState().Paused {
+		t.Errorf("expected SnapshotState().Paused == true after reload")
+	}
+}
+
+func TestUnplayableSongsTrackingAndRemovalUI(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.Autoplay = false
+	cfg.ShuffleBackup = false
+	res := media.NewMockResolver()
+	res.StreamErrByID = map[string]error{
+		"dQw4w9WgXcQ": errors.New("Video unavailable: The uploader has not made this video available in your country"),
+	}
+
+	tracks := []*media.Track{
+		{
+			ID:        "dQw4w9WgXcQ",
+			Title:     "Never Gonna Give You Up",
+			Artist:    "Rick Astley",
+			Duration:  213 * time.Second,
+			IsBackup:  true,
+			Requester: "Backup Playlist",
+		},
+		{
+			ID:        "fJ9rUzIMcZQ",
+			Title:     "Bohemian Rhapsody",
+			Artist:    "Queen",
+			Duration:  359 * time.Second,
+			IsBackup:  true,
+			Requester: "Backup Playlist",
+		},
+	}
+	if err := media.SaveBackupPlaylistCache(tracks); err != nil {
+		t.Fatalf("failed to save backup cache: %v", err)
+	}
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp failed: %v", err)
+	}
+	defer mw.Close()
+
+	curr := mw.queueMgr.CurrentTrack()
+	if curr == nil || curr.ID != "dQw4w9WgXcQ" {
+		t.Fatalf("expected dQw4w9WgXcQ cued, got %v", curr)
+	}
+
+	mw.Play()
+
+	deadline := time.Now().Add(2 * time.Second)
+	recorded := false
+	for time.Now().Before(deadline) {
+		if mw.unplayableStore.Count() == 1 && !mw.queueMgr.HasBackupTrack("dQw4w9WgXcQ") && mw.queueMgr.CurrentTrack() == nil {
+			recorded = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if !recorded {
+		t.Fatalf("timed out waiting for unplayable store to record track failure; count=%d", mw.unplayableStore.Count())
+	}
+
+	items := mw.unplayableStore.List()
+	if len(items) != 1 {
+		t.Fatalf("expected 1 unplayable track, got %d", len(items))
+	}
+	if items[0].ID != "dQw4w9WgXcQ" {
+		t.Errorf("expected ID dQw4w9WgXcQ, got %s", items[0].ID)
+	}
+	if !strings.Contains(items[0].Reason, "not made this video available in your country") {
+		t.Errorf("expected reason to mention country restriction, got %q", items[0].Reason)
+	}
+
+	if mw.queueMgr.HasBackupTrack("dQw4w9WgXcQ") {
+		t.Errorf("expected dQw4w9WgXcQ to be removed from backup playlist")
+	}
+
+	for _, h := range mw.queueMgr.Snapshot().History {
+		if h.ID == "dQw4w9WgXcQ" {
+			t.Errorf("expected dQw4w9WgXcQ not to be in playback history")
+		}
+	}
+
+	mw.playerView.Refresh()
+	if mw.playerView.unplayableModeBtn.Text != "Unplayable (1)" {
+		t.Errorf("expected button text 'Unplayable (1)', got %q", mw.playerView.unplayableModeBtn.Text)
+	}
+
+	// Switch to unplayable view
+	mw.playerView.viewMode = "unplayable"
+	mw.playerView.Refresh()
+
+	if len(mw.playerView.contentBox.Objects) == 0 {
+		t.Errorf("expected contentBox to have unplayable objects")
+	}
+
+	// Test Block flow
+	target := "dQw4w9WgXcQ"
+	if !cfg.IsVideoBlacklisted(target, "") {
+		cfg.VideoBlacklist = append(cfg.VideoBlacklist, target)
+		_ = cfg.Save()
+	}
+	mw.unplayableStore.Remove(target)
+	mw.playerView.Refresh()
+
+	if !cfg.IsVideoBlacklisted("dQw4w9WgXcQ", "") {
+		t.Errorf("expected dQw4w9WgXcQ to be blacklisted")
+	}
+	if mw.unplayableStore.Count() != 0 {
+		t.Errorf("expected unplayableStore count 0 after removal, got %d", mw.unplayableStore.Count())
+	}
+	if mw.playerView.unplayableModeBtn.Text != "Unplayable" {
+		t.Errorf("expected button text 'Unplayable' after clearing, got %q", mw.playerView.unplayableModeBtn.Text)
+	}
+}
+
+func TestSQLiteBackupPlaylistPersistenceAndTombstone(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	wavPath := filepath.Join(t.TempDir(), "test_song.wav")
+	if err := os.WriteFile(wavPath, []byte("RIFFtestWAVEfmt "), 0644); err != nil {
+		t.Fatalf("failed to create dummy wav file: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.BackupPlaylistURL = "https://www.youtube.com/playlist?list=PLTEST"
+	res := media.NewMockResolver()
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp failed: %v", err)
+	}
+	defer mw.Close()
+
+	// Wait briefly for initial background sync so mw.queueMgr.Snapshot().TotalBackupCount == len(res.Tracks)
+	deadline := time.Now().Add(2 * time.Second)
+	loaded := false
+	for time.Now().Before(deadline) {
+		if mw.queueMgr.Snapshot().TotalBackupCount == len(res.Tracks) {
+			loaded = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !loaded {
+		t.Fatalf("timed out waiting for initial background sync; count=%d, expected=%d",
+			mw.queueMgr.Snapshot().TotalBackupCount, len(res.Tracks))
+	}
+
+	localTrack, err := media.NewLocalTrack(wavPath)
+	if err != nil {
+		t.Fatalf("NewLocalTrack failed: %v", err)
+	}
+	if err := mw.SaveTrackToBackup(localTrack); err != nil {
+		t.Fatalf("SaveTrackToBackup failed: %v", err)
+	}
+	if !mw.queueMgr.HasBackupTrack(localTrack.ID) {
+		t.Errorf("expected local track %s to be in backup playlist", localTrack.ID)
+	}
+
+	if err := mw.RemoveTrackFromBackup("dQw4w9WgXcQ"); err != nil {
+		t.Fatalf("RemoveTrackFromBackup failed: %v", err)
+	}
+	if mw.queueMgr.HasBackupTrack("dQw4w9WgXcQ") {
+		t.Errorf("expected dQw4w9WgXcQ to be removed from backup playlist")
+	}
+
+	doneCh := make(chan struct{})
+	mw.ReloadBackupPlaylist("", func(count int, err error) {
+		if err != nil {
+			t.Errorf("ReloadBackupPlaylist returned error: %v", err)
+		}
+		close(doneCh)
+	})
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ReloadBackupPlaylist")
+	}
+
+	if !mw.queueMgr.HasBackupTrack(localTrack.ID) {
+		t.Errorf("expected localTrack.ID to still be in backup playlist after reload")
+	}
+	if mw.queueMgr.HasBackupTrack("dQw4w9WgXcQ") {
+		t.Errorf("expected dQw4w9WgXcQ NOT to be re-added after reload (it should be tombstoned)")
 	}
 }

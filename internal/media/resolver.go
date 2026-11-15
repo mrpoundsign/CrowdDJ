@@ -302,8 +302,11 @@ func (r *NativeResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL str
 	}
 
 	// 1. Try yt-dlp first if available to get deciphered, unthrottled streaming URL
+	var ytDlpErr error
 	if ytBin := findYtDlpBinary(); ytBin != "" {
-		if streamURL, err := getYtDlpStreamURL(ctx, ytBin, trimmed); err == nil && streamURL != "" {
+		var streamURL string
+		streamURL, ytDlpErr = getYtDlpStreamURL(ctx, ytBin, trimmed)
+		if ytDlpErr == nil && streamURL != "" {
 			return streamURL, nil
 		}
 	}
@@ -312,16 +315,25 @@ func (r *NativeResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL str
 	ytClient := r.newYouTubeClient()
 	video, err := ytClient.GetVideoContext(ctx, trimmed)
 	if err != nil {
+		if ytDlpErr != nil && strings.TrimSpace(ytDlpErr.Error()) != "" {
+			return "", fmt.Errorf("get video info: %w — %v", err, ytDlpErr)
+		}
 		return "", fmt.Errorf("get video info: %w", err)
 	}
 
 	format, err := selectBestAudioFormat(video.Formats)
 	if err != nil {
+		if ytDlpErr != nil && strings.TrimSpace(ytDlpErr.Error()) != "" {
+			return "", fmt.Errorf("%w — %v", err, ytDlpErr)
+		}
 		return "", err
 	}
 
 	streamURL, err := ytClient.GetStreamURLContext(ctx, video, format)
 	if err != nil {
+		if ytDlpErr != nil && strings.TrimSpace(ytDlpErr.Error()) != "" {
+			return "", fmt.Errorf("get stream url: %w — %v", err, ytDlpErr)
+		}
 		return "", fmt.Errorf("get stream url: %w", err)
 	}
 	return streamURL, nil
@@ -335,8 +347,11 @@ func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL strin
 	}
 
 	// 1. If yt-dlp is available, retrieve the unthrottled direct stream URL and open an HTTP streaming body
+	var ytDlpErr error
 	if ytBin := findYtDlpBinary(); ytBin != "" {
-		if streamURL, err := getYtDlpStreamURL(ctx, ytBin, trimmed); err == nil && streamURL != "" {
+		var streamURL string
+		streamURL, ytDlpErr = getYtDlpStreamURL(ctx, ytBin, trimmed)
+		if ytDlpErr == nil && streamURL != "" {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 			if err == nil {
 				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -355,16 +370,25 @@ func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL strin
 	ytClient := r.newYouTubeClient()
 	video, err := ytClient.GetVideoContext(ctx, trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("get video info: %w", err)
+		if ytDlpErr != nil && strings.TrimSpace(ytDlpErr.Error()) != "" {
+			return nil, fmt.Errorf("open audio stream: get video info: %w — %v", err, ytDlpErr)
+		}
+		return nil, fmt.Errorf("open audio stream: get video info: %w", err)
 	}
 
 	format, err := selectBestAudioFormat(video.Formats)
 	if err != nil {
+		if ytDlpErr != nil && strings.TrimSpace(ytDlpErr.Error()) != "" {
+			return nil, fmt.Errorf("open audio stream: %w — %v", err, ytDlpErr)
+		}
 		return nil, err
 	}
 
 	stream, _, err := ytClient.GetStreamContext(ctx, video, format)
 	if err != nil {
+		if ytDlpErr != nil && strings.TrimSpace(ytDlpErr.Error()) != "" {
+			return nil, fmt.Errorf("open audio stream: %w — %v", err, ytDlpErr)
+		}
 		return nil, fmt.Errorf("open audio stream: %w", err)
 	}
 	return stream, nil
@@ -543,9 +567,10 @@ func bestThumbnailURL(thumbs youtube.Thumbnails, videoID string) string {
 
 // MockResolver implements Resolver for automated tests without network or external binaries.
 type MockResolver struct {
-	Tracks    map[string]*Track
-	StreamURL string
-	Err       error
+	Tracks        map[string]*Track
+	StreamURL     string
+	Err           error
+	StreamErrByID map[string]error
 }
 
 // NewMockResolver returns a mock resolver populated with sample tracks.
@@ -579,7 +604,8 @@ func NewMockResolver() *MockResolver {
 				ViewCount: 50000,
 			},
 		},
-		StreamURL: "http://127.0.0.1:0/mock.opus",
+		StreamURL:     "http://127.0.0.1:0/mock.opus",
+		StreamErrByID: make(map[string]error),
 	}
 }
 
@@ -606,6 +632,11 @@ func (m *MockResolver) Resolve(ctx context.Context, query string) (*Track, error
 }
 
 func (m *MockResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL string) (string, error) {
+	if m.StreamErrByID != nil {
+		if err, ok := m.StreamErrByID[videoIDOrURL]; ok && err != nil {
+			return "", err
+		}
+	}
 	if m.Err != nil {
 		return "", m.Err
 	}
@@ -613,6 +644,11 @@ func (m *MockResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL strin
 }
 
 func (m *MockResolver) OpenAudioStream(ctx context.Context, videoIDOrURL string) (io.ReadCloser, error) {
+	if m.StreamErrByID != nil {
+		if err, ok := m.StreamErrByID[videoIDOrURL]; ok && err != nil {
+			return nil, err
+		}
+	}
 	if m.Err != nil {
 		return nil, m.Err
 	}

@@ -124,15 +124,21 @@ func (t *TwitchClient) Connect(ctx context.Context, channel string) error {
 			isRedemption = true
 		}
 
-		res := t.processor.ProcessMessage(ctx, message.User.Name, roles, message.Message, isRedemption)
-		if res.Handled {
-			if res.Reply != "" && t.cfg.Twitch.ReplyInChat && t.HasOAuth() {
-				client.Say(cleanChan, res.Reply)
+		go func() {
+			msgCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+
+			res := t.processor.ProcessMessage(msgCtx, message.User.Name, roles, message.Message, isRedemption)
+			if res.Handled {
+				log.Printf("[Twitch] %s (%s): %s", message.User.Name, res.Command, res.Reply)
+				if res.Reply != "" && t.cfg.Twitch.ReplyInChat && t.HasOAuth() {
+					client.Say(cleanChan, res.Reply)
+				}
+				if t.onAction != nil {
+					t.onAction(res)
+				}
 			}
-			if t.onAction != nil {
-				t.onAction(res)
-			}
-		}
+		}()
 	})
 
 	client.Join(cleanChan)

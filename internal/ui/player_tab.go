@@ -3,12 +3,17 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"strings"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/CrowdDJ/internal/audio"
@@ -25,14 +30,17 @@ type PlayerTabView struct {
 	player   *audio.StreamPlayer
 	resolver media.Resolver
 
-	// View Mode: "queue" or "history"
+	// View Mode: "queue", "history", or "unplayable"
 	viewMode string
 
 	// Top Bar controls
-	queueModeBtn   *widget.Button
-	historyModeBtn *widget.Button
-	approveCheck   *widget.Check
-	helpBtn        *widget.Button
+	queueModeBtn      *widget.Button
+	historyModeBtn    *widget.Button
+	unplayableModeBtn *widget.Button
+	reloadBackupBtn   *widget.Button
+	addLocalBackupBtn *widget.Button
+	approveCheck      *widget.Check
+	helpBtn           *TooltipButton
 
 	// Quick Add Media Input
 	addEntry     *ScrollFriendlyEntry
@@ -46,7 +54,57 @@ type PlayerTabView struct {
 	// Backup playlist display pagination
 	showMoreBackup bool
 
-	onTrackChanged func()
+	onTrackChanged      func()
+	unplayableStore     *media.UnplayableStore
+	onReloadBackup      func(onDone func(count int, err error))
+	onPlayTrack         func(*media.Track)
+	onBlacklistChanged  func()
+	onSaveToBackup      func(*media.Track) error
+	onRemoveBackupTrack func(string) error
+	isPausedFn          func() bool
+	refreshMu           sync.Mutex
+}
+
+// SetUnplayableStore sets the unplayable tracks store reference.
+func (v *PlayerTabView) SetUnplayableStore(s *media.UnplayableStore) {
+	v.unplayableStore = s
+}
+
+// SetOnReloadBackup sets the callback to reload the backup playlist.
+func (v *PlayerTabView) SetOnReloadBackup(fn func(onDone func(count int, err error))) {
+	v.onReloadBackup = fn
+}
+
+// SetOnPlayTrack sets the callback to play a specific track immediately.
+func (v *PlayerTabView) SetOnPlayTrack(fn func(*media.Track)) {
+	v.onPlayTrack = fn
+}
+
+// SetOnBlacklistChanged sets the callback invoked when the blacklist changes.
+func (v *PlayerTabView) SetOnBlacklistChanged(fn func()) {
+	v.onBlacklistChanged = fn
+}
+
+// SetOnSaveToBackup sets the callback to save a track to the backup playlist.
+func (v *PlayerTabView) SetOnSaveToBackup(fn func(*media.Track) error) {
+	v.onSaveToBackup = fn
+}
+
+// SetOnRemoveBackupTrack sets the callback to remove a track from the backup playlist.
+func (v *PlayerTabView) SetOnRemoveBackupTrack(fn func(string) error) {
+	v.onRemoveBackupTrack = fn
+}
+
+// SetIsPausedFunc sets the provider for checking if playback is paused or cued paused.
+func (v *PlayerTabView) SetIsPausedFunc(fn func() bool) {
+	v.isPausedFn = fn
+}
+
+func (v *PlayerTabView) getUnplayableStore() *media.UnplayableStore {
+	if v.unplayableStore == nil {
+		v.unplayableStore = media.NewUnplayableStore()
+	}
+	return v.unplayableStore
 }
 
 // NewPlayerTabView creates a new unified player tab view.
@@ -65,7 +123,7 @@ func NewPlayerTabView(w fyne.Window, cfg *config.Config, qm *queue.Manager, p *a
 
 // Build creates the Fyne canvas object for the Player tab.
 func (v *PlayerTabView) Build() fyne.CanvasObject {
-	// 1. Top Navigation Bar: [Queue] [History] on left, [Approve requests first (?)] on right
+	// 1. Top Navigation Bar: [Queue] [History] [Unplayable] on left, [Approve requests first (?)] on right
 	v.queueModeBtn = widget.NewButton("Queue", func() {
 		v.viewMode = "queue"
 		v.updateModeButtons()
@@ -76,9 +134,21 @@ func (v *PlayerTabView) Build() fyne.CanvasObject {
 		v.updateModeButtons()
 		v.Refresh()
 	})
+	v.unplayableModeBtn = widget.NewButton("Unplayable", func() {
+		v.viewMode = "unplayable"
+		v.updateModeButtons()
+		v.Refresh()
+	})
 	v.updateModeButtons()
 
-	modeBox := container.NewHBox(v.queueModeBtn, v.historyModeBtn)
+	modeBox := container.NewHBox(v.queueModeBtn, v.historyModeBtn, v.unplayableModeBtn)
+
+	v.reloadBackupBtn = widget.NewButtonWithIcon("Reload", theme.ViewRefreshIcon(), func() {
+		v.triggerReloadBackup()
+	})
+	v.addLocalBackupBtn = widget.NewButtonWithIcon("+ Local File", theme.FolderOpenIcon(), func() {
+		v.openLocalFileDialog()
+	})
 
 	v.approveCheck = widget.NewCheck("Approve requests first", func(b bool) {
 		v.cfg.ApproveRequestsFirst = b
@@ -87,7 +157,7 @@ func (v *PlayerTabView) Build() fyne.CanvasObject {
 	})
 	v.approveCheck.SetChecked(v.cfg.ApproveRequestsFirst)
 
-	v.helpBtn = widget.NewButtonWithIcon("", theme.HelpIcon(), func() {
+	v.helpBtn = NewTooltipIconButton(theme.HelpIcon(), "About request approval", func() {
 		dialog.ShowInformation(
 			"Approve requests first",
 			"When enabled, incoming requests wait for you or a mod before joining the active queue.",
@@ -132,15 +202,39 @@ func (v *PlayerTabView) Build() fyne.CanvasObject {
 }
 
 func (v *PlayerTabView) updateModeButtons() {
+	if v.queueModeBtn == nil || v.historyModeBtn == nil || v.unplayableModeBtn == nil {
+		return
+	}
+	count := v.getUnplayableStore().Count()
+	if count == 0 {
+		v.unplayableModeBtn.SetText("Unplayable")
+	} else {
+		v.unplayableModeBtn.SetText(fmt.Sprintf("Unplayable (%d)", count))
+	}
+
 	if v.viewMode == "queue" {
 		v.queueModeBtn.Importance = widget.HighImportance
-		v.historyModeBtn.Importance = widget.MediumImportance
 	} else {
 		v.queueModeBtn.Importance = widget.MediumImportance
-		v.historyModeBtn.Importance = widget.HighImportance
 	}
+
+	if v.viewMode == "history" {
+		v.historyModeBtn.Importance = widget.HighImportance
+	} else {
+		v.historyModeBtn.Importance = widget.MediumImportance
+	}
+
+	if v.viewMode == "unplayable" {
+		v.unplayableModeBtn.Importance = widget.HighImportance
+	} else if count > 0 {
+		v.unplayableModeBtn.Importance = widget.WarningImportance
+	} else {
+		v.unplayableModeBtn.Importance = widget.MediumImportance
+	}
+
 	v.queueModeBtn.Refresh()
 	v.historyModeBtn.Refresh()
+	v.unplayableModeBtn.Refresh()
 }
 
 func (v *PlayerTabView) handleAddSong(isBackup bool) {
@@ -179,12 +273,7 @@ func (v *PlayerTabView) handleAddSong(isBackup bool) {
 			track.RequesterRole = config.UserLevelBroadcaster
 			track.Paid = true // Streamer added tracks bypass limits/approvals
 
-			pos, _, addErr := v.queueMgr.AddRequest(track, []string{config.UserLevelBroadcaster})
-			if addErr != nil {
-				v.addStatusLbl.SetText(fmt.Sprintf("Error adding to queue: %v", addErr))
-				return
-			}
-
+			pos := v.queueMgr.AddStreamerRequest(track)
 			v.addStatusLbl.SetText(fmt.Sprintf("✓ Added %q to Requests Queue at position #%d.", track.Title, pos))
 			v.addEntry.SetText("")
 			v.Refresh()
@@ -196,22 +285,80 @@ func (v *PlayerTabView) handleAddSong(isBackup bool) {
 	}()
 }
 
-// Refresh re-renders the unified content according to the active mode (Queue vs History).
+func (v *PlayerTabView) openLocalFileDialog() {
+	fd := dialog.NewFileOpen(func(uc fyne.URIReadCloser, err error) {
+		if err != nil {
+			v.addStatusLbl.SetText(fmt.Sprintf("Failed to open file: %v", err))
+			return
+		}
+		if uc == nil {
+			return
+		}
+		defer uc.Close()
+
+		path := uc.URI().Path()
+		if len(path) > 2 && (path[0] == '/' || path[0] == '\\') && path[2] == ':' {
+			path = path[1:]
+		}
+
+		track, err := media.NewLocalTrack(path)
+		if err != nil {
+			v.addStatusLbl.SetText(fmt.Sprintf("Error loading audio file: %v", err))
+			dialog.ShowError(err, v.window)
+			return
+		}
+
+		if v.onSaveToBackup != nil {
+			if err := v.onSaveToBackup(track); err != nil {
+				v.addStatusLbl.SetText(fmt.Sprintf("Failed to save audio file to backup: %v", err))
+				dialog.ShowError(err, v.window)
+				return
+			}
+		} else {
+			v.queueMgr.AddBackupTrack(track)
+		}
+
+		v.addStatusLbl.SetText(fmt.Sprintf("✓ Added %q to Backup Playlist.", track.Title))
+		v.Refresh()
+	}, v.window)
+
+	fd.SetFilter(storage.NewExtensionFileFilter([]string{".webm", ".opus", ".ogg", ".wav"}))
+	fd.Show()
+}
+
+// Refresh re-renders the unified content according to the active mode (Queue, History, or Unplayable).
 func (v *PlayerTabView) Refresh() {
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
 	if v.contentBox == nil {
 		return
 	}
 
+	v.updateModeButtons()
 	v.contentBox.Objects = nil
 	snap := v.queueMgr.Snapshot()
 
 	if v.viewMode == "history" {
 		v.renderHistoryView(snap)
+	} else if v.viewMode == "unplayable" {
+		v.renderUnplayableView()
 	} else {
 		v.renderQueueView(snap)
 	}
 
 	v.contentBox.Refresh()
+}
+
+// stripedRow wraps a list row with alternating subtle background shading and consistent padding.
+func stripedRow(index int, content fyne.CanvasObject) fyne.CanvasObject {
+	padded := container.New(layout.NewCustomPaddedLayout(4, 4, 6, 6), content)
+	if index%2 == 1 {
+		bg := canvas.NewRectangle(color.NRGBA{R: 128, G: 128, B: 128, A: 22})
+		bg.CornerRadius = 4
+		return container.NewStack(bg, padded)
+	}
+	return padded
 }
 
 func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
@@ -220,7 +367,7 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 		apprHeader := widget.NewLabelWithStyle(fmt.Sprintf("PENDING APPROVAL (%d)", len(snap.ApprovalQueue)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 		v.contentBox.Add(apprHeader)
 
-		for _, t := range snap.ApprovalQueue {
+		for i, t := range snap.ApprovalQueue {
 			track := t
 			thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
 			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -250,7 +397,7 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 
 			actions := container.NewHBox(appBtn, rejBtn, banBtn)
 			row := container.NewBorder(nil, nil, thumb, actions, infoBox)
-			v.contentBox.Add(row)
+			v.contentBox.Add(stripedRow(i, row))
 		}
 		v.contentBox.Add(widget.NewSeparator())
 	}
@@ -259,61 +406,97 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 	upNextHeader := container.NewBorder(
 		nil, nil,
 		widget.NewLabelWithStyle("UP NEXT", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		widget.NewButtonWithIcon("", theme.MoreVerticalIcon(), func() {
+		NewTooltipIconButton(theme.MoreVerticalIcon(), "Queue options", func() {
 			v.showQueueOptionsMenu()
 		}),
 	)
 	v.contentBox.Add(upNextHeader)
 
 	if len(snap.RequestQueue) == 0 {
-		// Empty queue banner matching screenshot
+		isPaused := v.isPausedFn != nil && v.isPausedFn()
+		var msg string
+		if len(snap.BackupQueue) > 0 {
+			if isPaused || snap.CurrentTrack == nil {
+				msg = "Your queue is empty. Your backup playlist is loaded and paused — press Play to start. Requests jump in ahead of it."
+			} else {
+				msg = "Your queue is empty, so your backup playlist is playing. Requests jump in ahead of it."
+			}
+		} else {
+			msg = "Your queue is empty. Configure a backup playlist in Settings or add media above."
+		}
+
 		emptyCard := widget.NewCard("", "", container.NewHBox(
 			widget.NewIcon(theme.MediaMusicIcon()),
-			widget.NewLabel("Your queue is empty, so your backup playlist is playing. Requests jump in ahead of it."),
+			widget.NewLabel(msg),
 		))
 		v.contentBox.Add(emptyCard)
 	} else {
 		for i, t := range snap.RequestQueue {
 			idx := i + 1
 			track := t
-			dotsLbl := widget.NewLabelWithStyle(fmt.Sprintf("⋮⋮ #%d", idx), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+			posLbl := widget.NewLabelWithStyle(fmt.Sprintf("#%d", idx), fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 			thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
-			leftBox := container.NewHBox(dotsLbl, thumb)
+			leftBox := container.NewHBox(posLbl, thumb)
 
 			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), track.Requester))
 			infoBox := container.NewVBox(titleLbl, subLbl)
 
-			playNowBtn := widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
+			playNowBtn := NewTooltipIconButton(theme.MediaPlayIcon(), "Play now", func() {
 				if _, err := v.queueMgr.RemoveRequest(track.ID); err == nil {
-					v.queueMgr.SetCurrentTrack(track)
-					if v.onTrackChanged != nil {
-						v.onTrackChanged()
+					if v.onPlayTrack != nil {
+						v.onPlayTrack(track)
+					} else {
+						v.queueMgr.SetCurrentTrack(track)
+						if v.onTrackChanged != nil {
+							v.onTrackChanged()
+						}
 					}
 					v.Refresh()
 				}
 			})
 
-			bumpBtn := widget.NewButtonWithIcon("", theme.MoveUpIcon(), func() {
+			saveBtn := NewTooltipIconButton(theme.DocumentSaveIcon(), "Save to Backup Playlist", func() {
+				if v.onSaveToBackup != nil {
+					if err := v.onSaveToBackup(track); err != nil {
+						v.addStatusLbl.SetText(fmt.Sprintf("Failed to save to backup: %v", err))
+					} else {
+						v.addStatusLbl.SetText(fmt.Sprintf("✓ Saved %q to Backup Playlist.", track.Title))
+					}
+				}
+			})
+
+			bumpBtn := NewTooltipIconButton(theme.MoveUpIcon(), "Move to top of Up Next", func() {
 				_ = v.queueMgr.BumpToTop(track.ID)
 				v.Refresh()
 			})
 
-			remBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+			remBtn := NewTooltipIconButton(theme.DeleteIcon(), "Remove from queue", func() {
 				_, _ = v.queueMgr.RemoveRequest(track.ID)
 				v.Refresh()
 			})
 
-			actions := container.NewHBox(playNowBtn, bumpBtn, remBtn)
+			actions := container.NewHBox(playNowBtn, saveBtn, bumpBtn, remBtn)
 			row := container.NewBorder(nil, nil, leftBox, actions, infoBox)
-			v.contentBox.Add(row)
+			v.contentBox.Add(stripedRow(i, row))
 		}
 	}
 
 	v.contentBox.Add(widget.NewSeparator())
 
+	if unplayableCount := v.getUnplayableStore().Count(); unplayableCount > 0 {
+		warnIcon := widget.NewIcon(theme.WarningIcon())
+		warnLbl := widget.NewLabel(fmt.Sprintf("%d song(s) could not be played (e.g. region or availability issues).", unplayableCount))
+		reviewBtn := widget.NewButton("Review & Remove", func() {
+			v.viewMode = "unplayable"
+			v.Refresh()
+		})
+		warnBar := container.NewBorder(nil, nil, container.NewHBox(warnIcon, warnLbl), reviewBtn)
+		v.contentBox.Add(warnBar)
+	}
+
 	// C. THEN FROM YOUR BACKUP PLAYLIST Section
-	backupHeader := widget.NewLabelWithStyle("THEN FROM YOUR BACKUP PLAYLIST", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	backupHeader := container.NewBorder(nil, nil, widget.NewLabelWithStyle("THEN FROM YOUR BACKUP PLAYLIST", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), container.NewHBox(v.addLocalBackupBtn, v.reloadBackupBtn))
 	v.contentBox.Add(backupHeader)
 
 	if len(snap.BackupQueue) == 0 {
@@ -335,9 +518,8 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 		track := snap.BackupQueue[curIdx]
 		count++
 
-		dotsLbl := widget.NewLabelWithStyle("⋮⋮", fyne.TextAlignCenter, fyne.TextStyle{})
 		thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
-		leftBox := container.NewHBox(dotsLbl, thumb)
+		leftBox := thumb
 
 		titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 		artistOrReq := track.Artist
@@ -348,18 +530,34 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 		infoBox := container.NewVBox(titleLbl, subLbl)
 
 		// "+" icon to add this backup song straight to the UP NEXT requests queue
-		addUpNextBtn := widget.NewButtonWithIcon("", theme.ContentAddIcon(), func() {
+		addUpNextBtn := NewTooltipIconButton(theme.ContentAddIcon(), "Add to Up Next", func() {
 			copyTrack := *track
-			copyTrack.IsBackup = false
 			copyTrack.Requester = "Streamer"
-			copyTrack.Paid = true
-			_, _, _ = v.queueMgr.AddRequest(&copyTrack, []string{config.UserLevelBroadcaster})
-			v.addStatusLbl.SetText(fmt.Sprintf("✓ Jumped %q into Up Next queue.", track.Title))
+			pos := v.queueMgr.AddStreamerRequest(&copyTrack)
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Jumped %q into Up Next queue (#%d).", track.Title, pos))
 			v.Refresh()
 		})
 
-		row := container.NewBorder(nil, nil, leftBox, addUpNextBtn, infoBox)
-		v.contentBox.Add(row)
+		remBackupBtn := NewTooltipIconButton(theme.DeleteIcon(), "Remove from Backup Playlist", func() {
+			target := track.ID
+			if target == "" {
+				target = track.WebpageURL
+			}
+			if target == "" {
+				target = track.StreamURL
+			}
+			if v.onRemoveBackupTrack != nil {
+				_ = v.onRemoveBackupTrack(target)
+			} else {
+				v.queueMgr.RemoveBackupTrack(target)
+			}
+			v.addStatusLbl.SetText(fmt.Sprintf("Removed %q from Backup Playlist.", track.Title))
+			v.Refresh()
+		})
+
+		actions := container.NewHBox(addUpNextBtn, remBackupBtn)
+		row := container.NewBorder(nil, nil, leftBox, actions, infoBox)
+		v.contentBox.Add(stripedRow(i, row))
 	}
 
 	if totalBackup > 5 {
@@ -384,7 +582,7 @@ func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
 		return
 	}
 
-	for _, t := range snap.History {
+	for i, t := range snap.History {
 		track := t
 		thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
 		titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -397,17 +595,25 @@ func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
 
 		requeueBtn := widget.NewButtonWithIcon("Re-queue", theme.MediaReplayIcon(), func() {
 			copyTrack := *track
-			copyTrack.IsBackup = false
 			copyTrack.Requester = "Streamer"
-			copyTrack.Paid = true
-			_, _, _ = v.queueMgr.AddRequest(&copyTrack, []string{config.UserLevelBroadcaster})
-			v.addStatusLbl.SetText(fmt.Sprintf("✓ Re-queued %q to Up Next.", track.Title))
+			pos := v.queueMgr.AddStreamerRequest(&copyTrack)
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Re-queued %q to Up Next (#%d).", track.Title, pos))
 			v.Refresh()
 		})
 
-		row := container.NewBorder(nil, nil, thumb, requeueBtn, infoBox)
-		v.contentBox.Add(row)
-		v.contentBox.Add(widget.NewSeparator())
+		saveBackupBtn := widget.NewButtonWithIcon("Save to Backup", theme.DocumentSaveIcon(), func() {
+			if v.onSaveToBackup != nil {
+				if err := v.onSaveToBackup(track); err != nil {
+					v.addStatusLbl.SetText(fmt.Sprintf("Failed to save to backup: %v", err))
+				} else {
+					v.addStatusLbl.SetText(fmt.Sprintf("✓ Saved %q to Backup Playlist.", track.Title))
+				}
+			}
+		})
+
+		actions := container.NewHBox(saveBackupBtn, requeueBtn)
+		row := container.NewBorder(nil, nil, thumb, actions, infoBox)
+		v.contentBox.Add(stripedRow(i, row))
 	}
 }
 
@@ -418,4 +624,215 @@ func (v *PlayerTabView) showQueueOptionsMenu() {
 			v.Refresh()
 		}
 	}, v.window)
+}
+
+func (v *PlayerTabView) triggerReloadBackup() {
+	if v.reloadBackupBtn != nil {
+		v.reloadBackupBtn.Disable()
+	}
+	v.addStatusLbl.SetText("Reloading backup playlist...")
+
+	if v.onReloadBackup != nil {
+		v.onReloadBackup(func(count int, err error) {
+			fyne.Do(func() {
+				if v.reloadBackupBtn != nil {
+					v.reloadBackupBtn.Enable()
+				}
+				if err != nil {
+					v.addStatusLbl.SetText(fmt.Sprintf("Failed to reload backup playlist: %v", err))
+				} else {
+					v.addStatusLbl.SetText(fmt.Sprintf("✓ Reloaded backup playlist (%d songs).", count))
+				}
+				v.Refresh()
+			})
+		})
+		return
+	}
+
+	// Standalone fallback
+	url := strings.TrimSpace(v.cfg.BackupPlaylistURL)
+	if url == "" {
+		cached, err := media.LoadBackupPlaylistCache()
+		if err == nil && len(cached) > 0 {
+			v.queueMgr.SetBackupPlaylist(cached, v.cfg.ShuffleBackup)
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d cached backup songs.", len(cached)))
+		} else {
+			v.addStatusLbl.SetText("No backup playlist URL configured — set a public YouTube playlist in Settings.")
+		}
+		if v.reloadBackupBtn != nil {
+			v.reloadBackupBtn.Enable()
+		}
+		v.Refresh()
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		tracks, err := v.resolver.FetchPlaylist(ctx, url)
+		fyne.Do(func() {
+			if v.reloadBackupBtn != nil {
+				v.reloadBackupBtn.Enable()
+			}
+			if err != nil {
+				v.addStatusLbl.SetText(fmt.Sprintf("Failed to reload backup playlist: %v", err))
+				v.Refresh()
+				return
+			}
+			playable, bad := media.PartitionPlaylistTracks(tracks)
+			if len(bad) > 0 {
+				v.getUnplayableStore().RecordBatch(bad)
+			}
+			_ = media.SaveBackupPlaylistCache(playable)
+			v.queueMgr.SetBackupPlaylist(playable, v.cfg.ShuffleBackup)
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Reloaded backup playlist (%d songs).", len(playable)))
+			v.Refresh()
+		})
+	}()
+}
+
+func (v *PlayerTabView) renderUnplayableView() {
+	store := v.getUnplayableStore()
+	items := store.List()
+
+	headerLbl := widget.NewLabelWithStyle(fmt.Sprintf("UNPLAYABLE SONGS (%d)", len(items)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	var headerRow fyne.CanvasObject
+	if len(items) > 0 {
+		copyBtn := widget.NewButtonWithIcon("Copy List", theme.ContentCopyIcon(), func() {
+			text := store.FormatPlainTextList()
+			if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
+				app.Clipboard().SetContent(text)
+			}
+			v.addStatusLbl.SetText("✓ Copied unplayable songs list to clipboard.")
+		})
+		clearBtn := widget.NewButtonWithIcon("Clear All", theme.DeleteIcon(), func() {
+			store.Clear()
+			v.addStatusLbl.SetText("Cleared unplayable songs list.")
+			v.Refresh()
+		})
+		headerRow = container.NewBorder(nil, nil, headerLbl, container.NewHBox(copyBtn, clearBtn))
+	} else {
+		headerRow = headerLbl
+	}
+	v.contentBox.Add(headerRow)
+
+	subLbl := widget.NewLabel("Songs that failed to play (e.g. region restrictions, unavailable, deleted, or private videos) are listed here so you can remove them from your YouTube playlist and click Reload, or remove/block them below.")
+	subLbl.Wrapping = fyne.TextWrapWord
+	v.contentBox.Add(subLbl)
+	v.contentBox.Add(widget.NewSeparator())
+
+	if len(items) == 0 {
+		v.contentBox.Add(widget.NewLabelWithStyle("No unplayable songs recorded.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
+		return
+	}
+
+	for i, item := range items {
+		it := item
+		thumb := NewThumbnailImage(it.ThumbnailURL, 48, 36)
+
+		title := it.Title
+		if title == "" {
+			title = it.ID
+		}
+		titleLbl := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+		source := "Queue"
+		if it.IsBackup {
+			source = "Backup Playlist"
+		} else if it.Requester != "" {
+			source = "@" + it.Requester
+		}
+
+		metaParts := make([]string, 0, 3)
+		if it.Artist != "" {
+			metaParts = append(metaParts, it.Artist)
+		}
+		metaParts = append(metaParts, source)
+		if it.ID != "" {
+			metaParts = append(metaParts, it.ID)
+		}
+		metaLbl := widget.NewLabel(strings.Join(metaParts, " • "))
+
+		reasonText := fmt.Sprintf("Reason: %s", it.Reason)
+		if it.FailCount > 1 {
+			reasonText += fmt.Sprintf(" (Failed x%d)", it.FailCount)
+		}
+		reasonLbl := widget.NewLabel(reasonText)
+		reasonLbl.Wrapping = fyne.TextWrapWord
+
+		infoBox := container.NewVBox(titleLbl, metaLbl, reasonLbl)
+
+		copyURLBtn := NewTooltipIconButton(theme.ContentCopyIcon(), "Copy YouTube URL", func() {
+			webURL := it.WebpageURL
+			if webURL == "" && it.ID != "" {
+				webURL = "https://www.youtube.com/watch?v=" + it.ID
+			}
+			if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
+				app.Clipboard().SetContent(webURL)
+			}
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Copied URL for %q to clipboard.", title))
+		})
+
+		blockBtn := widget.NewButtonWithIcon("Block", theme.CancelIcon(), func() {
+			target := it.ID
+			if target == "" {
+				target = it.WebpageURL
+			}
+			if target != "" && !v.cfg.IsVideoBlacklisted(it.ID, it.WebpageURL) {
+				v.cfg.VideoBlacklist = append(v.cfg.VideoBlacklist, target)
+				_ = v.cfg.Save()
+			}
+			if v.onRemoveBackupTrack != nil && target != "" {
+				_ = v.onRemoveBackupTrack(target)
+			} else {
+				if it.ID != "" {
+					v.queueMgr.RemoveBackupTrack(it.ID)
+					_ = media.RemoveTrackFromBackupCache(it.ID)
+				} else if it.WebpageURL != "" {
+					v.queueMgr.RemoveBackupTrack(it.WebpageURL)
+					_ = media.RemoveTrackFromBackupCache(it.WebpageURL)
+				}
+			}
+			if it.ID != "" {
+				store.Remove(it.ID)
+			} else if it.WebpageURL != "" {
+				store.Remove(it.WebpageURL)
+			}
+			if v.onBlacklistChanged != nil {
+				v.onBlacklistChanged()
+			}
+			v.addStatusLbl.SetText(fmt.Sprintf("Blocked and removed %q.", title))
+			v.Refresh()
+		})
+
+		removeBtn := widget.NewButtonWithIcon("Remove", theme.DeleteIcon(), func() {
+			target := it.ID
+			if target == "" {
+				target = it.WebpageURL
+			}
+			if v.onRemoveBackupTrack != nil && target != "" {
+				_ = v.onRemoveBackupTrack(target)
+			} else {
+				if it.ID != "" {
+					v.queueMgr.RemoveBackupTrack(it.ID)
+					_ = media.RemoveTrackFromBackupCache(it.ID)
+				} else if it.WebpageURL != "" {
+					v.queueMgr.RemoveBackupTrack(it.WebpageURL)
+					_ = media.RemoveTrackFromBackupCache(it.WebpageURL)
+				}
+			}
+			if it.ID != "" {
+				store.Remove(it.ID)
+			} else if it.WebpageURL != "" {
+				store.Remove(it.WebpageURL)
+			}
+			v.addStatusLbl.SetText(fmt.Sprintf("Removed %q from unplayable list.", title))
+			v.Refresh()
+		})
+
+		actions := container.NewHBox(copyURLBtn, blockBtn, removeBtn)
+		row := container.NewBorder(nil, nil, thumb, actions, infoBox)
+		v.contentBox.Add(stripedRow(i, row))
+	}
 }
