@@ -4,14 +4,14 @@ set -euo pipefail
 # CrowdDJ Build Script (WSL / Linux)
 # Compiles Windows GUI binary using MinGW-w64 GCC and CGO
 # Usage:
-#   ./build.sh          # Build Windows GUI executable into ./crowddj.exe
-#   ./build.sh win      # Build Windows GUI executable into ./crowddj.exe
+#   ./build.sh          # Build Windows GUI executable into ./build/bin/crowddj.exe
+#   ./build.sh win      # Build Windows GUI executable into ./build/bin/crowddj.exe
 #   ./build.sh test     # Run unit tests
 #   ./build.sh clean    # Clean build outputs
 
 TARGET="${1:-win}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_OUTPUT="$ROOT_DIR/crowddj.exe"
+BIN_OUTPUT="$ROOT_DIR/build/bin/crowddj.exe"
 DIST_DIR="$ROOT_DIR/dist"
 VERSION="${VERSION:-0.0.1}"
 VERSION="${VERSION#v}"
@@ -46,6 +46,7 @@ build_win() {
         trap 'rm -f "$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"' RETURN
     fi
 
+    mkdir -p "$(dirname "$BIN_OUTPUT")"
     if [ -f "$BIN_OUTPUT" ]; then
         rm -f "$BIN_OUTPUT.old" 2>/dev/null || true
         mv -f "$BIN_OUTPUT" "$BIN_OUTPUT.old" 2>/dev/null || true

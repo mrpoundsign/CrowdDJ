@@ -37,10 +37,10 @@ const (
 // PCMCallback receives interleaved 48kHz stereo float32 PCM samples.
 type PCMCallback func(samples []float32) error
 
-// DecodeAudioStream auto-detects the container format (WebM/Matroska Opus, Ogg Opus, or WAV)
+// DecodeAudioStream auto-detects the container format (WebM/Matroska Opus, Ogg Opus, WAV, or MP4/M4A AAC)
 // from r and streams decoded 48kHz stereo float32 PCM frames to onSamples.
 func DecodeAudioStream(ctx context.Context, r io.Reader, onSamples PCMCallback) error {
-	var header [4]byte
+	var header [8]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return fmt.Errorf("read stream header: %w", err)
 	}
@@ -50,10 +50,12 @@ func DecodeAudioStream(ctx context.Context, r io.Reader, onSamples PCMCallback) 
 	switch {
 	case header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3:
 		return decodeWebMOpus(ctx, combined, onSamples)
-	case string(header[:]) == "OggS":
+	case string(header[:4]) == "OggS":
 		return decodeOggOpus(ctx, combined, onSamples)
-	case string(header[:]) == "RIFF":
+	case string(header[:4]) == "RIFF":
 		return decodeWAV(ctx, combined, onSamples)
+	case string(header[4:8]) == "ftyp" || string(header[4:8]) == "moov" || string(header[4:8]) == "moof" || string(header[4:8]) == "sidx":
+		return decodeMP4AAC(ctx, combined, onSamples)
 	default:
 		return fmt.Errorf("unsupported audio container header: %x", header[:])
 	}

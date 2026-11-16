@@ -91,14 +91,11 @@ func (v *OverlaysTabView) buildServerCard() *widget.Card {
 		_ = v.cfg.Save()
 
 		if v.wsServer != nil {
-			if checked {
-				if !v.wsServer.IsRunning() {
-					_ = v.wsServer.Start()
-				}
-			} else {
-				if v.wsServer.IsRunning() {
-					_ = v.wsServer.Stop()
-				}
+			shouldRun := v.cfg.WebServer.Enabled || v.cfg.WebServer.NowPlayingEnabled
+			if shouldRun && !v.wsServer.IsRunning() {
+				_ = v.wsServer.Start()
+			} else if !shouldRun && v.wsServer.IsRunning() {
+				_ = v.wsServer.Stop()
 			}
 		}
 
@@ -249,8 +246,15 @@ func (v *OverlaysTabView) buildNowPlayingCard() *widget.Card {
 		v.cfg.WebServer.NowPlayingEnabled = checked
 		_ = v.cfg.Save()
 		if v.wsServer != nil {
+			shouldRun := v.cfg.WebServer.Enabled || v.cfg.WebServer.NowPlayingEnabled
+			if shouldRun && !v.wsServer.IsRunning() {
+				_ = v.wsServer.Start()
+			} else if !shouldRun && v.wsServer.IsRunning() {
+				_ = v.wsServer.Stop()
+			}
 			v.wsServer.BroadcastStyleReload()
 		}
+		v.Refresh()
 		if v.onChange != nil {
 			v.onChange()
 		}

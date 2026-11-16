@@ -3,13 +3,9 @@ package main
 import (
 	"context"
 	"embed"
-	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/mrpoundsign/appinstaller/pkg/installer"
 	"github.com/mrpoundsign/appinstaller/pkg/installerui"
@@ -72,97 +68,6 @@ func buildAppSpec() installer.AppSpec {
 						return err
 					}
 					progress(1, 1, "Installed Elgato Stream Deck plugin v"+streamdeck.BundledPluginVersion()+".")
-					return nil
-				},
-			},
-			{
-				ID:          "ytdlp_helper",
-				Title:       "Verify / Pre-download yt-dlp Streaming Helper",
-				Description: "Ensures yt-dlp is present in AppData bin for unthrottled streaming (~40 MB)",
-				DefaultOn:   true,
-				Run: func(ctx context.Context, _ string, progress func(cur, total int64, status string)) error {
-					if testing.Testing() {
-						progress(1, 1, "Skipped yt-dlp download in test environment.")
-						return nil
-					}
-
-					cfgDir, err := config.ConfigDir()
-					if err != nil {
-						return fmt.Errorf("locate config dir: %w", err)
-					}
-					binDir := filepath.Join(cfgDir, "bin")
-					if err := os.MkdirAll(binDir, 0755); err != nil {
-						return fmt.Errorf("create bin dir: %w", err)
-					}
-					targetExe := filepath.Join(binDir, "yt-dlp.exe")
-					if fi, err := os.Stat(targetExe); err == nil && fi.Size() > 10*1024*1024 {
-						progress(1, 1, "yt-dlp helper already installed.")
-						return nil
-					}
-
-					progress(0, 100, "Downloading yt-dlp.exe from GitHub...")
-					req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", nil)
-					if err != nil {
-						return err
-					}
-					client := &http.Client{Timeout: 5 * time.Minute}
-					resp, err := client.Do(req)
-					if err != nil {
-						return fmt.Errorf("download yt-dlp: %w", err)
-					}
-					defer resp.Body.Close()
-
-					if resp.StatusCode != http.StatusOK {
-						return fmt.Errorf("yt-dlp download returned HTTP %d", resp.StatusCode)
-					}
-
-					totalSize := resp.ContentLength
-					tmpFile := targetExe + ".tmp"
-					out, err := os.Create(tmpFile)
-					if err != nil {
-						return err
-					}
-					defer func() {
-						out.Close()
-						_ = os.Remove(tmpFile)
-					}()
-
-					buf := make([]byte, 64*1024)
-					var downloaded int64
-					for {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						default:
-						}
-						n, readErr := resp.Body.Read(buf)
-						if n > 0 {
-							if _, writeErr := out.Write(buf[:n]); writeErr != nil {
-								return writeErr
-							}
-							downloaded += int64(n)
-							curMB := float64(downloaded) / (1024 * 1024)
-							totMB := float64(totalSize) / (1024 * 1024)
-							if totalSize > 0 {
-								progress(downloaded, totalSize, fmt.Sprintf("Downloading yt-dlp.exe... %.1f / %.1f MB", curMB, totMB))
-							} else {
-								progress(downloaded, downloaded+1, fmt.Sprintf("Downloading yt-dlp.exe... %.1f MB", curMB))
-							}
-						}
-						if readErr != nil {
-							if readErr == io.EOF {
-								break
-							}
-							return readErr
-						}
-					}
-					out.Close()
-
-					_ = os.Remove(targetExe)
-					if err := os.Rename(tmpFile, targetExe); err != nil {
-						return fmt.Errorf("finalize yt-dlp: %w", err)
-					}
-					progress(1, 1, "yt-dlp helper verified and ready.")
 					return nil
 				},
 			},

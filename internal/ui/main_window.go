@@ -23,6 +23,7 @@ import (
 	"github.com/mrpoundsign/CrowdDJ/internal/platform"
 	"github.com/mrpoundsign/CrowdDJ/internal/queue"
 	"github.com/mrpoundsign/CrowdDJ/internal/ws"
+	"github.com/mrpoundsign/CrowdDJ/internal/ytauth"
 )
 
 // MainWindow coordinates the full CrowdDJ desktop application UI.
@@ -168,8 +169,8 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 	// 2. Auto-load backup playlist if configured
 	mw.initBackupPlaylist()
 
-	// 2. Auto-start local control & OBS overlay server if enabled
-	if mw.cfg.WebServer.Enabled && !mw.wsServer.IsRunning() {
+	// 2. Auto-start local control & OBS overlay server if either is enabled
+	if (mw.cfg.WebServer.Enabled || mw.cfg.WebServer.NowPlayingEnabled) && !mw.wsServer.IsRunning() {
 		if err := mw.wsServer.Start(); err != nil {
 			log.Printf("Warning: failed to start local web server: %v", err)
 		}
@@ -369,7 +370,9 @@ func (mw *MainWindow) buildUI() {
 		container.NewTabItemWithIcon("OBS & Stream Deck", theme.VisibilityIcon(), mw.overlaysView.Build()),
 	)
 
-	mw.Window.SetContent(container.NewBorder(headerBar, transportBar, nil, nil, mw.mainTabs))
+	rootContent := container.NewBorder(headerBar, transportBar, nil, nil, mw.mainTabs)
+	tooltipLayer := RegisterTooltipLayer(mw.Window.Canvas())
+	mw.Window.SetContent(container.NewStack(rootContent, tooltipLayer))
 }
 
 func (mw *MainWindow) updateHeader() {
@@ -772,6 +775,18 @@ func (mw *MainWindow) startStreamingTrack(next *media.Track) {
 	}(ctx, cancel, currentGen)
 }
 
+func isTransientStreamError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "wsarecv") ||
+		strings.Contains(msg, "connection was forcibly closed") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "i/o timeout")
+}
+
 func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, ctx context.Context, err error) {
 	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 		return
@@ -783,11 +798,13 @@ func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, 
 		if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 			return
 		}
-		if mw.unplayableStore != nil && track != nil {
-			mw.unplayableStore.Record(track, media.FormatPlaybackErrorReason(err))
-		}
-		if track != nil && track.IsBackup && track.ID != "" {
-			mw.queueMgr.RemoveBackupTrack(track.ID)
+		if !isTransientStreamError(err) {
+			if mw.unplayableStore != nil && track != nil {
+				mw.unplayableStore.Record(track, media.FormatPlaybackErrorReason(err))
+			}
+			if track != nil && track.IsBackup && track.ID != "" {
+				mw.queueMgr.RemoveBackupTrack(track.ID)
+			}
 		}
 		mw.queueMgr.DiscardCurrentTrack()
 		errs := mw.consecutiveErrors.Add(1)
@@ -931,6 +948,13 @@ func (mw *MainWindow) RemoveTrackFromBackup(idOrURL string) error {
 		mw.wsServer.BroadcastState()
 	}
 	return nil
+}
+
+// SetYouTubeSessionProvider attaches the YouTube Music session provider to the Connections UI.
+func (mw *MainWindow) SetYouTubeSessionProvider(p ytauth.SessionProvider) {
+	if mw.connectionsView != nil {
+		mw.connectionsView.SetYouTubeSessionProvider(p)
+	}
 }
 
 // ShowAndRun displays the window and starts the Fyne event loop.

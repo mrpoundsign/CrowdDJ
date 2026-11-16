@@ -15,6 +15,7 @@ import (
 	"github.com/mrpoundsign/CrowdDJ/internal/audio"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/platform"
+	"github.com/mrpoundsign/CrowdDJ/internal/ytauth"
 )
 
 // ConnectionsTabView configures Audio Output Device routing and Twitch chat integration.
@@ -42,6 +43,13 @@ type ConnectionsTabView struct {
 	rewardTitleEntry *ScrollFriendlyEntry
 	rewardHint       *widget.Label
 
+	// YouTube Music (Premium)
+	ytProvider   ytauth.SessionProvider
+	ytStatusLbl  *widget.Label
+	ytSignInBtn  *widget.Button
+	ytRefreshBtn *widget.Button
+	ytSignOutBtn *widget.Button
+
 	onSave func()
 }
 
@@ -54,6 +62,14 @@ func NewConnectionsTabView(w fyne.Window, cfg *config.Config, p *audio.StreamPla
 		twitchClient: tc,
 		deviceMap:    make(map[string]string),
 		onSave:       onSave,
+	}
+}
+
+// SetYouTubeSessionProvider attaches the platform YouTube Music session provider to the Connections tab.
+func (v *ConnectionsTabView) SetYouTubeSessionProvider(p ytauth.SessionProvider) {
+	v.ytProvider = p
+	if v.ytStatusLbl != nil {
+		v.syncYouTubeAuthState()
 	}
 }
 
@@ -177,8 +193,25 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	)
 	twitchCard := widget.NewCard("Twitch Integration", "Read chat commands (!sr) and accept Channel Points song redemptions", twitchBox)
 
+	// 3. YouTube Music (Premium) Card
+	v.ytStatusLbl = widget.NewLabel("⚪ YouTube Music: Not signed in (using free ~160 kbps Opus)")
+	v.ytSignInBtn = widget.NewButtonWithIcon("Sign In to YouTube", theme.LoginIcon(), v.runYouTubeSignIn)
+	v.ytSignInBtn.Importance = widget.HighImportance
+	v.ytRefreshBtn = widget.NewButtonWithIcon("Refresh Session", theme.ViewRefreshIcon(), v.runYouTubeRefresh)
+	v.ytSignOutBtn = widget.NewButtonWithIcon("Sign Out", theme.LogoutIcon(), v.runYouTubeSignOut)
+	v.syncYouTubeAuthState()
+
+	ytControls := container.NewHBox(v.ytSignInBtn, v.ytRefreshBtn, v.ytSignOutBtn)
+	ytBox := container.NewVBox(
+		v.ytStatusLbl,
+		widget.NewLabelWithStyle("Sign in with a YouTube Premium account to unlock 256 kbps audio streams and keep cookies fresh via hidden background ping.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}),
+		ytControls,
+	)
+	ytCard := widget.NewCard("YouTube Music (Premium)", "Optional account login for higher-bitrate streams & age-restricted tracks", ytBox)
+
 	content := container.NewVBox(
 		audioCard,
+		ytCard,
 		twitchCard,
 	)
 
@@ -217,6 +250,94 @@ func (v *ConnectionsTabView) refreshDevices() {
 		}
 		v.deviceSelect.Refresh()
 	}
+}
+
+func (v *ConnectionsTabView) syncYouTubeAuthState() {
+	if v.ytStatusLbl == nil {
+		return
+	}
+	if v.ytProvider == nil {
+		v.ytStatusLbl.SetText("⚪ YouTube Music: Session provider unavailable")
+		v.ytSignInBtn.Disable()
+		v.ytRefreshBtn.Disable()
+		v.ytSignOutBtn.Disable()
+		return
+	}
+	st := v.ytProvider.Status()
+	if !st.Supported {
+		if st.SignedIn {
+			v.ytStatusLbl.SetText("🟢 YouTube Music: Signed in (keyring cookies)")
+			v.ytSignOutBtn.Enable()
+		} else {
+			v.ytStatusLbl.SetText("⚪ YouTube Music: " + st.PlatformNote)
+			v.ytSignOutBtn.Disable()
+		}
+		v.ytSignInBtn.Disable()
+		v.ytRefreshBtn.Disable()
+		return
+	}
+	v.ytSignInBtn.Enable()
+	if st.SignedIn {
+		ref := "just now"
+		if !st.LastRefreshed.IsZero() {
+			ref = st.LastRefreshed.Local().Format("Jan 2 15:04")
+		}
+		v.ytStatusLbl.SetText(fmt.Sprintf("🟢 YouTube Music: Signed in (refreshed %s)", ref))
+		v.ytRefreshBtn.Enable()
+		v.ytSignOutBtn.Enable()
+	} else {
+		v.ytStatusLbl.SetText("⚪ YouTube Music: Not signed in (using free ~160 kbps Opus)")
+		v.ytRefreshBtn.Disable()
+		v.ytSignOutBtn.Disable()
+	}
+}
+
+func (v *ConnectionsTabView) runYouTubeSignIn() {
+	if v.ytProvider == nil {
+		return
+	}
+	v.ytSignInBtn.Disable()
+	v.ytStatusLbl.SetText("🟡 Opening YouTube sign-in window...")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		err := v.ytProvider.SignIn(ctx)
+		fyne.Do(func() {
+			v.syncYouTubeAuthState()
+			if err != nil {
+				dialog.ShowError(err, v.window)
+			}
+		})
+	}()
+}
+
+func (v *ConnectionsTabView) runYouTubeRefresh() {
+	if v.ytProvider == nil {
+		return
+	}
+	v.ytRefreshBtn.Disable()
+	v.ytStatusLbl.SetText("🟡 Refreshing YouTube session in background...")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := v.ytProvider.Refresh(ctx)
+		fyne.Do(func() {
+			v.syncYouTubeAuthState()
+			if err != nil {
+				dialog.ShowError(err, v.window)
+			}
+		})
+	}()
+}
+
+func (v *ConnectionsTabView) runYouTubeSignOut() {
+	if v.ytProvider == nil {
+		return
+	}
+	if err := v.ytProvider.SignOut(context.Background()); err != nil {
+		dialog.ShowError(err, v.window)
+	}
+	v.syncYouTubeAuthState()
 }
 
 func (v *ConnectionsTabView) handleQuickConnect() {

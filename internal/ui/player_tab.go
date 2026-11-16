@@ -774,6 +774,16 @@ func (v *PlayerTabView) renderUnplayableView() {
 			v.addStatusLbl.SetText(fmt.Sprintf("✓ Copied URL for %q to clipboard.", title))
 		})
 
+		restoreBtn := widget.NewButtonWithIcon("Restore", theme.ViewRefreshIcon(), func() {
+			if it.ID != "" {
+				store.Remove(it.ID)
+			} else if it.WebpageURL != "" {
+				store.Remove(it.WebpageURL)
+			}
+			v.addStatusLbl.SetText(fmt.Sprintf("Restored %q (unset as unplayable).", title))
+			v.Refresh()
+		})
+
 		blockBtn := widget.NewButtonWithIcon("Block", theme.CancelIcon(), func() {
 			target := it.ID
 			if target == "" {
@@ -831,7 +841,7 @@ func (v *PlayerTabView) renderUnplayableView() {
 			v.Refresh()
 		})
 
-		actions := container.NewHBox(copyURLBtn, blockBtn, removeBtn)
+		actions := container.NewHBox(copyURLBtn, restoreBtn, blockBtn, removeBtn)
 		row := container.NewBorder(nil, nil, thumb, actions, infoBox)
 		v.contentBox.Add(stripedRow(i, row))
 	}

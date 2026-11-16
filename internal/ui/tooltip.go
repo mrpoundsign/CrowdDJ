@@ -16,6 +16,23 @@ import (
 
 const tooltipHoverDelay = 350 * time.Millisecond
 
+var (
+	tooltipLayersMu sync.RWMutex
+	tooltipLayers   = make(map[fyne.Canvas]*fyne.Container)
+)
+
+// RegisterTooltipLayer creates and registers a non-blocking transparent layer
+// (matching TownCrier's container.NewWithoutLayout pattern) to be stacked above main content.
+func RegisterTooltipLayer(cnv fyne.Canvas) fyne.CanvasObject {
+	layer := container.NewWithoutLayout()
+	if cnv != nil {
+		tooltipLayersMu.Lock()
+		tooltipLayers[cnv] = layer
+		tooltipLayersMu.Unlock()
+	}
+	return layer
+}
+
 // TooltipButton is a Fyne widget.Button that displays a non-blocking hover tooltip.
 type TooltipButton struct {
 	widget.Button
@@ -25,7 +42,7 @@ type TooltipButton struct {
 	hovered bool
 	timer   *time.Timer
 	overlay fyne.CanvasObject
-	canvas  fyne.Canvas
+	layer   *fyne.Container
 }
 
 // NewTooltipIconButton creates an icon-only button with a hover tooltip.
@@ -144,27 +161,41 @@ func (b *TooltipButton) showTooltip() {
 
 	box.Move(fyne.NewPos(x, y))
 
+	tooltipLayersMu.RLock()
+	layer := tooltipLayers[cnv]
+	tooltipLayersMu.RUnlock()
+
+	if layer == nil {
+		// Fallback for isolated widget tests without a registered root tooltip layer.
+		layer = container.NewWithoutLayout()
+		tooltipLayersMu.Lock()
+		tooltipLayers[cnv] = layer
+		tooltipLayersMu.Unlock()
+	}
+
 	b.mu.Lock()
 	if !b.hovered {
 		b.mu.Unlock()
 		return
 	}
 	b.overlay = box
-	b.canvas = cnv
+	b.layer = layer
 	b.mu.Unlock()
 
-	cnv.Overlays().Add(box)
+	layer.Add(box)
+	layer.Refresh()
 }
 
 func (b *TooltipButton) hideTooltip() {
 	b.mu.Lock()
 	ov := b.overlay
-	cnv := b.canvas
+	layer := b.layer
 	b.overlay = nil
-	b.canvas = nil
+	b.layer = nil
 	b.mu.Unlock()
 
-	if ov != nil && cnv != nil {
-		cnv.Overlays().Remove(ov)
+	if ov != nil && layer != nil {
+		layer.Remove(ov)
+		layer.Refresh()
 	}
 }

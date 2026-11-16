@@ -236,3 +236,30 @@ func writeEBMLDataSize(w *bytes.Buffer, n int) {
 	w.WriteByte(byte(n & 0xFF))
 }
 
+func TestMP4AACHelpers(t *testing.T) {
+	// 44100 Hz stereo AAC-LC -> 0x12 0x10
+	cfg := synthesizeAACLCConfig(44100, 2)
+	if len(cfg) != 2 || cfg[0] != 0x12 || cfg[1] != 0x10 {
+		t.Fatalf("expected 0x12 0x10 for 44100Hz stereo AAC-LC, got %x", cfg)
+	}
+
+	// parseESDSAudioSpecificConfig extracts tag 0x05 payload (0x03 ES_Descriptor -> 0x04 DecoderConfig -> 0x05 DecoderSpecificInfo)
+	esds := []byte{
+		0x03, 0x16, 0x00, 0x01, 0x00,
+		0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x05, 0x02, 0x11, 0x90,
+	}
+	asc := parseESDSAudioSpecificConfig(esds)
+	if len(asc) != 2 || asc[0] != 0x11 || asc[1] != 0x90 {
+		t.Fatalf("expected 0x11 0x90 from esds, got %x", asc)
+	}
+
+	// normalizeTo48kStereo resamples 44100 Hz stereo -> 48000 Hz stereo
+	in := make([]float32, 441*2) // 10ms at 44.1kHz stereo
+	out := normalizeTo48kStereo(in, 44100, 2)
+	if len(out) != 480*2 {
+		t.Errorf("expected 960 samples (480 stereo frames), got %d", len(out))
+	}
+}
+
+
