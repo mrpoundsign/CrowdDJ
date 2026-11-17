@@ -699,6 +699,30 @@ func (v *PlayerTabView) renderUnplayableView() {
 	headerLbl := widget.NewLabelWithStyle(fmt.Sprintf("UNPLAYABLE SONGS (%d)", len(items)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	var headerRow fyne.CanvasObject
 	if len(items) > 0 {
+		requeueAllBtn := widget.NewButtonWithIcon("Re-queue All", theme.MediaReplayIcon(), func() {
+			requeued := 0
+			for _, it := range items {
+				if v.queueMgr != nil && (it.ID != "" || it.WebpageURL != "") {
+					req := &media.Track{
+						ID:           it.ID,
+						Title:        it.Title,
+						Artist:       it.Artist,
+						ThumbnailURL: it.ThumbnailURL,
+						WebpageURL:   it.WebpageURL,
+						Requester:    it.Requester,
+						AddedAt:      time.Now(),
+					}
+					if req.Requester == "" {
+						req.Requester = "Streamer"
+					}
+					_ = v.queueMgr.AddStreamerRequest(req)
+					requeued++
+				}
+			}
+			store.Clear()
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Re-queued %d track(s) from unplayable list.", requeued))
+			v.Refresh()
+		})
 		copyBtn := widget.NewButtonWithIcon("Copy List", theme.ContentCopyIcon(), func() {
 			text := store.FormatPlainTextList()
 			if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
@@ -711,7 +735,7 @@ func (v *PlayerTabView) renderUnplayableView() {
 			v.addStatusLbl.SetText("Cleared unplayable songs list.")
 			v.Refresh()
 		})
-		headerRow = container.NewBorder(nil, nil, headerLbl, container.NewHBox(copyBtn, clearBtn))
+		headerRow = container.NewBorder(nil, nil, headerLbl, container.NewHBox(requeueAllBtn, copyBtn, clearBtn))
 	} else {
 		headerRow = headerLbl
 	}
@@ -774,13 +798,28 @@ func (v *PlayerTabView) renderUnplayableView() {
 			v.addStatusLbl.SetText(fmt.Sprintf("✓ Copied URL for %q to clipboard.", title))
 		})
 
-		restoreBtn := widget.NewButtonWithIcon("Restore", theme.ViewRefreshIcon(), func() {
+		restoreBtn := widget.NewButtonWithIcon("Re-queue", theme.MediaReplayIcon(), func() {
+			if v.queueMgr != nil && (it.ID != "" || it.WebpageURL != "") {
+				req := &media.Track{
+					ID:           it.ID,
+					Title:        it.Title,
+					Artist:       it.Artist,
+					ThumbnailURL: it.ThumbnailURL,
+					WebpageURL:   it.WebpageURL,
+					Requester:    it.Requester,
+					AddedAt:      time.Now(),
+				}
+				if req.Requester == "" {
+					req.Requester = "Streamer"
+				}
+				_ = v.queueMgr.AddStreamerRequest(req)
+			}
 			if it.ID != "" {
 				store.Remove(it.ID)
 			} else if it.WebpageURL != "" {
 				store.Remove(it.WebpageURL)
 			}
-			v.addStatusLbl.SetText(fmt.Sprintf("Restored %q (unset as unplayable).", title))
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Re-queued %q.", title))
 			v.Refresh()
 		})
 

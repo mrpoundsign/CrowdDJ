@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -114,7 +115,6 @@ type mftOutputDataBuffer struct {
 type winAACDecoder struct {
 	mft        *comObj
 	outIsFloat bool
-	comInited  bool
 	mfStarted  bool
 }
 
@@ -126,10 +126,18 @@ func newAACDecoder(sampleRate, channels int, asc []byte) (aacDecoder, error) {
 		channels = 2
 	}
 
-	d := &winAACDecoder{}
-	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err == nil || errors.Is(err, windows.Errno(windows.S_FALSE)) {
-		d.comInited = true
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	comInited := false
+	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err == nil || errors.Is(err, windows.Errno(windows.S_FALSE)) {
+		comInited = true
 	}
+	if comInited {
+		defer windows.CoUninitialize()
+	}
+
+	d := &winAACDecoder{}
 
 	hr, _, _ := procMFStartup.Call(mfVersion, mfStartupNosocket)
 	if int32(hr) < 0 {
@@ -352,9 +360,5 @@ func (d *winAACDecoder) Close() {
 	if d.mfStarted {
 		_, _, _ = procMFShutdown.Call()
 		d.mfStarted = false
-	}
-	if d.comInited {
-		windows.CoUninitialize()
-		d.comInited = false
 	}
 }

@@ -154,34 +154,17 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		targetURL = trimmed
 	}
 
-	type extractRes struct {
-		streamURL string
-		userAgent string
-		err       error
-	}
-	done := make(chan extractRes, 1)
-
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil && !errors.Is(err, windows.Errno(windows.S_FALSE)) {
-			done <- extractRes{err: fmt.Errorf("CoInitializeEx: %w", err)}
-			return
-		}
-		defer windows.CoUninitialize()
-
+	var foundURL, foundUA string
+	err = runOnSTAThread(func() error {
 		hInstRaw, _, _ := procGetModuleHandleW.Call(0)
 		hInst := windows.Handle(hInstRaw)
 		if err := ensureWindowClass(hInst); err != nil {
-			done <- extractRes{err: err}
-			return
+			return err
 		}
 
 		titlePtr, err := windows.UTF16PtrFromString("CrowdDJ Audio Stream Resolver")
 		if err != nil {
-			done <- extractRes{err: err}
-			return
+			return err
 		}
 
 		hwndRaw, _, callErr := procCreateWindowExW.Call(
@@ -194,13 +177,13 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 			0, 0, uintptr(hInst), 0,
 		)
 		if hwndRaw == 0 {
-			done <- extractRes{err: fmt.Errorf("CreateWindowExW: %w", callErr)}
-			return
+			return fmt.Errorf("CreateWindowExW: %w", callErr)
 		}
 		hwnd := windows.Handle(hwndRaw)
 
 		chromium := edge.NewChromium()
 		chromium.DataPath = dataDir
+		chromium.AdditionalBrowserArgs = []string{"--autoplay-policy=no-user-gesture-required"}
 
 		st := &webViewSessionState{
 			chromium: chromium,
@@ -216,7 +199,6 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 			activeSessionsMu.Unlock()
 		}()
 
-		var foundURL, foundUA string
 		var foundOnce sync.Once
 
 		chromium.WebResourceRequestedCallback = func(request *edge.ICoreWebView2WebResourceRequest, _ *edge.ICoreWebView2WebResourceRequestedEventArgs) {
@@ -251,17 +233,24 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 
 		if !chromium.Embed(uintptr(hwnd)) {
 			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
-			done <- extractRes{err: errors.New("failed to embed Edge WebView2")}
-			return
+			return errors.New("failed to embed Edge WebView2")
 		}
 
 		_ = chromium.Hide()
 		chromium.Resize()
 		chromium.AddWebResourceRequestedFilter("*googlevideo.com/videoplayback*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0))
-		// Mute any media element immediately so the hidden WebView2 never plays audio out loud.
+		// Mute media elements, auto-confirm age/content warnings, and ensure playback starts so videoplayback fires.
 		chromium.Init(`(function(){
-			const muteAll = () => document.querySelectorAll('video,audio').forEach(m => { m.muted = true; m.volume = 0; });
-			new MutationObserver(muteAll).observe(document.documentElement || document, {childList:true, subtree:true});
+			const tick = () => {
+				document.querySelectorAll('video,audio').forEach(m => {
+					m.muted = true;
+					m.volume = 0;
+					if (m.paused && m.readyState >= 2) { m.play().catch(()=>{}); }
+				});
+				const btn = document.querySelector('yt-button-renderer#confirm-button button, #confirm-button button, .yt-player-error-message-renderer button');
+				if (btn) { btn.click(); }
+			};
+			setInterval(tick, 400);
 		})();`)
 		chromium.Navigate(targetURL)
 
@@ -288,22 +277,20 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		chromium.ShuttingDown()
 
 		if st.succeeded.Load() && foundURL != "" {
-			done <- extractRes{streamURL: foundURL, userAgent: foundUA}
-			return
+			return nil
 		}
 		if err := st.getErr(); err != nil {
-			done <- extractRes{err: err}
-			return
+			return err
 		}
 		if ctx.Err() != nil {
-			done <- extractRes{err: ctx.Err()}
-			return
+			return ctx.Err()
 		}
-		done <- extractRes{err: errors.New("timed out waiting for audio stream URL")}
-	}()
-
-	res := <-done
-	return res.streamURL, res.userAgent, res.err
+		return errors.New("timed out waiting for audio stream URL")
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return foundURL, foundUA, nil
 }
 
 // cleanGoogleVideoAudioURL validates that rawURI is a googlevideo.com audio playback URL
@@ -452,28 +439,46 @@ func sessionWndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uintptr) ui
 	return ret
 }
 
+// runOnSTAThread runs fn on an OS thread initialized with COINIT_APARTMENTTHREADED (STA).
+// If the current pooled OS thread was already initialized as MTA by another library (RPC_E_CHANGED_MODE),
+// it holds this OS thread locked while spawning a child goroutine so the Go scheduler assigns a fresh OS thread.
+func runOnSTAThread(fn func() error) error {
+	return runOnSTAThreadDepth(fn, 0)
+}
+
+func runOnSTAThreadDepth(fn func() error, depth int) error {
+	ch := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED)
+		if err != nil && !errors.Is(err, windows.Errno(windows.S_FALSE)) {
+			// 0x80010106 == RPC_E_CHANGED_MODE (thread already in COINIT_MULTITHREADED)
+			if depth < 8 {
+				ch <- runOnSTAThreadDepth(fn, depth+1)
+				return
+			}
+			ch <- fmt.Errorf("CoInitializeEx: %w", err)
+			return
+		}
+		defer windows.CoUninitialize()
+		ch <- fn()
+	}()
+	return <-ch
+}
+
 func (p *windowsSessionProvider) runWebViewSession(ctx context.Context, interactive bool) error {
 	dataDir, err := webViewDataDir()
 	if err != nil {
 		return err
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil && !errors.Is(err, windows.Errno(windows.S_FALSE)) {
-			done <- fmt.Errorf("CoInitializeEx: %w", err)
-			return
-		}
-		defer windows.CoUninitialize()
-
+	return runOnSTAThread(func() error {
 		hInstRaw, _, _ := procGetModuleHandleW.Call(0)
 		hInst := windows.Handle(hInstRaw)
 		if err := ensureWindowClass(hInst); err != nil {
-			done <- err
-			return
+			return err
 		}
 
 		title := "Sign in to YouTube Music — CrowdDJ"
@@ -482,8 +487,7 @@ func (p *windowsSessionProvider) runWebViewSession(ctx context.Context, interact
 		}
 		titlePtr, err := windows.UTF16PtrFromString(title)
 		if err != nil {
-			done <- err
-			return
+			return err
 		}
 
 		width, height := uintptr(980), uintptr(720)
@@ -501,13 +505,14 @@ func (p *windowsSessionProvider) runWebViewSession(ctx context.Context, interact
 			0, 0, uintptr(hInst), 0,
 		)
 		if hwndRaw == 0 {
-			done <- fmt.Errorf("CreateWindowExW: %w", callErr)
-			return
+			return fmt.Errorf("CreateWindowExW: %w", callErr)
 		}
 		hwnd := windows.Handle(hwndRaw)
 
 		chromium := edge.NewChromium()
 		chromium.DataPath = dataDir
+		chromium.AdditionalBrowserArgs = []string{"--autoplay-policy=no-user-gesture-required"}
+		chromium.AdditionalBrowserArgs = []string{"--autoplay-policy=no-user-gesture-required"}
 
 		st := &webViewSessionState{
 			chromium:    chromium,
@@ -548,8 +553,7 @@ func (p *windowsSessionProvider) runWebViewSession(ctx context.Context, interact
 
 		if !chromium.Embed(uintptr(hwnd)) {
 			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
-			done <- errors.New("failed to embed Edge WebView2 (ensure WebView2 Runtime is installed)")
-			return
+			return errors.New("failed to embed Edge WebView2 (ensure WebView2 Runtime is installed)")
 		}
 
 		if interactive {
@@ -588,25 +592,19 @@ func (p *windowsSessionProvider) runWebViewSession(ctx context.Context, interact
 		chromium.ShuttingDown()
 
 		if err := st.getErr(); err != nil {
-			done <- err
-			return
+			return err
 		}
 		if !st.succeeded.Load() {
 			if ctx.Err() != nil {
-				done <- ctx.Err()
-				return
+				return ctx.Err()
 			}
 			if interactive {
-				done <- errors.New("sign-in window closed before YouTube authentication completed")
-				return
+				return errors.New("sign-in window closed before YouTube authentication completed")
 			}
-			done <- errors.New("YouTube session refresh did not complete")
-			return
+			return errors.New("YouTube session refresh did not complete")
 		}
-		done <- nil
-	}()
-
-	return <-done
+		return nil
+	})
 }
 
 func collectYouTubeCookies(chromium *edge.Chromium) ([]*http.Cookie, error) {

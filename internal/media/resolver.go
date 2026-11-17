@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"sort"
@@ -393,7 +394,9 @@ func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL strin
 		extractCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		streamURL, ua, err := sup.ExtractAudioStreamURL(extractCtx, trimmed)
 		cancel()
-		if err == nil && streamURL != "" {
+		if err != nil {
+			log.Printf("WebView2 ExtractAudioStreamURL(%s) failed: %v", trimmed, err)
+		} else if streamURL != "" {
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 			if reqErr == nil {
 				if ua != "" {
@@ -411,6 +414,11 @@ func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL strin
 						body:          resp.Body,
 						contentLength: resp.ContentLength,
 					}, nil
+				}
+				if doErr != nil {
+					log.Printf("WebView2 stream GET(%s) failed: %v", trimmed, doErr)
+				} else if resp != nil {
+					log.Printf("WebView2 stream GET(%s) HTTP %d", trimmed, resp.StatusCode)
 				}
 				if resp != nil && resp.Body != nil {
 					_ = resp.Body.Close()
