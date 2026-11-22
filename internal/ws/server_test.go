@@ -231,20 +231,26 @@ func TestApiStatusAndControl(t *testing.T) {
 	}
 
 	// POST /api/control actions
+	boolPtr := func(b bool) *bool { return &b }
 	actions := []struct {
-		payload    string
-		expectLast string
+		payload       string
+		expectLast    string
+		checkRequests *bool
 	}{
-		{`{"action": "toggle_play"}`, "play_pause_toggle"},
-		{`{"action": "pause"}`, "pause"},
-		{`{"action": "play"}`, "play"},
-		{`{"action": "stop"}`, "stop"},
-		{`{"action": "skip"}`, "skip"},
-		{`{"action": "volume", "volume": 0.5}`, "adjust_volume"},
-		{`{"action": "volume", "delta": 0.1, "mute_toggle": true}`, "adjust_volume"},
-		{`{"action": "toggle_requests"}`, "set_accepting_requests"},
-		{`{"action": "toggle_requests", "enabled": false}`, "set_accepting_requests"},
-		{`{"action": "clear_queue"}`, "clear_queue"},
+		{payload: `{"action": "toggle_play"}`, expectLast: "play_pause_toggle"},
+		{payload: `{"action": "pause"}`, expectLast: "pause"},
+		{payload: `{"action": "play"}`, expectLast: "play"},
+		{payload: `{"action": "stop"}`, expectLast: "stop"},
+		{payload: `{"action": "skip"}`, expectLast: "skip"},
+		{payload: `{"action": "volume", "volume": 0.5}`, expectLast: "adjust_volume"},
+		{payload: `{"action": "volume", "delta": 0.1, "mute_toggle": true}`, expectLast: "adjust_volume"},
+		{payload: `{"action": "toggle_requests"}`, expectLast: "set_accepting_requests", checkRequests: boolPtr(false)},
+		{payload: `{"action": "toggle_requests", "enabled": false}`, expectLast: "set_accepting_requests", checkRequests: boolPtr(false)},
+		{payload: `{"action": "open_requests"}`, expectLast: "set_accepting_requests", checkRequests: boolPtr(true)},
+		{payload: `{"action": "close_requests"}`, expectLast: "set_accepting_requests", checkRequests: boolPtr(false)},
+		{payload: `{"action": "enable_requests"}`, expectLast: "set_accepting_requests", checkRequests: boolPtr(true)},
+		{payload: `{"action": "disable_requests"}`, expectLast: "set_accepting_requests", checkRequests: boolPtr(false)},
+		{payload: `{"action": "clear_queue"}`, expectLast: "clear_queue"},
 	}
 
 	for _, tc := range actions {
@@ -255,13 +261,26 @@ func TestApiStatusAndControl(t *testing.T) {
 		if postResp.StatusCode != http.StatusOK {
 			t.Errorf("expected 200 OK for %s, got %d", tc.payload, postResp.StatusCode)
 		}
+		var snap StateSnapshot
+		if err := json.NewDecoder(postResp.Body).Decode(&snap); err != nil {
+			t.Fatalf("decode control response for %s failed: %v", tc.payload, err)
+		}
 		postResp.Body.Close()
 
 		ctrl.mu.Lock()
 		last := ctrl.lastAction
+		acc := ctrl.acceptingRequests
 		ctrl.mu.Unlock()
 		if last != tc.expectLast {
 			t.Errorf("for payload %s expected action %q, got %q", tc.payload, tc.expectLast, last)
+		}
+		if tc.checkRequests != nil {
+			if acc != *tc.checkRequests {
+				t.Errorf("for payload %s expected ctrl.acceptingRequests=%v, got %v", tc.payload, *tc.checkRequests, acc)
+			}
+			if snap.AcceptingRequests != *tc.checkRequests {
+				t.Errorf("for payload %s expected snapshot accepting_requests=%v, got %v", tc.payload, *tc.checkRequests, snap.AcceptingRequests)
+			}
 		}
 	}
 }
@@ -469,11 +488,60 @@ func TestWebSocketCommunication(t *testing.T) {
 		t.Fatalf("send ws action failed: %v", err)
 	}
 
-	time.Sleep(50 * time.Millisecond)
+	var toggleBroadcast map[string]interface{}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := websocket.JSON.Receive(ws, &toggleBroadcast); err != nil {
+		t.Fatalf("receive toggle_play broadcast failed: %v", err)
+	}
+	if toggleBroadcast["type"] != "state" {
+		t.Errorf("expected broadcast msg type 'state', got %v", toggleBroadcast["type"])
+	}
+
 	ctrl.mu.Lock()
 	last := ctrl.lastAction
 	ctrl.mu.Unlock()
 	if last != "play_pause_toggle" {
 		t.Errorf("expected lastAction 'play_pause_toggle', got %q", last)
+	}
+
+	// Send get_state: should reply with state without mutating lastAction or broadcasting control execution
+	_ = ws.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if err := websocket.JSON.Send(ws, ControlAction{Action: "get_state"}); err != nil {
+		t.Fatalf("send get_state failed: %v", err)
+	}
+	var stateReply map[string]interface{}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := websocket.JSON.Receive(ws, &stateReply); err != nil {
+		t.Fatalf("receive get_state reply failed: %v", err)
+	}
+	if stateReply["type"] != "state" {
+		t.Errorf("expected get_state reply type 'state', got %v", stateReply["type"])
+	}
+	ctrl.mu.Lock()
+	lastAfterGetState := ctrl.lastAction
+	ctrl.mu.Unlock()
+	if lastAfterGetState != "play_pause_toggle" {
+		t.Errorf("expected get_state not to alter lastAction, got %q", lastAfterGetState)
+	}
+
+	// Send close_requests over WebSocket: should set acceptingRequests=false and broadcast state
+	_ = ws.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if err := websocket.JSON.Send(ws, ControlAction{Action: "close_requests"}); err != nil {
+		t.Fatalf("send close_requests failed: %v", err)
+	}
+	var closeBroadcast map[string]interface{}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := websocket.JSON.Receive(ws, &closeBroadcast); err != nil {
+		t.Fatalf("receive close_requests broadcast failed: %v", err)
+	}
+	stateObj, _ := closeBroadcast["state"].(map[string]interface{})
+	if stateObj == nil || stateObj["accepting_requests"] != false {
+		t.Errorf("expected broadcast state accepting_requests=false, got %v", closeBroadcast["state"])
+	}
+	ctrl.mu.Lock()
+	acc := ctrl.acceptingRequests
+	ctrl.mu.Unlock()
+	if acc {
+		t.Errorf("expected ctrl.acceptingRequests=false after close_requests")
 	}
 }

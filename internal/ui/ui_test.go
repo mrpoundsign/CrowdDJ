@@ -1,10 +1,14 @@
 package ui
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -524,5 +528,146 @@ func TestSQLiteBackupPlaylistPersistenceAndTombstone(t *testing.T) {
 	}
 	if mw.queueMgr.HasBackupTrack("dQw4w9WgXcQ") {
 		t.Errorf("expected dQw4w9WgXcQ NOT to be re-added after reload (it should be tombstoned)")
+	}
+}
+
+type blockingWaveReader struct {
+	ctx    context.Context
+	hdr    []byte
+	pos    int
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newBlockingWaveReader(ctx context.Context) *blockingWaveReader {
+	// 1.5s of 48kHz stereo 16-bit PCM silence (exceeds PlayReader's 1.0s prebuffer cushion)
+	pcmLen := 48000 * 2 * 2 * 3 / 2
+	totalDataLen := uint32(10 * 1024 * 1024)
+	buf := make([]byte, 44+pcmLen)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], 36+totalDataLen)
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], 2)
+	binary.LittleEndian.PutUint32(buf[24:28], 48000)
+	binary.LittleEndian.PutUint32(buf[28:32], 48000*2*2)
+	binary.LittleEndian.PutUint16(buf[32:34], 4)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], totalDataLen)
+	return &blockingWaveReader{
+		ctx:    ctx,
+		hdr:    buf,
+		closed: make(chan struct{}),
+	}
+}
+
+func (r *blockingWaveReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.hdr) {
+		n := copy(p, r.hdr[r.pos:])
+		r.pos += n
+		return n, nil
+	}
+	select {
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	case <-r.closed:
+		return 0, io.EOF
+	}
+}
+
+func (r *blockingWaveReader) Close() error {
+	r.once.Do(func() { close(r.closed) })
+	return nil
+}
+
+type blockingMockResolver struct {
+	*media.MockResolver
+}
+
+func (r *blockingMockResolver) OpenAudioStream(ctx context.Context, videoIDOrURL string) (io.ReadCloser, error) {
+	return newBlockingWaveReader(ctx), nil
+}
+
+func TestMainWindowWSControllerExecuteControl(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	tracks := []*media.Track{
+		{
+			ID:        "track-ws-1",
+			Title:     "WS Control Track",
+			Artist:    "Tester",
+			Duration:  180 * time.Second,
+			IsBackup:  true,
+			Requester: "Backup Playlist",
+		},
+	}
+	if err := media.SaveBackupPlaylistCache(tracks); err != nil {
+		t.Fatalf("SaveBackupPlaylistCache: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = false
+	res := &blockingMockResolver{MockResolver: media.NewMockResolver()}
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp failed: %v", err)
+	}
+	defer mw.Close()
+
+	// 1. Request gating actions reflect immediately in ExecuteControl return snapshot
+	snap := mw.wsServer.ExecuteControl(ws.ControlAction{Action: "close_requests"})
+	if snap.AcceptingRequests || mw.cfg.AcceptingRequests {
+		t.Fatalf("expected AcceptingRequests=false after close_requests, got snap=%v cfg=%v", snap.AcceptingRequests, mw.cfg.AcceptingRequests)
+	}
+
+	snap = mw.wsServer.ExecuteControl(ws.ControlAction{Action: "open_requests"})
+	if !snap.AcceptingRequests || !mw.cfg.AcceptingRequests {
+		t.Fatalf("expected AcceptingRequests=true after open_requests, got snap=%v cfg=%v", snap.AcceptingRequests, mw.cfg.AcceptingRequests)
+	}
+
+	snap = mw.wsServer.ExecuteControl(ws.ControlAction{Action: "toggle_requests"})
+	if snap.AcceptingRequests || mw.cfg.AcceptingRequests {
+		t.Fatalf("expected AcceptingRequests=false after toggle_requests, got snap=%v cfg=%v", snap.AcceptingRequests, mw.cfg.AcceptingRequests)
+	}
+
+	// 2. Start playback via toggle_play and wait for audio buffer to transition to Playing
+	mw.wsServer.ExecuteControl(ws.ControlAction{Action: "toggle_play"})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mw.SnapshotState().Playing {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !mw.SnapshotState().Playing {
+		t.Fatalf("timed out waiting for track to start playing")
+	}
+
+	// 3. Pause -> returned StateSnapshot must immediately report Playing=false, Paused=true
+	snap = mw.wsServer.ExecuteControl(ws.ControlAction{Action: "pause"})
+	if snap.Playing || !snap.Paused {
+		t.Fatalf("expected Playing=false Paused=true immediately after pause, got playing=%v paused=%v", snap.Playing, snap.Paused)
+	}
+
+	// 4. toggle_play (resume) -> immediately Playing=true, Paused=false
+	snap = mw.wsServer.ExecuteControl(ws.ControlAction{Action: "toggle_play"})
+	if !snap.Playing || snap.Paused {
+		t.Fatalf("expected Playing=true Paused=false immediately after toggle_play resume, got playing=%v paused=%v", snap.Playing, snap.Paused)
+	}
+
+	// 5. toggle_play (pause) -> immediately Playing=false, Paused=true
+	snap = mw.wsServer.ExecuteControl(ws.ControlAction{Action: "toggle_play"})
+	if snap.Playing || !snap.Paused {
+		t.Fatalf("expected Playing=false Paused=true immediately after toggle_play pause, got playing=%v paused=%v", snap.Playing, snap.Paused)
+	}
+
+	// 6. Stop playback cleanly to unblock wave reader
+	snap = mw.wsServer.ExecuteControl(ws.ControlAction{Action: "stop"})
+	if snap.Playing || snap.Paused {
+		t.Fatalf("expected Playing=false Paused=false after stop, got playing=%v paused=%v", snap.Playing, snap.Paused)
 	}
 }

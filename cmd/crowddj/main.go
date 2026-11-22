@@ -37,6 +37,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Fatal: failed to initialize CrowdDJ main window: %v", err)
 	}
+	defer mainWindow.Close()
 	mainWindow.SetYouTubeSessionProvider(ytProvider)
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())

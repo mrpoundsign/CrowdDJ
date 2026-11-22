@@ -36,9 +36,6 @@ class SimpleWebSocket extends EventEmitter {
     req.on("upgrade", (res, socket, head) => {
       this.socket = socket;
       this.readyState = 1;
-      if (head && head.length > 0) {
-        this._processData(head);
-      }
       socket.on("data", (chunk) => this._processData(chunk));
       socket.on("close", () => {
         this.readyState = 3;
@@ -47,17 +44,30 @@ class SimpleWebSocket extends EventEmitter {
       });
       socket.on("error", (err) => {
         if (typeof this.onerror === "function") this.onerror(err);
-        this.emit("error", err);
+        if (this.listenerCount("error") > 0) this.emit("error", err);
       });
 
       if (typeof this.onopen === "function") this.onopen({ type: "open" });
       this.emit("open");
+      if (head && head.length > 0) {
+        this._processData(head);
+      }
+    });
+
+    req.on("response", (res) => {
+      res.resume();
+      this.readyState = 3;
+      const err = new Error(`WebSocket upgrade failed with HTTP ${res.statusCode}`);
+      if (typeof this.onerror === "function") this.onerror(err);
+      if (this.listenerCount("error") > 0) this.emit("error", err);
+      if (typeof this.onclose === "function") this.onclose({ type: "close" });
+      this.emit("close");
     });
 
     req.on("error", (err) => {
       this.readyState = 3;
       if (typeof this.onerror === "function") this.onerror(err);
-      this.emit("error", err);
+      if (this.listenerCount("error") > 0) this.emit("error", err);
       if (typeof this.onclose === "function") this.onclose({ type: "close" });
       this.emit("close");
     });
@@ -156,8 +166,8 @@ class SimpleWebSocket extends EventEmitter {
 
   close() {
     if (this.readyState === 1 && this.socket) {
-      this.readyState = 2;
       this._sendFrame(0x08, Buffer.alloc(0));
+      this.readyState = 2;
       this.socket.end();
     }
     this.readyState = 3;
@@ -224,6 +234,7 @@ class CrowdDJPlugin {
     };
 
     this.crowdDjWs = null;
+    this.connected = false;
     this.reconnectTimer = null;
     this.shuttingDown = false;
   }
@@ -298,11 +309,21 @@ class CrowdDJPlugin {
 
   connectCrowdDJ() {
     if (this.shuttingDown) return;
+    const wasConnected = this.connected;
+    this.connected = false;
     if (this.crowdDjWs) {
-      try {
-        this.crowdDjWs.close();
-      } catch {}
+      const prev = this.crowdDjWs;
       this.crowdDjWs = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
+      try {
+        prev.close();
+      } catch {}
+    }
+    if (wasConnected) {
+      this.refreshAllActions();
     }
 
     const url = this.buildCrowdDJUrl();
@@ -311,6 +332,9 @@ class CrowdDJPlugin {
       this.crowdDjWs = ws;
 
       ws.onopen = () => {
+        if (this.crowdDjWs !== ws) return;
+        this.connected = true;
+        this.refreshAllActions();
         // Request current state immediately on connect
         try {
           ws.send(JSON.stringify({ action: "get_state" }));
@@ -318,6 +342,7 @@ class CrowdDJPlugin {
       };
 
       ws.onmessage = (evt) => {
+        if (this.crowdDjWs !== ws) return;
         try {
           const raw = JSON.parse(String(evt.data));
           this.updateState(raw);
@@ -325,7 +350,14 @@ class CrowdDJPlugin {
       };
 
       ws.onclose = () => {
-        if (!this.shuttingDown) {
+        if (this.crowdDjWs === ws) {
+          this.crowdDjWs = null;
+          if (this.connected) {
+            this.connected = false;
+            this.refreshAllActions();
+          }
+        }
+        if (!this.shuttingDown && this.crowdDjWs === null) {
           this.scheduleReconnect();
         }
       };
@@ -348,10 +380,12 @@ class CrowdDJPlugin {
 
   updateState(raw) {
     if (!raw || typeof raw !== "object") return;
+    if (raw.type && raw.type !== "state") return;
     const s = raw.state || raw.payload || raw;
+    if (!s || typeof s !== "object") return;
 
     // Playback state
-    if (s.playback_state === "playing" || s.status === "playing" || s.playing === true || (s.is_playing === true && !s.paused)) {
+    if (s.playback_state === "playing" || s.status === "playing" || (s.playing === true && !s.paused) || (s.is_playing === true && !s.paused)) {
       this.state.playbackState = "playing";
       this.state.isPlaying = true;
       this.state.isPaused = false;
@@ -372,12 +406,14 @@ class CrowdDJPlugin {
       this.state.currentTrackTitle = s.current_track;
     } else if (s.title) {
       this.state.currentTrackTitle = s.title;
-    } else if (this.state.playbackState === "idle") {
+    } else {
       this.state.currentTrackTitle = "";
     }
 
     // Queue count
-    if (typeof s.queue_count === "number") {
+    if (typeof s.queue_length === "number") {
+      this.state.queueCount = s.queue_length;
+    } else if (typeof s.queue_count === "number") {
       this.state.queueCount = s.queue_count;
     } else if (typeof s.total_request_count === "number") {
       this.state.queueCount = s.total_request_count;
@@ -411,23 +447,26 @@ class CrowdDJPlugin {
 
   sendAction(actionPayload, actionContext) {
     const jsonStr = JSON.stringify(actionPayload);
-    let sentWs = false;
 
     if (this.crowdDjWs && (this.crowdDjWs.readyState === 1 || this.crowdDjWs.readyState === "OPEN")) {
       try {
         this.crowdDjWs.send(jsonStr);
-        sentWs = true;
+        return;
       } catch {}
     }
 
-    // Fallback: also POST to HTTP endpoint /api/control if WS disconnected or as fallback
+    // Fallback: POST to HTTP endpoint /api/control only when WS is disconnected or send failed
     let host = this.globalSettings.host || "127.0.0.1";
     let port = this.globalSettings.port || 8766;
+    let token = this.globalSettings.token || "";
     if (this.globalSettings.crowddjUrl) {
       try {
         const u = new URL(this.globalSettings.crowddjUrl);
         if (u.hostname) host = u.hostname;
         if (u.port) port = Number(u.port);
+        if (!token) {
+          token = u.searchParams.get("token") || u.searchParams.get("auth_token") || "";
+        }
       } catch {}
     }
     const req = http.request({
@@ -438,24 +477,35 @@ class CrowdDJPlugin {
       headers: {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(jsonStr),
-        ...(this.globalSettings.token ? { "Authorization": `Bearer ${this.globalSettings.token}` } : {})
+        ...(token ? { "Authorization": `Bearer ${token}` } : {})
       },
       timeout: 2000
     }, (res) => {
       let body = "";
       res.on("data", chunk => body += chunk);
       res.on("end", () => {
+        if (res.statusCode && res.statusCode >= 400) {
+          if (actionContext) {
+            this.sendToSD({ event: "showAlert", context: actionContext });
+          }
+          return;
+        }
         try {
           if (body.trim().startsWith("{")) {
             const parsed = JSON.parse(body);
+            this.connected = true;
             this.updateState(parsed);
           }
         } catch {}
       });
     });
 
+    req.on("timeout", () => {
+      req.destroy(new Error("timeout"));
+    });
+
     req.on("error", () => {
-      if (!sentWs && actionContext) {
+      if (actionContext) {
         this.sendToSD({ event: "showAlert", context: actionContext });
       }
     });
@@ -529,8 +579,12 @@ class CrowdDJPlugin {
         break;
       }
 
+      case "dialDown":
       case "dialPress":
       case "touchTap": {
+        if (msg.payload?.pressed === false) {
+          break;
+        }
         if (msg.context && msg.action) {
           const inst = this.actions.get(msg.context) ?? {
             action: msg.action,
@@ -622,9 +676,85 @@ class CrowdDJPlugin {
     });
   }
 
+  sendSvgImage(context, bg, border, innerSvg) {
+    const svg = `
+      <svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+        <rect x="4" y="4" width="136" height="136" rx="22" fill="${bg}" stroke="${border}" stroke-width="4" />
+        ${innerSvg}
+      </svg>
+    `.trim();
+    const image = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+    this.sendToSD({
+      event: "setImage",
+      context,
+      payload: { image, target: 0 }
+    });
+  }
+
+  renderOfflineAction(inst) {
+    const bg = "#18181B";
+    const border = "#3F3F46";
+    const icon = "#52525B";
+    const label = "#71717A";
+    const status = "#52525B";
+
+    switch (inst.action) {
+      case ACTION_PLAYPAUSE:
+        this.sendSvgImage(inst.context, bg, border, `
+          <polygon points="58,34 96,54 58,74" fill="${icon}" />
+          <text x="72" y="100" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700" fill="${label}" text-anchor="middle">PLAY / PAUSE</text>
+          <text x="72" y="122" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="${status}" text-anchor="middle">OFFLINE</text>
+        `);
+        break;
+
+      case ACTION_SKIP:
+        this.sendSvgImage(inst.context, bg, border, `
+          <polygon points="44,38 68,54 44,70" fill="${icon}" />
+          <polygon points="68,38 92,54 68,70" fill="${icon}" />
+          <rect x="94" y="38" width="6" height="32" rx="2" fill="${icon}" />
+          <text x="72" y="98" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="${label}" text-anchor="middle">SKIP</text>
+          <text x="72" y="122" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="${status}" text-anchor="middle">OFFLINE</text>
+        `);
+        break;
+
+      case ACTION_REQUESTS:
+        this.sendSvgImage(inst.context, bg, border, `
+          <circle cx="72" cy="48" r="20" stroke="${icon}" stroke-width="4" fill="none" />
+          <line x1="62" y1="48" x2="82" y2="48" stroke="${icon}" stroke-width="4" stroke-linecap="round" />
+          <text x="72" y="98" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700" fill="${label}" text-anchor="middle">REQUESTS</text>
+          <text x="72" y="122" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="${status}" text-anchor="middle">OFFLINE</text>
+        `);
+        break;
+
+      case ACTION_VOLUME:
+        this.sendSvgImage(inst.context, bg, border, `
+          <path d="M46 42 L56 42 L68 32 L68 64 L56 54 L46 54 Z" fill="${icon}" />
+          <path d="M76 38 C82 44 82 52 76 58" stroke="${icon}" stroke-width="4" fill="none" stroke-linecap="round" />
+          <path d="M83 31 C93 42 93 54 83 65" stroke="${icon}" stroke-width="4" fill="none" stroke-linecap="round" />
+          <text x="72" y="94" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700" fill="${label}" text-anchor="middle">VOLUME</text>
+          <text x="72" y="114" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" fill="${status}" text-anchor="middle">OFFLINE</text>
+          <rect x="22" y="124" width="100" height="6" rx="3" fill="#27272A" />
+        `);
+        this.sendToSD({
+          event: "setFeedback",
+          context: inst.context,
+          payload: {
+            title: "Master Volume",
+            value: "OFFLINE",
+            indicator: { value: 0 }
+          }
+        });
+        break;
+    }
+  }
+
   refreshAction(inst) {
     if (!inst) return;
     this.clearNativeTitle(inst.context);
+    if (!this.connected) {
+      this.renderOfflineAction(inst);
+      return;
+    }
     const s = this.state;
 
     switch (inst.action) {

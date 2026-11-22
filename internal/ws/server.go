@@ -302,6 +302,12 @@ func (s *Server) ExecuteControl(action ControlAction) StateSnapshot {
 			} else {
 				ctrl.SetAcceptingRequests(nil, true)
 			}
+		case "open_requests", "enable_requests":
+			enabled := true
+			ctrl.SetAcceptingRequests(&enabled, false)
+		case "close_requests", "disable_requests":
+			enabled := false
+			ctrl.SetAcceptingRequests(&enabled, false)
 		case "clear_queue", "clear":
 			ctrl.ClearQueue()
 		}
@@ -521,6 +527,13 @@ func (s *Server) handleWebSocket(ws *websocket.Conn) {
 		}
 
 		if action.Action != "" {
+			if strings.EqualFold(strings.TrimSpace(action.Action), "get_state") {
+				_ = client.sendJSON(map[string]interface{}{
+					"type":  "state",
+					"state": s.Snapshot(),
+				})
+				continue
+			}
 			s.ExecuteControl(action)
 		}
 	}

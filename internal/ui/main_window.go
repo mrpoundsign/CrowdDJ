@@ -228,6 +228,9 @@ func (mw *MainWindow) buildUI() {
 		mw.cfg.AcceptingRequests = !mw.cfg.AcceptingRequests
 		_ = mw.cfg.Save()
 		mw.updateHeader()
+		if mw.settingsView != nil {
+			mw.settingsView.Refresh()
+		}
 		if mw.wsServer != nil {
 			mw.wsServer.BroadcastState()
 		}
@@ -344,6 +347,9 @@ func (mw *MainWindow) buildUI() {
 	mw.settingsView = NewSettingsTabView(mw.Window, mw.cfg, mw.queueMgr, mw.player, mw.resolver, func() {
 		mw.updateHeader()
 		mw.playerView.Refresh()
+		if mw.wsServer != nil {
+			mw.wsServer.BroadcastState()
+		}
 	})
 	mw.settingsView.SetOnReloadBackup(func(url string, onDone func(int, error)) {
 		mw.ReloadBackupPlaylist(url, onDone)
@@ -1009,58 +1015,46 @@ func (mw *MainWindow) SnapshotState() ws.StateSnapshot {
 
 // PlayPauseToggle toggles between playing and paused playback state.
 func (mw *MainWindow) PlayPauseToggle() {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		mw.togglePlayPause()
 	})
-	if mw.wsServer != nil {
-		mw.wsServer.BroadcastState()
-	}
 }
 
 // Play resumes playback or starts the next track.
 func (mw *MainWindow) Play() {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		mw.resumeOrPlay()
 	})
-	if mw.wsServer != nil {
-		mw.wsServer.BroadcastState()
-	}
 }
 
 // Pause pauses currently playing audio.
 func (mw *MainWindow) Pause() {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		if mw.player.IsPlaying() {
 			mw.player.Pause()
 			mw.updateTransportUI()
 			mw.refreshViews()
 		}
 	})
-	if mw.wsServer != nil {
-		mw.wsServer.BroadcastState()
-	}
 }
 
 // StopPlayback stops playback and clears the currently loaded track.
 func (mw *MainWindow) StopPlayback() {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		mw.stopPlaybackInternal()
 	})
 }
 
 // Skip stops the current track and advances to the next requested or backup track.
 func (mw *MainWindow) Skip() {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		mw.skipCurrent()
 	})
-	if mw.wsServer != nil {
-		mw.wsServer.BroadcastState()
-	}
 }
 
 // AdjustVolume sets volume explicitly, applies a relative delta, or toggles mute.
 func (mw *MainWindow) AdjustVolume(volume *float32, delta *float32, muteToggle bool) {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		curVol := mw.player.Volume()
 		if muteToggle {
 			if curVol > 0 {
@@ -1125,14 +1119,11 @@ func (mw *MainWindow) AdjustVolume(volume *float32, delta *float32, muteToggle b
 		}
 		_ = mw.cfg.Save()
 	})
-	if mw.wsServer != nil {
-		mw.wsServer.BroadcastState()
-	}
 }
 
 // SetAcceptingRequests updates whether new viewer song requests are accepted.
 func (mw *MainWindow) SetAcceptingRequests(enabled *bool, toggle bool) {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		if toggle {
 			mw.cfg.AcceptingRequests = !mw.cfg.AcceptingRequests
 		} else if enabled != nil {
@@ -1144,19 +1135,13 @@ func (mw *MainWindow) SetAcceptingRequests(enabled *bool, toggle bool) {
 			mw.settingsView.Refresh()
 		}
 	})
-	if mw.wsServer != nil {
-		mw.wsServer.BroadcastState()
-	}
 }
 
 // ClearQueue removes all viewer song requests from the active queue.
 func (mw *MainWindow) ClearQueue() {
-	fyne.Do(func() {
+	fyne.DoAndWait(func() {
 		mw.queueMgr.ClearRequests()
 		mw.refreshViews()
 		mw.updateTransportUI()
 	})
-	if mw.wsServer != nil {
-		mw.wsServer.BroadcastState()
-	}
 }
