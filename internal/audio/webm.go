@@ -37,6 +37,26 @@ const (
 // PCMCallback receives interleaved 48kHz stereo float32 PCM samples.
 type PCMCallback func(samples []float32) error
 
+// IsSupportedContainerHeader reports whether header begins with a supported
+// audio container magic sequence (WebM/Matroska, Ogg, WAV, or MP4/M4A).
+func IsSupportedContainerHeader(header []byte) bool {
+	if len(header) < 8 {
+		return false
+	}
+	switch {
+	case header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3:
+		return true
+	case string(header[:4]) == "OggS":
+		return true
+	case string(header[:4]) == "RIFF":
+		return true
+	case string(header[4:8]) == "ftyp" || string(header[4:8]) == "moov" || string(header[4:8]) == "moof" || string(header[4:8]) == "sidx":
+		return true
+	default:
+		return false
+	}
+}
+
 // DecodeAudioStream auto-detects the container format (WebM/Matroska Opus, Ogg Opus, WAV, or MP4/M4A AAC)
 // from r and streams decoded 48kHz stereo float32 PCM frames to onSamples.
 func DecodeAudioStream(ctx context.Context, r io.Reader, onSamples PCMCallback) error {

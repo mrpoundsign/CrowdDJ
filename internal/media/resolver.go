@@ -9,14 +9,17 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/kkdai/youtube/v2"
+	"github.com/mrpoundsign/CrowdDJ/internal/audio"
 	"github.com/mrpoundsign/CrowdDJ/internal/ytauth"
 )
 
@@ -222,51 +225,114 @@ func (r *NativeResolver) newYouTubeClient() *youtube.Client {
 	}
 }
 
-// getVideoWithAuth tries WebClient first when signed in (unlocking Premium itag 141/774),
-// otherwise tries IOSClient then WebClient, falling back to AndroidClient.
-func (r *NativeResolver) getVideoWithAuth(ctx context.Context, ytClient *youtube.Client, idOrURL string) (*youtube.Video, error) {
-	var signedIn bool
-	if r.transport != nil {
-		r.transport.mu.RLock()
-		sp := r.transport.sessionProvider
-		r.transport.mu.RUnlock()
-		if sp != nil && sp.Status().SignedIn {
-			signedIn = true
-		}
+func (r *NativeResolver) isSignedIn() bool {
+	if r.transport == nil {
+		return false
 	}
+	r.transport.mu.RLock()
+	sp := r.transport.sessionProvider
+	r.transport.mu.RUnlock()
+	return sp != nil && sp.Status().SignedIn
+}
 
-	tvClient := youtube.ClientInfo{
+func tvHTML5ClientInfo() youtube.ClientInfo {
+	return youtube.ClientInfo{
 		Name:      "TVHTML5",
 		Version:   "7.20250101.10.00",
 		Key:       youtube.WebClient.Key,
 		UserAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
 	}
-	candidates := []youtube.ClientInfo{tvClient, youtube.EmbeddedClient, youtube.WebClient}
-	if signedIn {
-		candidates = []youtube.ClientInfo{youtube.WebClient, tvClient, youtube.EmbeddedClient}
-	}
+}
 
-	for _, ci := range candidates {
-		ytClientSwitchMu.Lock()
-		prev := youtube.DefaultClient
-		youtube.DefaultClient = ci
-		video, err := ytClient.GetVideoContext(ctx, idOrURL)
-		var usable bool
-		if err == nil && video != nil && len(video.Formats) > 0 {
-			if f, fmtErr := selectBestAudioFormat(video.Formats); fmtErr == nil {
-				if u, urlErr := ytClient.GetStreamURLContext(ctx, video, f); urlErr == nil && u != "" {
-					usable = true
-				}
+func isPlayabilityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, youtube.ErrVideoPrivate) || errors.Is(err, youtube.ErrLoginRequired) || errors.Is(err, youtube.ErrBotCheck) {
+		return true
+	}
+	var psErr *youtube.ErrPlayabiltyStatus
+	return errors.As(err, &psErr)
+}
+
+func (r *NativeResolver) resolveCandidateStreamURL(ctx context.Context, ci youtube.ClientInfo, idOrURL string) (*youtube.Video, *youtube.Format, string, error) {
+	ytClientSwitchMu.Lock()
+	prev := youtube.DefaultClient
+	youtube.DefaultClient = ci
+	ytClient := r.newYouTubeClient()
+	video, err := ytClient.GetVideoContext(ctx, idOrURL)
+	var format *youtube.Format
+	var streamURL string
+	if err == nil && video != nil && len(video.Formats) > 0 {
+		format, err = selectBestAudioFormat(video.Formats)
+		if err == nil {
+			streamURL, err = ytClient.GetStreamURLContext(ctx, video, format)
+			if err == nil && streamURL == "" {
+				err = errors.New("empty stream url")
 			}
 		}
-		youtube.DefaultClient = prev
-		ytClientSwitchMu.Unlock()
-		if usable {
-			return video, nil
-		}
+	} else if err == nil {
+		err = youtube.ErrNoFormat
+	}
+	youtube.DefaultClient = prev
+	ytClientSwitchMu.Unlock()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return video, format, streamURL, nil
+}
+
+// getVideoWithAuth tries WebClient first when signed in (unlocking Premium itag 141/774),
+// otherwise tries TVHTML5, EmbeddedClient, WebClient, and AndroidClient using a fresh
+// youtube.Client per attempt so DefaultClient pointer aliasing cannot occur.
+func (r *NativeResolver) getVideoWithAuth(ctx context.Context, _ *youtube.Client, idOrURL string) (*youtube.Video, error) {
+	tvClient := tvHTML5ClientInfo()
+	candidates := []youtube.ClientInfo{tvClient, youtube.EmbeddedClient, youtube.WebClient, youtube.AndroidClient}
+	if r.isSignedIn() {
+		candidates = []youtube.ClientInfo{youtube.WebClient, tvClient, youtube.EmbeddedClient, youtube.AndroidClient}
 	}
 
-	return ytClient.GetVideoContext(ctx, idOrURL)
+	var playabilityErr error
+	var lastErr error
+	for _, ci := range candidates {
+		video, _, _, err := r.resolveCandidateStreamURL(ctx, ci, idOrURL)
+		if err == nil && video != nil {
+			return video, nil
+		}
+		if err != nil {
+			if isPlayabilityError(err) && playabilityErr == nil {
+				playabilityErr = err
+			} else {
+				lastErr = err
+			}
+		}
+	}
+	if playabilityErr != nil {
+		return nil, playabilityErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("get video info: no playable formats found")
+}
+
+type limitToMusicCtxKey struct{}
+
+// WithLimitToMusic attaches the LimitToMusic search preference to ctx.
+func WithLimitToMusic(ctx context.Context, limit bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, limitToMusicCtxKey{}, limit)
+}
+
+func limitToMusicFromContext(ctx context.Context) bool {
+	if ctx != nil {
+		if limit, ok := ctx.Value(limitToMusicCtxKey{}).(bool); ok {
+			return limit
+		}
+	}
+	return true
 }
 
 // Resolve fetches track metadata for a query (YouTube URL, video ID, or search keywords).
@@ -310,7 +376,20 @@ func (r *NativeResolver) Resolve(ctx context.Context, query string) (*Track, err
 		return nil, errors.New("no matching video found")
 	}
 
-	extra := r.transport.getMeta(video.ID)
+	var extra extraVideoMeta
+	if r.transport != nil {
+		extra = r.transport.getMeta(video.ID)
+	}
+	if extra.Category == "" && r.httpClient != nil {
+		if cat, isLive, catErr := r.fetchVideoCategory(ctx, video.ID); catErr == nil {
+			if cat != "" {
+				extra.Category = cat
+			}
+			if isLive {
+				extra.IsLiveContent = true
+			}
+		}
+	}
 	if extra.IsLiveContent || video.Duration == 0 {
 		return nil, errors.New("live streams cannot be requested")
 	}
@@ -365,162 +444,639 @@ func (r *NativeResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL str
 		}
 	}
 
-	ytClient := r.newYouTubeClient()
-	video, err := r.getVideoWithAuth(ctx, ytClient, trimmed)
-	if err != nil {
-		return "", fmt.Errorf("get video info: %w", err)
+	tvClient := tvHTML5ClientInfo()
+	candidates := []youtube.ClientInfo{youtube.AndroidClient, tvClient, youtube.EmbeddedClient, youtube.WebClient}
+	if r.isSignedIn() {
+		candidates = []youtube.ClientInfo{youtube.WebClient, youtube.AndroidClient, tvClient, youtube.EmbeddedClient}
 	}
 
-	format, err := selectBestAudioFormat(video.Formats)
-	if err != nil {
-		return "", err
+	var playabilityErr error
+	var lastErr error
+	for _, ci := range candidates {
+		_, _, streamURL, err := r.resolveCandidateStreamURL(ctx, ci, trimmed)
+		if err == nil && streamURL != "" {
+			return streamURL, nil
+		}
+		if err != nil {
+			if isPlayabilityError(err) && playabilityErr == nil {
+				playabilityErr = err
+			} else {
+				lastErr = err
+			}
+		}
 	}
-
-	streamURL, err := ytClient.GetStreamURLContext(ctx, video, format)
-	if err != nil {
-		return "", fmt.Errorf("get stream url: %w", err)
+	if playabilityErr != nil {
+		return "", fmt.Errorf("get video info: %w", playabilityErr)
 	}
-	return streamURL, nil
+	if lastErr != nil {
+		return "", fmt.Errorf("get stream url: %w", lastErr)
+	}
+	return "", errors.New("get stream url: no compatible audio stream format found")
 }
 
-// OpenAudioStream opens a chunked HTTP stream reader for the best Opus/WebM or AAC audio track of videoIDOrURL.
+// OpenAudioStream opens a resumable HTTP stream reader for the best Opus/WebM or AAC audio track of videoIDOrURL.
 func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL string) (io.ReadCloser, error) {
 	trimmed := strings.TrimSpace(videoIDOrURL)
 	if trimmed == "" {
 		return nil, errors.New("empty video ID or URL")
 	}
 
-	if sup := r.streamURLProvider(); sup != nil {
+	sup := r.streamURLProvider()
+	if sup != nil {
 		extractCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		streamURL, ua, err := sup.ExtractAudioStreamURL(extractCtx, trimmed)
 		cancel()
 		if err != nil {
 			log.Printf("WebView2 ExtractAudioStreamURL(%s) failed: %v", trimmed, err)
 		} else if streamURL != "" {
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
-			if reqErr == nil {
-				if ua != "" {
-					req.Header.Set("User-Agent", ua)
-				}
-				req.Header.Set("Origin", "https://music.youtube.com")
-				req.Header.Set("Referer", "https://music.youtube.com/")
-				resp, doErr := r.streamClient.Do(req)
-				if doErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					return &resumableHTTPBody{
-						ctx:           ctx,
-						client:        r.streamClient,
-						url:           streamURL,
-						userAgent:     ua,
-						body:          resp.Body,
-						contentLength: resp.ContentLength,
-					}, nil
-				}
-				if doErr != nil {
-					log.Printf("WebView2 stream GET(%s) failed: %v", trimmed, doErr)
-				} else if resp != nil {
-					log.Printf("WebView2 stream GET(%s) HTTP %d", trimmed, resp.StatusCode)
-				}
-				if resp != nil && resp.Body != nil {
-					_ = resp.Body.Close()
-				}
+			body, openErr := openHTTPStream(ctx, r.streamClient, openStreamOpts{
+				url:       streamURL,
+				userAgent: ua,
+				origin:    "https://music.youtube.com",
+				referer:   "https://music.youtube.com/",
+				chunkSize: 0,
+				refreshURL: func(rCtx context.Context) (string, string, error) {
+					return sup.ExtractAudioStreamURL(rCtx, trimmed)
+				},
+			})
+			if openErr == nil {
+				return body, nil
 			}
+			log.Printf("WebView2 stream open(%s) failed: %v", trimmed, openErr)
 		}
 	}
 
-	ytClient := r.newYouTubeClient()
-	video, err := r.getVideoWithAuth(ctx, ytClient, trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("open audio stream: get video info: %w", err)
+	tvClient := tvHTML5ClientInfo()
+	candidates := []youtube.ClientInfo{youtube.AndroidClient, tvClient, youtube.EmbeddedClient, youtube.WebClient}
+	if sup == nil && r.isSignedIn() {
+		candidates = []youtube.ClientInfo{youtube.WebClient, youtube.AndroidClient, tvClient, youtube.EmbeddedClient}
 	}
 
-	format, err := selectBestAudioFormat(video.Formats)
-	if err != nil {
-		return nil, fmt.Errorf("open audio stream: %w", err)
+	var streamOpenErr error
+	var playabilityErr error
+	var resolveErr error
+	for _, ci := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		_, format, streamURL, err := r.resolveCandidateStreamURL(ctx, ci, trimmed)
+		if err != nil {
+			if isPlayabilityError(err) && playabilityErr == nil {
+				playabilityErr = err
+			} else {
+				resolveErr = err
+			}
+			log.Printf("InnerTube %s resolve(%s) failed: %v", ci.Name, trimmed, err)
+			continue
+		}
+
+		origin, referer := "", ""
+		if !strings.EqualFold(ci.Name, youtube.AndroidClient.Name) {
+			origin = "https://www.youtube.com"
+			referer = "https://www.youtube.com/"
+		}
+
+		clientInfo := ci
+		var clen int64
+		if format != nil {
+			clen = format.ContentLength
+		}
+		body, openErr := openHTTPStream(ctx, r.streamClient, openStreamOpts{
+			url:           streamURL,
+			userAgent:     clientInfo.UserAgent,
+			origin:        origin,
+			referer:       referer,
+			chunkSize:     1024 * 1024, // 1 MiB bounded Range chunks
+			contentLength: clen,
+			refreshURL: func(rCtx context.Context) (string, string, error) {
+				_, _, newURL, rErr := r.resolveCandidateStreamURL(rCtx, clientInfo, trimmed)
+				if rErr != nil {
+					return "", "", rErr
+				}
+				return newURL, clientInfo.UserAgent, nil
+			},
+		})
+		if openErr == nil {
+			return body, nil
+		}
+		log.Printf("InnerTube %s stream open(%s) failed: %v", ci.Name, trimmed, openErr)
+		streamOpenErr = openErr
 	}
 
-	streamURL, err := ytClient.GetStreamURLContext(ctx, video, format)
-	if err == nil && streamURL != "" {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
-		if reqErr == nil {
-			req.Header.Set("User-Agent", youtube.AndroidClient.UserAgent)
-			resp, doErr := r.streamClient.Do(req)
-			if doErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return resp.Body, nil
+	if streamOpenErr != nil {
+		return nil, fmt.Errorf("open audio stream: %w", streamOpenErr)
+	}
+	if playabilityErr != nil {
+		return nil, fmt.Errorf("open audio stream: %w", playabilityErr)
+	}
+	if resolveErr != nil {
+		return nil, fmt.Errorf("open audio stream: %w", resolveErr)
+	}
+	return nil, errors.New("open audio stream: all YouTube clients failed")
+}
+
+const maxALRRedirects = 5
+
+type httpStatusError struct {
+	StatusCode int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
+}
+
+type prefixReadCloser struct {
+	prefix []byte
+	off    int
+	rc     io.ReadCloser
+}
+
+func (p *prefixReadCloser) Read(b []byte) (int, error) {
+	if p.off < len(p.prefix) {
+		n := copy(b, p.prefix[p.off:])
+		p.off += n
+		return n, nil
+	}
+	if p.rc == nil {
+		return 0, io.EOF
+	}
+	return p.rc.Read(b)
+}
+
+func (p *prefixReadCloser) Close() error {
+	if p.rc != nil {
+		return p.rc.Close()
+	}
+	return nil
+}
+
+func stripStreamQueryParams(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.RawQuery == "" {
+		return rawURL
+	}
+	drop := map[string]struct{}{
+		"range": {},
+		"rn":    {},
+		"rbuf":  {},
+		"ump":   {},
+		"srfvp": {},
+		"alr":   {},
+	}
+	parts := strings.Split(u.RawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		key := part
+		if idx := strings.IndexByte(part, '='); idx >= 0 {
+			key = part[:idx]
+		}
+		if unescaped, uErr := url.QueryUnescape(key); uErr == nil {
+			key = unescaped
+		}
+		if _, shouldDrop := drop[strings.ToLower(key)]; shouldDrop {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	u.RawQuery = strings.Join(kept, "&")
+	return u.String()
+}
+
+func extractQueryParam(rawURL, key string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get(key)
+}
+
+func extractQueryContentLength(rawURL string) int64 {
+	raw := extractQueryParam(rawURL, "clen")
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func isCompatibleStreamURL(oldURL, newURL string) bool {
+	oldItag := extractQueryParam(oldURL, "itag")
+	newItag := extractQueryParam(newURL, "itag")
+	if oldItag != "" && newItag != "" && oldItag != newItag {
+		return false
+	}
+	oldClen := extractQueryContentLength(oldURL)
+	newClen := extractQueryContentLength(newURL)
+	if oldClen > 0 && newClen > 0 && oldClen != newClen {
+		return false
+	}
+	return true
+}
+
+func parseContentRange(header string) (start, end, total int64, ok bool) {
+	trimmed := strings.TrimSpace(header)
+	if len(trimmed) < 6 || !strings.EqualFold(trimmed[:6], "bytes ") {
+		return 0, 0, 0, false
+	}
+	rest := strings.TrimSpace(trimmed[6:])
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return 0, 0, 0, false
+	}
+	rangePart := strings.TrimSpace(rest[:slash])
+	totalPart := strings.TrimSpace(rest[slash+1:])
+
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 {
+		return 0, 0, 0, false
+	}
+	sVal, err1 := strconv.ParseInt(strings.TrimSpace(rangePart[:dash]), 10, 64)
+	eVal, err2 := strconv.ParseInt(strings.TrimSpace(rangePart[dash+1:]), 10, 64)
+	if err1 != nil || err2 != nil || sVal < 0 || eVal < sVal {
+		return 0, 0, 0, false
+	}
+
+	if totalPart == "*" {
+		return sVal, eVal, -1, true
+	}
+	tVal, err3 := strconv.ParseInt(totalPart, 10, 64)
+	if err3 != nil || tVal <= 0 {
+		return 0, 0, 0, false
+	}
+	return sVal, eVal, tVal, true
+}
+
+func doAudioGETWithALR(ctx context.Context, client *http.Client, rawURL, userAgent, origin, referer, rangeHeader string) (*http.Response, []byte, string, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	curURL := stripStreamQueryParams(rawURL)
+
+	for hop := 0; hop < maxALRRedirects; hop++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curURL, nil)
+		if err != nil {
+			return nil, nil, curURL, err
+		}
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, curURL, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			return nil, nil, curURL, &httpStatusError{StatusCode: resp.StatusCode}
+		}
+
+		var hdr [8]byte
+		n, readErr := io.ReadFull(resp.Body, hdr[:])
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			_ = resp.Body.Close()
+			return nil, nil, curURL, readErr
+		}
+		peek := append([]byte(nil), hdr[:n]...)
+
+		contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+		isALR := (n >= 7 && (bytes.HasPrefix(peek, []byte("https://")) || bytes.HasPrefix(peek, []byte("http://")))) ||
+			(strings.HasPrefix(contentType, "text/plain") && n > 0)
+		if isALR {
+			rest, restErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+			_ = resp.Body.Close()
+			if restErr != nil {
+				return nil, nil, curURL, fmt.Errorf("read googlevideo ALR redirect: %w", restErr)
 			}
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
+			redirectRaw := strings.TrimSpace(string(append(peek, rest...)))
+			parsed, parseErr := url.Parse(redirectRaw)
+			if parseErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				return nil, nil, curURL, errors.New("invalid googlevideo ALR redirect body")
 			}
+			nextURL := stripStreamQueryParams(redirectRaw)
+			log.Printf("Following googlevideo ALR redirect (%d/%d) to %s", hop+1, maxALRRedirects, parsed.Host)
+			curURL = nextURL
+			continue
+		}
+
+		return resp, peek, curURL, nil
+	}
+
+	return nil, nil, curURL, fmt.Errorf("too many googlevideo ALR redirects (%d)", maxALRRedirects)
+}
+
+type openStreamOpts struct {
+	url           string
+	userAgent     string
+	origin        string
+	referer       string
+	chunkSize     int64
+	contentLength int64
+	refreshURL    func(ctx context.Context) (string, string, error)
+}
+
+func openHTTPStream(ctx context.Context, client *http.Client, opts openStreamOpts) (*resumableHTTPBody, error) {
+	rangeHeader := ""
+	if opts.chunkSize > 0 {
+		end := opts.chunkSize - 1
+		if opts.contentLength > 0 && end >= opts.contentLength {
+			end = opts.contentLength - 1
+		}
+		rangeHeader = fmt.Sprintf("bytes=0-%d", end)
+	}
+
+	resp, peek, finalURL, err := doAudioGETWithALR(ctx, client, opts.url, opts.userAgent, opts.origin, opts.referer, rangeHeader)
+	if err != nil {
+		return nil, err
+	}
+
+	if !audio.IsSupportedContainerHeader(peek) {
+		ct := resp.Header.Get("Content-Type")
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		log.Printf("Rejected non-audio stream response (status=%d content-type=%q header=%x)", status, ct, peek)
+		return nil, fmt.Errorf("unsupported audio container header: %x", peek)
+	}
+
+	var contentLength int64
+	var crEnd int64 = -1
+	if resp.StatusCode == http.StatusPartialContent {
+		if _, endPos, total, ok := parseContentRange(resp.Header.Get("Content-Range")); ok {
+			crEnd = endPos
+			if total > 0 {
+				contentLength = total
+			}
+		}
+	} else if resp.ContentLength > 0 {
+		contentLength = resp.ContentLength
+	}
+	if contentLength <= 0 && opts.contentLength > 0 {
+		contentLength = opts.contentLength
+	}
+	if contentLength <= 0 {
+		contentLength = extractQueryContentLength(finalURL)
+	}
+
+	chunkSize := opts.chunkSize
+	var chunkEnd int64
+	if chunkSize > 0 {
+		if resp.StatusCode == http.StatusPartialContent {
+			if crEnd >= 0 {
+				chunkEnd = crEnd
+			} else if resp.ContentLength > 0 {
+				chunkEnd = resp.ContentLength - 1
+			} else {
+				chunkEnd = chunkSize - 1
+			}
+		} else if resp.StatusCode == http.StatusOK {
+			chunkSize = 0
 		}
 	}
 
-	stream, _, err := ytClient.GetStreamContext(ctx, video, format)
-	if err != nil {
-		return nil, fmt.Errorf("open audio stream: %w", err)
-	}
-	return stream, nil
+	return &resumableHTTPBody{
+		ctx:           ctx,
+		client:        client,
+		url:           finalURL,
+		userAgent:     opts.userAgent,
+		origin:        opts.origin,
+		referer:       opts.referer,
+		body:          &prefixReadCloser{prefix: peek, rc: resp.Body},
+		contentLength: contentLength,
+		chunkSize:     chunkSize,
+		chunkEnd:      chunkEnd,
+		maxRetries:    5,
+		refreshURL:    opts.refreshURL,
+	}, nil
 }
 
 // resumableHTTPBody wraps an HTTP response body and transparently resumes via Range
-// requests if the CDN closes the TCP connection mid-stream before ContentLength.
+// requests if the CDN closes the TCP connection mid-stream before ContentLength or at chunk boundaries.
 type resumableHTTPBody struct {
-	ctx           context.Context
-	client        *http.Client
-	url           string
-	userAgent     string
-	body          io.ReadCloser
-	offset        int64
-	contentLength int64
-	retries       int
+	ctx              context.Context
+	client           *http.Client
+	url              string
+	userAgent        string
+	origin           string
+	referer          string
+	body             io.ReadCloser
+	offset           int64
+	contentLength    int64
+	chunkSize        int64
+	chunkEnd         int64
+	retries          int
+	maxRetries       int
+	bytesSinceResume int64
+	needsResume      bool
+	lastErr          error
+	refreshURL       func(ctx context.Context) (string, string, error)
+	refreshed        bool
 }
 
 func (r *resumableHTTPBody) Read(p []byte) (int, error) {
 	for {
-		n, err := r.body.Read(p)
-		r.offset += int64(n)
-		if n > 0 || err == nil {
-			return n, err
+		if r.needsResume {
+			if err := r.resume(); err != nil {
+				return 0, err
+			}
+			r.needsResume = false
 		}
-		if r.ctx.Err() != nil {
-			return 0, r.ctx.Err()
-		}
-		if errors.Is(err, io.EOF) && (r.contentLength <= 0 || r.offset >= r.contentLength) {
+		if r.body == nil {
 			return 0, io.EOF
 		}
-		if r.retries >= 3 || r.offset == 0 {
-			return 0, err
-		}
-		r.retries++
-		_ = r.body.Close()
 
-		req, reqErr := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
-		if reqErr != nil {
-			return 0, err
-		}
-		if r.userAgent != "" {
-			req.Header.Set("User-Agent", r.userAgent)
-		}
-		req.Header.Set("Origin", "https://music.youtube.com")
-		req.Header.Set("Referer", "https://music.youtube.com/")
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", r.offset))
-
-		resp, doErr := r.client.Do(req)
-		if doErr != nil || resp == nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
+		n, err := r.body.Read(p)
+		r.offset += int64(n)
+		if n > 0 {
+			r.bytesSinceResume += int64(n)
+			if r.bytesSinceResume >= 64*1024 {
+				r.retries = 0
+				r.refreshed = false
 			}
-			return 0, err
 		}
-		if resp.StatusCode != http.StatusPartialContent && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-			_ = resp.Body.Close()
-			return 0, err
+		if err == nil {
+			return n, nil
 		}
-		r.body = resp.Body
+		if r.ctx.Err() != nil {
+			return n, r.ctx.Err()
+		}
+
+		isTrueEOF := errors.Is(err, io.EOF) &&
+			((r.contentLength > 0 && r.offset >= r.contentLength) ||
+				(r.contentLength <= 0 && r.chunkSize <= 0) ||
+				(r.contentLength <= 0 && r.chunkSize > 0 && r.offset <= r.chunkEnd))
+		if isTrueEOF {
+			return n, io.EOF
+		}
+
+		r.lastErr = err
+		if n > 0 {
+			r.needsResume = true
+			return n, nil
+		}
+
+		if resumeErr := r.resume(); resumeErr != nil {
+			if errors.Is(resumeErr, io.EOF) {
+				return 0, io.EOF
+			}
+			return 0, resumeErr
+		}
+	}
+}
+
+func (r *resumableHTTPBody) resume() error {
+	if r.body != nil {
+		_ = r.body.Close()
+		r.body = nil
+	}
+
+	isPlannedChunk := r.chunkSize > 0 && errors.Is(r.lastErr, io.EOF) && r.offset > r.chunkEnd
+	wasPlannedChunk := isPlannedChunk
+	lastErr := r.lastErr
+
+	maxRetries := r.maxRetries
+	if maxRetries <= 0 {
+		maxRetries = 5
+	}
+
+	for {
+		if !isPlannedChunk {
+			r.retries++
+			if r.retries > maxRetries {
+				if lastErr != nil {
+					return lastErr
+				}
+				return io.ErrUnexpectedEOF
+			}
+			if !testing.Testing() {
+				backoff := time.Duration(r.retries) * 200 * time.Millisecond
+				if backoff > 1500*time.Millisecond {
+					backoff = 1500 * time.Millisecond
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-r.ctx.Done():
+					timer.Stop()
+					return r.ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		isPlannedChunk = false
+
+		if r.contentLength > 0 && r.offset >= r.contentLength {
+			return io.EOF
+		}
+
+		rangeHeader := fmt.Sprintf("bytes=%d-", r.offset)
+		var reqEnd int64
+		if r.chunkSize > 0 {
+			reqEnd = r.offset + r.chunkSize - 1
+			if r.contentLength > 0 && reqEnd >= r.contentLength {
+				reqEnd = r.contentLength - 1
+			}
+			rangeHeader = fmt.Sprintf("bytes=%d-%d", r.offset, reqEnd)
+		}
+
+		resp, peek, finalURL, err := doAudioGETWithALR(r.ctx, r.client, r.url, r.userAgent, r.origin, r.referer, rangeHeader)
+		if err != nil {
+			var statusErr *httpStatusError
+			if errors.As(err, &statusErr) {
+				if statusErr.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
+					((r.contentLength > 0 && r.offset >= r.contentLength) || (r.contentLength <= 0 && wasPlannedChunk)) {
+					return io.EOF
+				}
+				if (statusErr.StatusCode == http.StatusForbidden || statusErr.StatusCode == http.StatusGone) &&
+					r.refreshURL != nil && !r.refreshed {
+					refreshCtx, cancel := context.WithTimeout(r.ctx, 20*time.Second)
+					newURL, newUA, refreshErr := r.refreshURL(refreshCtx)
+					cancel()
+					r.refreshed = true
+					if refreshErr == nil && newURL != "" && isCompatibleStreamURL(r.url, newURL) {
+						r.url = stripStreamQueryParams(newURL)
+						if newUA != "" {
+							r.userAgent = newUA
+						}
+						if r.retries > 0 {
+							r.retries--
+						}
+						isPlannedChunk = true
+						continue
+					}
+				}
+			}
+			lastErr = err
+			continue
+		}
+
+		r.url = finalURL
+		if resp.StatusCode == http.StatusPartialContent {
+			if _, endPos, total, ok := parseContentRange(resp.Header.Get("Content-Range")); ok {
+				if r.contentLength <= 0 && total > 0 {
+					r.contentLength = total
+				}
+				if r.chunkSize > 0 {
+					if endPos >= 0 {
+						r.chunkEnd = endPos
+					} else if resp.ContentLength > 0 {
+						r.chunkEnd = r.offset + resp.ContentLength - 1
+					} else {
+						r.chunkEnd = reqEnd
+					}
+				}
+			} else if r.chunkSize > 0 {
+				if resp.ContentLength > 0 {
+					r.chunkEnd = r.offset + resp.ContentLength - 1
+				} else {
+					r.chunkEnd = reqEnd
+				}
+			}
+			r.body = &prefixReadCloser{prefix: peek, rc: resp.Body}
+			r.bytesSinceResume = 0
+			return nil
+		}
+
+		if resp.StatusCode == http.StatusOK {
+			full := &prefixReadCloser{prefix: peek, rc: resp.Body}
+			if r.offset <= 32*1024*1024 {
+				if _, skipErr := io.CopyN(io.Discard, full, r.offset); skipErr == nil {
+					r.body = full
+					r.chunkSize = 0
+					r.bytesSinceResume = 0
+					return nil
+				} else {
+					lastErr = skipErr
+				}
+			} else {
+				lastErr = fmt.Errorf("server ignored Range header at offset %d", r.offset)
+			}
+			_ = full.Close()
+			continue
+		}
+
+		_ = resp.Body.Close()
+		lastErr = &httpStatusError{StatusCode: resp.StatusCode}
 	}
 }
 
 func (r *resumableHTTPBody) Close() error {
 	if r.body != nil {
-		return r.body.Close()
+		err := r.body.Close()
+		r.body = nil
+		return err
 	}
 	return nil
 }
@@ -610,40 +1166,63 @@ func (r *NativeResolver) FetchPlaylist(ctx context.Context, playlistURL string) 
 	return tracks, nil
 }
 
-// searchVideoID queries YouTube Music's InnerTube WEB_REMIX endpoint for an official
-// Song / Art Track first, falling back to regular YouTube WEB search if no Song matches.
+const maxSearchCandidates = 8
+
+// searchVideoID queries regular YouTube's InnerTube WEB search endpoint, filtering
+// candidates by YouTube's "Music" category whenever LimitToMusic is enabled.
 func (r *NativeResolver) searchVideoID(ctx context.Context, query string) (string, error) {
-	if id, err := r.searchYouTubeMusicID(ctx, query); err == nil && id != "" {
-		return id, nil
-	}
-	return r.searchYouTubeWebID(ctx, query)
-}
-
-func (r *NativeResolver) searchYouTubeMusicID(ctx context.Context, query string) (string, error) {
-	payload := map[string]any{
-		"context": map[string]any{
-			"client": map[string]any{
-				"hl":            "en",
-				"gl":            "US",
-				"clientName":    "WEB_REMIX",
-				"clientVersion": "1.20250101.01.00",
-			},
-		},
-		"query":  query,
-		"params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ==", // Filter: YouTube Music Songs (Art Tracks)
-	}
-
-	root, err := r.postInnerTubeSearch(ctx, "https://music.youtube.com/youtubei/v1/search?prettyPrint=false", payload, "https://music.youtube.com")
+	ids, err := r.searchYouTubeWebIDs(ctx, query, maxSearchCandidates)
 	if err != nil {
 		return "", err
 	}
-	if id := findFirstMusicSongID(root); id != "" {
-		return id, nil
+	if len(ids) == 0 {
+		return "", errors.New("no matching video found for query")
 	}
-	return "", errors.New("no matching YouTube Music song found for query")
+	if !limitToMusicFromContext(ctx) {
+		return ids[0], nil
+	}
+
+	cat0, isLive0, err0 := r.fetchVideoCategory(ctx, ids[0])
+	sawCategory := err0 == nil && strings.TrimSpace(cat0) != ""
+	if err0 == nil && !isLive0 && IsMusicCategory(cat0) {
+		return ids[0], nil
+	}
+
+	if len(ids) > 1 {
+		type catResult struct {
+			cat    string
+			isLive bool
+			err    error
+		}
+		results := make([]catResult, len(ids)-1)
+		var wg sync.WaitGroup
+		for i, id := range ids[1:] {
+			wg.Add(1)
+			go func(idx int, videoID string) {
+				defer wg.Done()
+				cat, isLive, catErr := r.fetchVideoCategory(ctx, videoID)
+				results[idx] = catResult{cat: cat, isLive: isLive, err: catErr}
+			}(i, id)
+		}
+		wg.Wait()
+
+		for i, res := range results {
+			if res.err == nil && strings.TrimSpace(res.cat) != "" {
+				sawCategory = true
+			}
+			if res.err == nil && !res.isLive && IsMusicCategory(res.cat) {
+				return ids[i+1], nil
+			}
+		}
+	}
+
+	if sawCategory {
+		return "", errors.New("no matching video found in YouTube's Music category")
+	}
+	return ids[0], nil
 }
 
-func (r *NativeResolver) searchYouTubeWebID(ctx context.Context, query string) (string, error) {
+func (r *NativeResolver) searchYouTubeWebIDs(ctx context.Context, query string, limit int) ([]string, error) {
 	payload := map[string]any{
 		"context": map[string]any{
 			"client": map[string]any{
@@ -659,12 +1238,78 @@ func (r *NativeResolver) searchYouTubeWebID(ctx context.Context, query string) (
 
 	root, err := r.postInnerTubeSearch(ctx, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", payload, "https://www.youtube.com")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if id := findFirstVideoID(root); id != "" {
-		return id, nil
+	ids := findVideoIDs(root, limit)
+	if len(ids) == 0 {
+		return nil, errors.New("no matching video found for query")
 	}
-	return "", errors.New("no matching video found for query")
+	return ids, nil
+}
+
+func (r *NativeResolver) fetchVideoCategory(ctx context.Context, videoID string) (category string, isLive bool, err error) {
+	if r.transport != nil {
+		extra := r.transport.getMeta(videoID)
+		if extra.Category != "" {
+			return extra.Category, extra.IsLiveContent, nil
+		}
+	}
+	if r.httpClient == nil {
+		return "", false, errors.New("http client unavailable")
+	}
+
+	payload := map[string]any{
+		"videoId": videoID,
+		"context": map[string]any{
+			"client": map[string]any{
+				"hl":            "en",
+				"gl":            "US",
+				"clientName":    "WEB",
+				"clientVersion": "2.20250101.00.00",
+			},
+		},
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", false, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("Origin", "https://www.youtube.com")
+	req.Header.Set("Referer", "https://www.youtube.com/")
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return "", false, fmt.Errorf("innertube player category request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", false, fmt.Errorf("innertube player category HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		VideoDetails struct {
+			IsLiveContent bool   `json:"isLiveContent"`
+			LengthSeconds string `json:"lengthSeconds"`
+		} `json:"videoDetails"`
+		Microformat struct {
+			PlayerMicroformatRenderer struct {
+				Category string `json:"category"`
+			} `json:"playerMicroformatRenderer"`
+		} `json:"microformat"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", false, fmt.Errorf("decode player category response: %w", err)
+	}
+
+	live := parsed.VideoDetails.IsLiveContent || strings.TrimSpace(parsed.VideoDetails.LengthSeconds) == "0"
+	return strings.TrimSpace(parsed.Microformat.PlayerMicroformatRenderer.Category), live, nil
 }
 
 func (r *NativeResolver) postInnerTubeSearch(ctx context.Context, endpoint string, payload map[string]any, origin string) (any, error) {
@@ -701,106 +1346,72 @@ func (r *NativeResolver) postInnerTubeSearch(ctx context.Context, endpoint strin
 	return root, nil
 }
 
-// findFirstMusicSongID extracts the best Song videoId from a WEB_REMIX search tree,
-// preferring official Art Tracks (MUSIC_VIDEO_TYPE_ATV) over other song items.
-func findFirstMusicSongID(node any) string {
-	var firstFallback string
-	var walk func(any) string
-	walk = func(n any) string {
+// findVideoIDs extracts up to limit unique non-live videoIds in deterministic search order.
+func findVideoIDs(node any, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var ids []string
+
+	var walk func(any)
+	walk = func(n any) {
+		if len(ids) >= limit {
+			return
+		}
 		switch v := n.(type) {
 		case map[string]any:
-			if item, ok := v["musicResponsiveListItemRenderer"].(map[string]any); ok {
-				id, isATV := extractMusicListItemVideoID(item)
-				if id != "" {
-					if isATV {
-						return id
-					}
-					if firstFallback == "" {
-						firstFallback = id
-					}
-				}
-			}
-			for _, child := range v {
-				if id := walk(child); id != "" {
-					return id
-				}
-			}
-		case []any:
-			for _, item := range v {
-				if id := walk(item); id != "" {
-					return id
-				}
-			}
-		}
-		return ""
-	}
-	if atvID := walk(node); atvID != "" {
-		return atvID
-	}
-	return firstFallback
-}
-
-func extractMusicListItemVideoID(item map[string]any) (videoID string, isATV bool) {
-	if pid, ok := item["playlistItemData"].(map[string]any); ok {
-		if id, ok := pid["videoId"].(string); ok && videoIDPattern.MatchString(id) {
-			videoID = id
-		}
-	}
-
-	// Inspect watchEndpoint nodes inside the item for videoId (fallback) and musicVideoType.
-	var inspect func(any)
-	inspect = func(n any) {
-		switch v := n.(type) {
-		case map[string]any:
-			if we, ok := v["watchEndpoint"].(map[string]any); ok {
-				if videoID == "" {
-					if id, ok := we["videoId"].(string); ok && videoIDPattern.MatchString(id) {
-						videoID = id
-					}
-				}
-				if cfgs, ok := we["watchEndpointMusicSupportedConfigs"].(map[string]any); ok {
-					if mcfg, ok := cfgs["watchEndpointMusicConfig"].(map[string]any); ok {
-						if mvt, ok := mcfg["musicVideoType"].(string); ok && mvt == "MUSIC_VIDEO_TYPE_ATV" {
-							isATV = true
+			if vr, ok := v["videoRenderer"].(map[string]any); ok {
+				if id, ok := vr["videoId"].(string); ok && videoIDPattern.MatchString(id) {
+					// Skip live broadcasts if lengthText is missing
+					if _, hasLength := vr["lengthText"]; hasLength {
+						if _, dup := seen[id]; !dup {
+							seen[id] = struct{}{}
+							ids = append(ids, id)
+							if len(ids) >= limit {
+								return
+							}
 						}
 					}
 				}
 			}
-			for _, child := range v {
-				inspect(child)
+			if primary, hasPrimary := v["primaryContents"]; hasPrimary {
+				walk(primary)
+				if len(ids) >= limit {
+					return
+				}
+			}
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				if k == "primaryContents" || k == "secondaryContents" || k == "reelShelfRenderer" {
+					continue
+				}
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(v[k])
+				if len(ids) >= limit {
+					return
+				}
 			}
 		case []any:
-			for _, child := range v {
-				inspect(child)
-			}
-		}
-	}
-	inspect(item)
-	return videoID, isATV
-}
-
-func findFirstVideoID(node any) string {
-	switch v := node.(type) {
-	case map[string]any:
-		if vr, ok := v["videoRenderer"].(map[string]any); ok {
-			if id, ok := vr["videoId"].(string); ok && videoIDPattern.MatchString(id) {
-				// Skip live broadcasts if lengthText is missing
-				if _, hasLength := vr["lengthText"]; hasLength {
-					return id
+			for _, item := range v {
+				walk(item)
+				if len(ids) >= limit {
+					return
 				}
 			}
 		}
-		for _, child := range v {
-			if id := findFirstVideoID(child); id != "" {
-				return id
-			}
-		}
-	case []any:
-		for _, item := range v {
-			if id := findFirstVideoID(item); id != "" {
-				return id
-			}
-		}
+	}
+	walk(node)
+	return ids
+}
+
+func findFirstVideoID(node any) string {
+	ids := findVideoIDs(node, 1)
+	if len(ids) > 0 {
+		return ids[0]
 	}
 	return ""
 }

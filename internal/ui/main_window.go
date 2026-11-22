@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"strings"
 	"sync"
@@ -727,7 +728,12 @@ func (mw *MainWindow) startStreamingTrack(next *media.Track) {
 
 		onFinish := func(streamErr error) {
 			if streamErr != nil {
-				mw.handleTrackFailure(currentGen, next, ctx, streamErr)
+				played := mw.player.Elapsed()
+				decoded := mw.player.DecodedDuration()
+				log.Printf("Playback stream error for %s (%s) after %s played / %s decoded: %v",
+					next.Title, next.ID, media.FormatTime(played), media.FormatTime(decoded), streamErr)
+				midStream := played >= 2*time.Second || decoded >= 5*time.Second
+				mw.handleTrackFailure(currentGen, next, ctx, streamErr, midStream)
 				return
 			}
 			fyne.Do(func() {
@@ -756,7 +762,7 @@ func (mw *MainWindow) startStreamingTrack(next *media.Track) {
 			}
 			if err := mw.player.PlayStream(ctx, next.StreamURL, onFinish); err != nil {
 				log.Printf("PlayStream error: %v", err)
-				mw.handleTrackFailure(currentGen, next, ctx, err)
+				mw.handleTrackFailure(currentGen, next, ctx, err, false)
 			}
 			return
 		}
@@ -764,7 +770,7 @@ func (mw *MainWindow) startStreamingTrack(next *media.Track) {
 		streamReader, err := mw.resolver.OpenAudioStream(ctx, next.ID)
 		if err != nil {
 			log.Printf("Failed to open audio stream for %s (%s): %v", next.Title, next.ID, err)
-			mw.handleTrackFailure(currentGen, next, ctx, err)
+			mw.handleTrackFailure(currentGen, next, ctx, err, false)
 			return
 		}
 
@@ -776,7 +782,7 @@ func (mw *MainWindow) startStreamingTrack(next *media.Track) {
 
 		if err := mw.player.PlayReader(ctx, streamReader, onFinish); err != nil {
 			log.Printf("PlayReader error: %v", err)
-			mw.handleTrackFailure(currentGen, next, ctx, err)
+			mw.handleTrackFailure(currentGen, next, ctx, err, false)
 		}
 	}(ctx, cancel, currentGen)
 }
@@ -785,15 +791,49 @@ func isTransientStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "wsarecv") ||
-		strings.Contains(msg, "connection was forcibly closed") ||
-		strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "i/o timeout")
+	transientPatterns := []string{
+		"wsarecv",
+		"connection was forcibly closed",
+		"connection reset",
+		"broken pipe",
+		"i/o timeout",
+		"unexpected eof",
+		"context deadline exceeded",
+		"client.timeout",
+		"tls handshake timeout",
+		"connection refused",
+		"no such host",
+		"network is unreachable",
+		"http2:",
+		"stream error:",
+		"status code: 403",
+		"http 403",
+		"status code: 429",
+		"http 429",
+		"status code: 500",
+		"status code: 502",
+		"status code: 503",
+		"status code: 504",
+		"http 500",
+		"http 502",
+		"http 503",
+		"http 504",
+		"rate limit",
+		"too many requests",
+	}
+	for _, pat := range transientPatterns {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
 }
 
-func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, ctx context.Context, err error) {
+func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, ctx context.Context, err error, midStream bool) {
 	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 		return
 	}
@@ -804,13 +844,15 @@ func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, 
 		if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 			return
 		}
-		if !isTransientStreamError(err) {
+		if !midStream && !isTransientStreamError(err) {
 			if mw.unplayableStore != nil && track != nil {
 				mw.unplayableStore.Record(track, media.FormatPlaybackErrorReason(err))
 			}
 			if track != nil && track.IsBackup && track.ID != "" {
 				mw.queueMgr.RemoveBackupTrack(track.ID)
 			}
+		} else if midStream && track != nil {
+			log.Printf("Track %s (%s) interrupted mid-stream (%v); keeping in backup playlist instead of marking unplayable", track.Title, track.ID, err)
 		}
 		mw.queueMgr.DiscardCurrentTrack()
 		errs := mw.consecutiveErrors.Add(1)

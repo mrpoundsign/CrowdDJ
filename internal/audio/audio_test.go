@@ -262,4 +262,30 @@ func TestMP4AACHelpers(t *testing.T) {
 	}
 }
 
+func TestIsSupportedContainerHeader(t *testing.T) {
+	cases := []struct {
+		name string
+		hdr  []byte
+		want bool
+	}{
+		{"webm", []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81}, true},
+		{"ogg", []byte("OggS\x00\x02\x00\x00"), true},
+		{"wav", []byte("RIFF\x24\x00\x00\x00"), true},
+		{"mp4_ftyp", []byte("\x00\x00\x00\x18ftyp"), true},
+		{"mp4_moov", []byte("\x00\x00\x00\x20moov"), true},
+		{"mp4_moof", []byte("\x00\x00\x00\x10moof"), true},
+		{"mp4_sidx", []byte("\x00\x00\x00\x1csidx"), true},
+		{"alr_https", []byte("https://"), false},
+		{"html", []byte("<!DOCTYP"), false},
+		{"too_short", []byte{0x1A, 0x45, 0xDF, 0xA3}, false},
+		{"empty", nil, false},
+	}
+
+	for _, tc := range cases {
+		if got := IsSupportedContainerHeader(tc.hdr); got != tc.want {
+			t.Errorf("%s: IsSupportedContainerHeader(%x) = %v, want %v", tc.name, tc.hdr, got, tc.want)
+		}
+	}
+}
+
 

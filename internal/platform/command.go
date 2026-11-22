@@ -308,7 +308,8 @@ func (p *CommandProcessor) handleSongRequest(ctx context.Context, username strin
 	}
 
 	// 1. Resolve metadata via zero-auth resolver
-	track, err := p.resolver.Resolve(ctx, query)
+	resolveCtx := media.WithLimitToMusic(ctx, p.cfg.LimitToMusic)
+	track, err := p.resolver.Resolve(resolveCtx, query)
 	if err != nil {
 		return CommandResult{
 			Handled: true,

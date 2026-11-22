@@ -315,6 +315,12 @@ func (p *StreamPlayer) Elapsed() time.Duration {
 	return time.Duration(float64(frames) / float64(SampleRate) * float64(time.Second))
 }
 
+// DecodedDuration returns the duration of audio decoded into the playback buffer so far.
+func (p *StreamPlayer) DecodedDuration() time.Duration {
+	frames := p.totalFrames.Load()
+	return time.Duration(float64(frames) / float64(SampleRate) * float64(time.Second))
+}
+
 // PlayReader decodes an audio stream (WebM/Opus, Ogg/Opus, or WAV) directly in-process
 // and plays it through the active audio output device without external binaries.
 func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinished func(err error)) error {

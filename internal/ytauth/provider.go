@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -304,4 +305,55 @@ func StartBackgroundRefresher(ctx context.Context, p SessionProvider, staleAfter
 			}
 		}
 	}()
+}
+
+// cleanGoogleVideoAudioURL validates that rawURI is a googlevideo.com audio playback URL
+// and strips client-side MSE/redirect parameters (range, rn, rbuf, ump, srfvp, alr) so a
+// single HTTP GET streams the full track from byte 0 to EOF while preserving exact query encoding.
+func cleanGoogleVideoAudioURL(rawURI string) (string, bool) {
+	u, err := url.Parse(rawURI)
+	if err != nil || !strings.Contains(strings.ToLower(u.Host), "googlevideo.com") {
+		return "", false
+	}
+	q := u.Query()
+	mime := strings.ToLower(q.Get("mime"))
+	if !strings.HasPrefix(mime, "audio/") {
+		return "", false
+	}
+	if q.Get("sabr") == "1" {
+		return "", false
+	}
+	u.RawQuery = stripQueryParams(u.RawQuery, "range", "rn", "rbuf", "ump", "srfvp", "alr")
+	return u.String(), true
+}
+
+// stripQueryParams removes any query parameter whose name matches one of dropKeys
+// (case-insensitive) without reordering or re-encoding the remaining signed parameters.
+func stripQueryParams(rawQuery string, dropKeys ...string) string {
+	if rawQuery == "" || len(dropKeys) == 0 {
+		return rawQuery
+	}
+	drop := make(map[string]struct{}, len(dropKeys))
+	for _, k := range dropKeys {
+		drop[strings.ToLower(k)] = struct{}{}
+	}
+	parts := strings.Split(rawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		key := part
+		if idx := strings.IndexByte(part, '='); idx >= 0 {
+			key = part[:idx]
+		}
+		if unescaped, err := url.QueryUnescape(key); err == nil {
+			key = unescaped
+		}
+		if _, shouldDrop := drop[strings.ToLower(key)]; shouldDrop {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "&")
 }

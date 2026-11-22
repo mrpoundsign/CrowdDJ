@@ -205,6 +205,9 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 			if request == nil {
 				return
 			}
+			if method, mErr := request.GetMethod(); mErr == nil && strings.EqualFold(method, "OPTIONS") {
+				return
+			}
 			rawURI, uriErr := request.GetUri()
 			if uriErr != nil || rawURI == "" {
 				return
@@ -242,11 +245,19 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		// Mute media elements, auto-confirm age/content warnings, and ensure playback starts so videoplayback fires.
 		chromium.Init(`(function(){
 			const tick = () => {
+				let anyPaused = false;
 				document.querySelectorAll('video,audio').forEach(m => {
 					m.muted = true;
 					m.volume = 0;
-					if (m.paused && m.readyState >= 2) { m.play().catch(()=>{}); }
+					if (m.paused) {
+						anyPaused = true;
+						if (m.readyState >= 1) { m.play().catch(()=>{}); }
+					}
 				});
+				if (anyPaused) {
+					const playBtn = document.querySelector('#play-pause-button[title="Play"], ytmusic-player-bar #play-pause-button[aria-label="Play"], .ytp-large-play-button');
+					if (playBtn) { playBtn.click(); }
+				}
 				const btn = document.querySelector('yt-button-renderer#confirm-button button, #confirm-button button, .yt-player-error-message-renderer button');
 				if (btn) { btn.click(); }
 			};
@@ -291,28 +302,6 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		return "", "", err
 	}
 	return foundURL, foundUA, nil
-}
-
-// cleanGoogleVideoAudioURL validates that rawURI is a googlevideo.com audio playback URL
-// and strips client-side MSE chunking parameters (range, rn, rbuf) so a single HTTP GET
-// streams the full track from byte 0 to EOF.
-func cleanGoogleVideoAudioURL(rawURI string) (string, bool) {
-	u, err := url.Parse(rawURI)
-	if err != nil || !strings.Contains(strings.ToLower(u.Host), "googlevideo.com") {
-		return "", false
-	}
-	q := u.Query()
-	mime := strings.ToLower(q.Get("mime"))
-	if !strings.HasPrefix(mime, "audio/") {
-		return "", false
-	}
-	q.Del("range")
-	q.Del("rn")
-	q.Del("rbuf")
-	q.Del("ump")
-	q.Del("srfvp")
-	u.RawQuery = q.Encode()
-	return u.String(), true
 }
 
 func webViewDataDir() (string, error) {
@@ -511,7 +500,6 @@ func (p *windowsSessionProvider) runWebViewSession(ctx context.Context, interact
 
 		chromium := edge.NewChromium()
 		chromium.DataPath = dataDir
-		chromium.AdditionalBrowserArgs = []string{"--autoplay-policy=no-user-gesture-required"}
 		chromium.AdditionalBrowserArgs = []string{"--autoplay-policy=no-user-gesture-required"}
 
 		st := &webViewSessionState{

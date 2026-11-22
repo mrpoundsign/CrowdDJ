@@ -671,3 +671,95 @@ func TestMainWindowWSControllerExecuteControl(t *testing.T) {
 		t.Fatalf("expected Playing=false Paused=false after stop, got playing=%v paused=%v", snap.Playing, snap.Paused)
 	}
 }
+
+func TestIsTransientStreamError(t *testing.T) {
+	transient := []error{
+		errors.New("open audio stream: unexpected status code: 403"),
+		errors.New("HTTP 403 Forbidden"),
+		errors.New("unexpected status code: 429"),
+		errors.New("unexpected status code: 503"),
+		io.ErrUnexpectedEOF,
+		context.DeadlineExceeded,
+		errors.New("read tcp 1.2.3.4: wsarecv: An existing connection was forcibly closed by the remote host"),
+	}
+	for _, err := range transient {
+		if !isTransientStreamError(err) {
+			t.Errorf("expected transient=true for %v", err)
+		}
+	}
+
+	permanent := []error{
+		nil,
+		errors.New("Video unavailable: The uploader has not made this video available in your country"),
+		errors.New("user restricted access to this video"),
+		errors.New("login required to confirm your age"),
+		errors.New("no compatible audio stream format found"),
+	}
+	for _, err := range permanent {
+		if isTransientStreamError(err) {
+			t.Errorf("expected transient=false for %v", err)
+		}
+	}
+}
+
+func TestHandleTrackFailureSkipsUnplayableFor403AndMidStream(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.Autoplay = false
+	cfg.ShuffleBackup = false
+	res := media.NewMockResolver()
+
+	track := &media.Track{
+		ID:        "mPS8u_zngj8",
+		Title:     "Make It Funky",
+		Artist:    "Information Society",
+		Duration:  69 * time.Second,
+		IsBackup:  true,
+		Requester: "Backup Playlist",
+	}
+	if err := media.SaveBackupPlaylistCache([]*media.Track{track}); err != nil {
+		t.Fatalf("SaveBackupPlaylistCache: %v", err)
+	}
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp: %v", err)
+	}
+	defer mw.Close()
+
+	waitDiscard := func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if mw.queueMgr.CurrentTrack() == nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for handleTrackFailure fyne.Do completion")
+	}
+
+	// 1. HTTP 403 at stream open must NOT mark unplayable or remove from backup playlist.
+	mw.queueMgr.SetCurrentTrack(track)
+	mw.handleTrackFailure(mw.playGen.Load(), track, context.Background(), errors.New("open audio stream: unexpected status code: 403"), false)
+	waitDiscard()
+
+	if mw.unplayableStore.Count() != 0 {
+		t.Errorf("expected HTTP 403 not to be recorded as unplayable, got count=%d", mw.unplayableStore.Count())
+	}
+	if !mw.queueMgr.HasBackupTrack(track.ID) {
+		t.Errorf("expected track to remain in backup playlist after HTTP 403")
+	}
+
+	// 2. Any mid-stream interruption (even non-transient error) must NOT mark unplayable or remove from backup playlist.
+	mw.queueMgr.SetCurrentTrack(track)
+	mw.handleTrackFailure(mw.playGen.Load(), track, context.Background(), errors.New("unsupported audio container header: 68747470733a2f2f"), true)
+	waitDiscard()
+
+	if mw.unplayableStore.Count() != 0 {
+		t.Errorf("expected midStream failure not to be recorded as unplayable, got count=%d", mw.unplayableStore.Count())
+	}
+	if !mw.queueMgr.HasBackupTrack(track.ID) {
+		t.Errorf("expected track to remain in backup playlist after mid-stream interruption")
+	}
+}

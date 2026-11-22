@@ -131,3 +131,29 @@ func TestLiveWebViewSignInTimeout(t *testing.T) {
 	rErr := p.Refresh(rCtx)
 	t.Logf("Refresh returned: %v", rErr)
 }
+
+func TestCleanGoogleVideoAudioURL(t *testing.T) {
+	raw := "https://rr1---sn-abcd.googlevideo.com/videoplayback?expire=1700&mime=audio%2Fwebm&alr=yes&range=0-65535&rn=1&rbuf=0&ump=1&srfvp=1&sig=ABC%2B123%3D&pot=PoT%2Fval&n=xyz&sparams=expire%2Cmime"
+	cleaned, ok := cleanGoogleVideoAudioURL(raw)
+	if !ok {
+		t.Fatalf("expected valid googlevideo audio URL to pass")
+	}
+	want := "https://rr1---sn-abcd.googlevideo.com/videoplayback?expire=1700&mime=audio%2Fwebm&sig=ABC%2B123%3D&pot=PoT%2Fval&n=xyz&sparams=expire%2Cmime"
+	if cleaned != want {
+		t.Errorf("cleaned URL mismatch:\ngot:  %s\nwant: %s", cleaned, want)
+	}
+
+	rejected := []struct {
+		name string
+		url  string
+	}{
+		{"non_googlevideo", "https://example.com/videoplayback?mime=audio/webm"},
+		{"video_mime", "https://rr1.googlevideo.com/videoplayback?mime=video/mp4"},
+		{"sabr_stream", "https://rr1.googlevideo.com/videoplayback?mime=audio/webm&sabr=1"},
+	}
+	for _, tc := range rejected {
+		if got, ok := cleanGoogleVideoAudioURL(tc.url); ok {
+			t.Errorf("%s: expected rejection, got ok=true url=%q", tc.name, got)
+		}
+	}
+}

@@ -244,6 +244,11 @@ func (v *PlayerTabView) handleAddSong(isBackup bool) {
 		return
 	}
 
+	limitToMusic := true
+	if v.cfg != nil {
+		limitToMusic = v.cfg.LimitToMusic
+	}
+
 	v.addBtn.Disable()
 	v.addStatusLbl.SetText("Resolving track via zero-auth YouTube...")
 
@@ -251,7 +256,7 @@ func (v *PlayerTabView) handleAddSong(isBackup bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 
-		track, err := v.resolver.Resolve(ctx, query)
+		track, err := v.resolver.Resolve(media.WithLimitToMusic(ctx, limitToMusic), query)
 		fyne.Do(func() {
 			v.addBtn.Enable()
 
