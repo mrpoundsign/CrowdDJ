@@ -559,7 +559,7 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 	v.contentBox.Add(backupHeader)
 
 	if len(snap.BackupQueue) == 0 {
-		emptyBackupLbl := widget.NewLabelWithStyle("No backup playlist loaded. Set a public YouTube playlist in Settings.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+		emptyBackupLbl := widget.NewLabelWithStyle("No backup playlist loaded. Set a YouTube or YouTube Music playlist in Settings.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 		v.contentBox.Add(emptyBackupLbl)
 		return
 	}
@@ -857,7 +857,7 @@ func (v *PlayerTabView) triggerReloadBackup() {
 			v.queueMgr.SetBackupPlaylist(merged, v.cfg.ShuffleBackup)
 			v.addStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d cached backup songs.", len(merged)))
 		} else {
-			v.addStatusLbl.SetText("No backup playlist URL configured — set a public YouTube playlist in Settings.")
+			v.addStatusLbl.SetText("No backup playlist URL configured — set a YouTube or YouTube Music playlist in Settings.")
 		}
 		if v.reloadBackupBtn != nil {
 			v.reloadBackupBtn.Enable()

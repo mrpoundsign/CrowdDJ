@@ -76,27 +76,30 @@ func (t *metaInterceptTransport) RoundTrip(req *http.Request) (*http.Response, e
 	sp := t.sessionProvider
 	t.mu.RUnlock()
 
-	if sp != nil && req != nil && req.URL != nil && strings.HasSuffix(strings.ToLower(req.URL.Host), "youtube.com") {
-		ua := strings.ToLower(req.Header.Get("User-Agent"))
-		isMobileClient := strings.Contains(ua, "com.google.android.youtube") ||
-			strings.Contains(ua, "com.google.ios.youtube") ||
-			strings.Contains(ua, "android")
-		if !isMobileClient {
-			if cookies, err := sp.Cookies(req.Context()); err == nil && len(cookies) > 0 {
-				reqCopy := req.Clone(req.Context())
-				if reqCopy.Header.Get("Cookie") == "" {
-					reqCopy.Header.Set("Cookie", ytauth.FormatCookieHeader(cookies))
-				}
-				origin := "https://www.youtube.com"
-				if strings.EqualFold(req.URL.Host, "music.youtube.com") {
-					origin = "https://music.youtube.com"
-				}
-				for k, vals := range sp.AuthHeaders(origin) {
-					if reqCopy.Header.Get(k) == "" && len(vals) > 0 {
-						reqCopy.Header.Set(k, vals[0])
+	if sp != nil && req != nil && req.URL != nil {
+		host := strings.ToLower(req.URL.Hostname())
+		if host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") {
+			ua := strings.ToLower(req.Header.Get("User-Agent"))
+			isMobileClient := strings.Contains(ua, "com.google.android.youtube") ||
+				strings.Contains(ua, "com.google.ios.youtube") ||
+				strings.Contains(ua, "android")
+			if !isMobileClient {
+				if cookies, err := sp.Cookies(req.Context()); err == nil && len(cookies) > 0 {
+					reqCopy := req.Clone(req.Context())
+					if reqCopy.Header.Get("Cookie") == "" {
+						reqCopy.Header.Set("Cookie", ytauth.FormatCookieHeaderForHost(cookies, host))
 					}
+					origin := "https://www.youtube.com"
+					if host == "music.youtube.com" {
+						origin = "https://music.youtube.com"
+					}
+					for k, vals := range sp.AuthHeaders(origin) {
+						if reqCopy.Header.Get(k) == "" && len(vals) > 0 {
+							reqCopy.Header.Set(k, vals[0])
+						}
+					}
+					req = reqCopy
 				}
-				req = reqCopy
 			}
 		}
 	}
@@ -225,13 +228,18 @@ func (r *NativeResolver) newYouTubeClient() *youtube.Client {
 	}
 }
 
-func (r *NativeResolver) isSignedIn() bool {
+func (r *NativeResolver) sessionProvider() ytauth.SessionProvider {
 	if r.transport == nil {
-		return false
+		return nil
 	}
 	r.transport.mu.RLock()
 	sp := r.transport.sessionProvider
 	r.transport.mu.RUnlock()
+	return sp
+}
+
+func (r *NativeResolver) isSignedIn() bool {
+	sp := r.sessionProvider()
 	return sp != nil && sp.Status().SignedIn
 }
 
@@ -1126,44 +1134,6 @@ func selectBestAudioFormat(formats youtube.FormatList) (*youtube.Format, error) 
 	default:
 		return nil, errors.New("no compatible audio stream format found")
 	}
-}
-
-// FetchPlaylist extracts track metadata list from a public YouTube or YouTube Music playlist.
-func (r *NativeResolver) FetchPlaylist(ctx context.Context, playlistURL string) ([]*Track, error) {
-	trimmed := strings.TrimSpace(playlistURL)
-	if trimmed == "" {
-		return nil, errors.New("empty playlist URL")
-	}
-
-	ytClient := r.newYouTubeClient()
-	pl, err := ytClient.GetPlaylistContext(ctx, trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("fetch playlist: %w", err)
-	}
-
-	tracks := make([]*Track, 0, len(pl.Videos))
-	for _, entry := range pl.Videos {
-		if entry == nil || entry.ID == "" {
-			continue
-		}
-		tracks = append(tracks, &Track{
-			ID:           entry.ID,
-			Title:        entry.Title,
-			Artist:       entry.Author,
-			Duration:     entry.Duration,
-			ThumbnailURL: bestThumbnailURL(entry.Thumbnails, entry.ID),
-			WebpageURL:   "https://www.youtube.com/watch?v=" + entry.ID,
-			IsBackup:     true,
-			Requester:    "Backup Playlist",
-			AddedAt:      time.Now(),
-		})
-	}
-
-	if len(tracks) == 0 {
-		return nil, errors.New("no tracks found in playlist")
-	}
-
-	return tracks, nil
 }
 
 const maxSearchCandidates = 8

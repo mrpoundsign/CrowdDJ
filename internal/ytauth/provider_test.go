@@ -37,6 +37,64 @@ func TestComputeSAPISIDHashAndAuthHeaders(t *testing.T) {
 	if hdr.Get("Origin") != "https://music.youtube.com" {
 		t.Errorf("unexpected Origin: %q", hdr.Get("Origin"))
 	}
+
+	// Multi-scheme Authorization header with __Secure-1PAPISID and __Secure-3PAPISID
+	multiCookies := []*http.Cookie{
+		{Name: "SAPISID", Value: "test-sapisid"},
+		{Name: "__Secure-1PAPISID", Value: "sap-1p"},
+		{Name: "__Secure-3PAPISID", Value: "sap-3p"},
+	}
+	multiHdr := BuildAuthHeaders(multiCookies, "https://music.youtube.com", now)
+	if multiHdr == nil {
+		t.Fatalf("expected non-nil multi-scheme AuthHeaders")
+	}
+	authVal := multiHdr.Get("Authorization")
+	want1P := computeSIDHash("SAPISID1PHASH", "sap-1p", "https://music.youtube.com", now)
+	want3P := computeSIDHash("SAPISID3PHASH", "sap-3p", "https://music.youtube.com", now)
+	for _, part := range []string{got, want1P, want3P} {
+		if !strings.Contains(authVal, part) {
+			t.Errorf("expected Authorization %q to contain %q", authVal, part)
+		}
+	}
+
+	// Fallback when SAPISID is absent but __Secure-3PAPISID is present
+	only3PHdr := BuildAuthHeaders([]*http.Cookie{{Name: "__Secure-3PAPISID", Value: "sap-3p"}}, "https://music.youtube.com", now)
+	if only3PHdr == nil {
+		t.Fatalf("expected non-nil AuthHeaders with __Secure-3PAPISID fallback")
+	}
+	if !strings.Contains(only3PHdr.Get("Authorization"), ComputeSAPISIDHash("sap-3p", "https://music.youtube.com", now)) {
+		t.Errorf("expected SAPISIDHASH fallback from __Secure-3PAPISID, got %q", only3PHdr.Get("Authorization"))
+	}
+}
+
+func TestFormatCookieHeaderForHost(t *testing.T) {
+	cookies := []*http.Cookie{
+		{Name: "PREF", Value: "parent_pref", Domain: ".youtube.com"},
+		{Name: "PREF", Value: "music_pref", Domain: "music.youtube.com"},
+		{Name: "WWW_ONLY", Value: "www_val", Domain: "www.youtube.com"},
+		{Name: "SAPISID", Value: "sap_val", Domain: "youtube.com"},
+		{Name: "EXTRA", Value: "empty_dom", Domain: ""},
+		{Name: "OTHER", Value: "other_val", Domain: ".google.com"},
+	}
+
+	gotMusic := FormatCookieHeaderForHost(cookies, "music.youtube.com")
+	if !strings.Contains(gotMusic, "PREF=music_pref") || strings.Contains(gotMusic, "PREF=parent_pref") {
+		t.Errorf("expected exact-host music.youtube.com cookie to override parent domain, got %q", gotMusic)
+	}
+	if strings.Contains(gotMusic, "WWW_ONLY") {
+		t.Errorf("expected www.youtube.com cookie excluded for music.youtube.com, got %q", gotMusic)
+	}
+	if strings.Contains(gotMusic, "OTHER") {
+		t.Errorf("expected .google.com cookie excluded for music.youtube.com, got %q", gotMusic)
+	}
+	if !strings.Contains(gotMusic, "SAPISID=sap_val") || !strings.Contains(gotMusic, "EXTRA=empty_dom") {
+		t.Errorf("expected parent-domain and empty-domain cookies included, got %q", gotMusic)
+	}
+
+	gotEmptyHost := FormatCookieHeaderForHost(cookies, "")
+	if gotEmptyHost != FormatCookieHeader(cookies) {
+		t.Errorf("expected empty host to match FormatCookieHeader, got %q vs %q", gotEmptyHost, FormatCookieHeader(cookies))
+	}
 }
 
 func TestBaseStoreKeyringPersistence(t *testing.T) {

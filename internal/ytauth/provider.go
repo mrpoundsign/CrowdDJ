@@ -89,34 +89,63 @@ func HasAuthenticatedCookies(cookies []*http.Cookie) bool {
 	return hasSAPISID && hasSID
 }
 
-// ComputeSAPISIDHash computes YouTube InnerTube's SAPISIDHASH authorization header value.
-func ComputeSAPISIDHash(sapisid, origin string, now time.Time) string {
+// computeSIDHash computes a YouTube InnerTube authorization hash token (e.g. SAPISIDHASH, SAPISID1PHASH, SAPISID3PHASH).
+func computeSIDHash(scheme, sapisid, origin string, now time.Time) string {
 	ts := now.Unix()
 	sum := sha1.Sum([]byte(fmt.Sprintf("%d %s %s", ts, sapisid, origin)))
-	return fmt.Sprintf("SAPISIDHASH %d_%x", ts, sum)
+	return fmt.Sprintf("%s %d_%x", scheme, ts, sum)
+}
+
+// ComputeSAPISIDHash computes YouTube InnerTube's SAPISIDHASH authorization header value.
+func ComputeSAPISIDHash(sapisid, origin string, now time.Time) string {
+	return computeSIDHash("SAPISIDHASH", sapisid, origin, now)
 }
 
 // BuildAuthHeaders builds YouTube InnerTube authentication headers (Authorization + Origin + X-Goog-AuthUser)
 // from a cookie slice. Returns nil if no SAPISID-family cookie is present.
 func BuildAuthHeaders(cookies []*http.Cookie, origin string, now time.Time) http.Header {
-	var sapisid string
+	var sapisid, sapisid1p, sapisid3p string
 	for _, c := range cookies {
 		if c == nil || c.Value == "" {
 			continue
 		}
-		if c.Name == "SAPISID" || c.Name == "__Secure-3PAPISID" || c.Name == "__Secure-1PAPISID" {
-			sapisid = c.Value
-			if c.Name == "SAPISID" {
-				break
+		switch c.Name {
+		case "SAPISID":
+			if sapisid == "" {
+				sapisid = c.Value
+			}
+		case "__Secure-1PAPISID":
+			if sapisid1p == "" {
+				sapisid1p = c.Value
+			}
+		case "__Secure-3PAPISID":
+			if sapisid3p == "" {
+				sapisid3p = c.Value
 			}
 		}
 	}
-	if sapisid == "" {
+
+	primary := sapisid
+	if primary == "" {
+		primary = sapisid3p
+	}
+	if primary == "" {
+		primary = sapisid1p
+	}
+	if primary == "" {
 		return nil
 	}
 
+	authParts := []string{ComputeSAPISIDHash(primary, origin, now)}
+	if sapisid1p != "" {
+		authParts = append(authParts, computeSIDHash("SAPISID1PHASH", sapisid1p, origin, now))
+	}
+	if sapisid3p != "" {
+		authParts = append(authParts, computeSIDHash("SAPISID3PHASH", sapisid3p, origin, now))
+	}
+
 	h := make(http.Header)
-	h.Set("Authorization", ComputeSAPISIDHash(sapisid, origin, now))
+	h.Set("Authorization", strings.Join(authParts, " "))
 	h.Set("X-Origin", origin)
 	h.Set("Origin", origin)
 	h.Set("X-Goog-AuthUser", "0")
@@ -140,6 +169,61 @@ func FormatCookieHeader(cookies []*http.Cookie) string {
 		seen[c.Name] = struct{}{}
 		parts = append(parts, c.Name+"="+c.Value)
 	}
+	return strings.Join(parts, "; ")
+}
+
+// FormatCookieHeaderForHost serializes cookies matching host into an HTTP Cookie request header value.
+// Exact-host cookies take precedence over parent-domain cookies when deduplicating by cookie name.
+func FormatCookieHeaderForHost(cookies []*http.Cookie, host string) string {
+	normalizedHost := strings.ToLower(strings.TrimSpace(host))
+	if normalizedHost == "" {
+		return FormatCookieHeader(cookies)
+	}
+	if len(cookies) == 0 {
+		return ""
+	}
+
+	seen := make(map[string]struct{}, len(cookies))
+	parts := make([]string, 0, len(cookies))
+
+	addCookie := func(c *http.Cookie) {
+		if _, exists := seen[c.Name]; exists {
+			return
+		}
+		seen[c.Name] = struct{}{}
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+
+	// Pass 1: exact-host cookies take precedence over parent-domain cookies.
+	for _, c := range cookies {
+		if c == nil || c.Name == "" {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSpace(c.Domain))
+		if dom == normalizedHost {
+			addCookie(c)
+		}
+	}
+
+	// Pass 2: empty-domain or parent-domain suffix cookies.
+	for _, c := range cookies {
+		if c == nil || c.Name == "" {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSpace(c.Domain))
+		if dom == "" {
+			addCookie(c)
+			continue
+		}
+		trimmedDom := strings.TrimPrefix(dom, ".")
+		if trimmedDom == "" {
+			continue
+		}
+		if trimmedDom == normalizedHost || strings.HasSuffix(normalizedHost, "."+trimmedDom) {
+			addCookie(c)
+		}
+	}
+
 	return strings.Join(parts, "; ")
 }
 

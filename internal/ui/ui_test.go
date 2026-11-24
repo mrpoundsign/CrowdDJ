@@ -1029,3 +1029,40 @@ func TestFilterBackupTracks_TypeAhead(t *testing.T) {
 		t.Errorf("expected 0 matches, got %d", len(none))
 	}
 }
+
+func TestReloadBackupPlaylist_DoesNotSaveFailedURL(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	res := &multiPlaylistMockResolver{
+		MockResolver: media.NewMockResolver(),
+		playlists:    map[string][]*media.Track{},
+	}
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp: %v", err)
+	}
+	defer mw.Close()
+
+	failURL := "https://music.youtube.com/playlist?list=RDTMAK5uy_fail"
+	doneCh := make(chan error, 1)
+	mw.ReloadBackupPlaylist(failURL, func(_ int, fetchErr error) {
+		doneCh <- fetchErr
+	})
+
+	select {
+	case fetchErr := <-doneCh:
+		if fetchErr == nil {
+			t.Fatalf("expected ReloadBackupPlaylist to fail for unknown playlist")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ReloadBackupPlaylist failure")
+	}
+
+	for _, saved := range cfg.AllBackupPlaylistURLs() {
+		if saved == failURL {
+			t.Errorf("expected failed playlist URL %q not to be saved into config, got %v", failURL, cfg.AllBackupPlaylistURLs())
+		}
+	}
+}

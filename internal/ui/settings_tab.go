@@ -593,7 +593,7 @@ func (v *SettingsTabView) refreshBackupPlaylistsBoxLocked() {
 func (v *SettingsTabView) loadBackupPlaylist() {
 	url := strings.TrimSpace(v.backupUrlEntry.Text)
 	if url == "" {
-		v.backupStatusLbl.SetText("Enter a public YouTube playlist URL first.")
+		v.backupStatusLbl.SetText("Enter a YouTube or YouTube Music playlist URL first.")
 		return
 	}
 
@@ -626,7 +626,6 @@ func (v *SettingsTabView) loadBackupPlaylist() {
 		return
 	}
 
-	v.cfg.AddBackupPlaylistURL(url)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -650,6 +649,7 @@ func (v *SettingsTabView) loadBackupPlaylist() {
 			merged := mergeBackupTrackSlices(v.queueMgr.Snapshot().BackupQueue, playable)
 			v.queueMgr.SetBackupPlaylist(merged, v.cfg.ShuffleBackup)
 			_ = media.SaveBackupPlaylistCache(merged)
+			v.cfg.AddBackupPlaylistURL(url)
 			v.backupUrlEntry.SetText("")
 			v.refreshBackupPlaylistsBox()
 			v.backupStatusLbl.SetText(fmt.Sprintf("✓ Playlist merged (%d total songs in Backup Playlist).", len(merged)))

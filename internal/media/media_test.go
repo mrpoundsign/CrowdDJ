@@ -885,3 +885,752 @@ func TestResumableHTTPBodyHandles200OnRangeResume(t *testing.T) {
 		t.Fatalf("payload mismatch after 200 Range-ignored resume: got %d bytes, want %d bytes", len(got), len(payload))
 	}
 }
+
+type mockPlaylistSessionProvider struct {
+	status       ytauth.SessionStatus
+	cookies      []*http.Cookie
+	refreshCalls atomic.Int32
+	onRefresh    func(*mockPlaylistSessionProvider) error
+}
+
+func (m *mockPlaylistSessionProvider) Status() ytauth.SessionStatus { return m.status }
+func (m *mockPlaylistSessionProvider) SignIn(context.Context) error { return nil }
+func (m *mockPlaylistSessionProvider) SignOut(context.Context) error {
+	return nil
+}
+func (m *mockPlaylistSessionProvider) Refresh(context.Context) error {
+	m.refreshCalls.Add(1)
+	if m.onRefresh != nil {
+		return m.onRefresh(m)
+	}
+	return nil
+}
+func (m *mockPlaylistSessionProvider) Cookies(context.Context) ([]*http.Cookie, error) {
+	return m.cookies, nil
+}
+func (m *mockPlaylistSessionProvider) AuthHeaders(origin string) http.Header {
+	return ytauth.BuildAuthHeaders(m.cookies, origin, time.Now())
+}
+
+func TestParsePlaylistInput(t *testing.T) {
+	cases := []struct {
+		name            string
+		input           string
+		wantID          string
+		wantPreferMusic bool
+		wantErr         bool
+	}{
+		{
+			name:            "ytm_rdtmak_url",
+			input:           "https://music.youtube.com/playlist?list=RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY",
+			wantID:          "RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY",
+			wantPreferMusic: true,
+		},
+		{
+			name:            "liked_music_bare",
+			input:           "LM",
+			wantID:          "LM",
+			wantPreferMusic: true,
+		},
+		{
+			name:            "watch_later_bare",
+			input:           "WL",
+			wantID:          "WL",
+			wantPreferMusic: false,
+		},
+		{
+			name:            "standard_pl_bare",
+			input:           "PLqAfPOrmacr963ATEroh67fbvjmTzTEx5",
+			wantID:          "PLqAfPOrmacr963ATEroh67fbvjmTzTEx5",
+			wantPreferMusic: false,
+		},
+		{
+			name:            "ytm_browse_vllm",
+			input:           "https://music.youtube.com/browse/VLLM",
+			wantID:          "VLLM",
+			wantPreferMusic: true,
+		},
+		{
+			name:            "ytm_browse_mpreb",
+			input:           "https://music.youtube.com/browse/MPREb_abc123",
+			wantID:          "MPREb_abc123",
+			wantPreferMusic: true,
+		},
+		{
+			name:            "watch_url_with_rdclak",
+			input:           "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs",
+			wantID:          "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs",
+			wantPreferMusic: true,
+		},
+		{
+			name:            "query_fragment",
+			input:           "&list=PL1234567890123",
+			wantID:          "PL1234567890123",
+			wantPreferMusic: false,
+		},
+		{
+			name:    "empty",
+			input:   "   ",
+			wantErr: true,
+		},
+		{
+			name:    "invalid_chars",
+			input:   "not a valid playlist!",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, preferMusic, err := parsePlaylistInput(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got id=%q", tc.input, id)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.input, err)
+			}
+			if id != tc.wantID {
+				t.Errorf("id mismatch: got %q, want %q", id, tc.wantID)
+			}
+			if preferMusic != tc.wantPreferMusic {
+				t.Errorf("preferMusic mismatch: got %v, want %v", preferMusic, tc.wantPreferMusic)
+			}
+		})
+	}
+}
+
+func TestFetchPlaylistYouTubeMusicAndContinuation(t *testing.T) {
+	sp := &mockPlaylistSessionProvider{
+		status: ytauth.SessionStatus{SignedIn: true, Supported: true},
+		cookies: []*http.Cookie{
+			{Name: "SID", Value: "sid_val", Domain: ".youtube.com"},
+			{Name: "SAPISID", Value: "sap_val", Domain: ".youtube.com"},
+			{Name: "__Secure-1PAPISID", Value: "sap1p_val", Domain: ".youtube.com"},
+			{Name: "__Secure-3PAPISID", Value: "sap3p_val", Domain: ".youtube.com"},
+			{Name: "PREF", Value: "music_only", Domain: "music.youtube.com"},
+			{Name: "WWW_ONLY", Value: "ignore_me", Domain: "www.youtube.com"},
+		},
+	}
+
+	var calls int
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Host != "music.youtube.com" {
+			return nil, fmt.Errorf("expected music.youtube.com host, got %s", req.URL.Host)
+		}
+		if gotOrigin := req.Header.Get("Origin"); gotOrigin != "https://music.youtube.com" {
+			return nil, fmt.Errorf("expected Origin https://music.youtube.com, got %q", gotOrigin)
+		}
+		cookieHdr := req.Header.Get("Cookie")
+		if !strings.Contains(cookieHdr, "PREF=music_only") || strings.Contains(cookieHdr, "WWW_ONLY") {
+			return nil, fmt.Errorf("unexpected host-scoped Cookie header: %q", cookieHdr)
+		}
+		authHdr := req.Header.Get("Authorization")
+		if !strings.Contains(authHdr, "SAPISIDHASH ") || !strings.Contains(authHdr, "SAPISID1PHASH ") || !strings.Contains(authHdr, "SAPISID3PHASH ") {
+			return nil, fmt.Errorf("expected SAPISIDHASH/1P/3P Authorization header, got %q", authHdr)
+		}
+
+		var body map[string]any
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		clientName, _ := mapPath(body, "context", "client")["clientName"].(string)
+		if clientName != "WEB_REMIX" {
+			return nil, fmt.Errorf("expected clientName WEB_REMIX, got %q", clientName)
+		}
+
+		var respBody map[string]any
+		if cont, _ := body["continuation"].(string); cont == "" {
+			if body["browseId"] != "VLRDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY" {
+				return nil, fmt.Errorf("unexpected browseId %v", body["browseId"])
+			}
+			respBody = map[string]any{
+				"contents": map[string]any{
+					"twoColumnBrowseResultsRenderer": map[string]any{
+						"secondaryContents": map[string]any{
+							"sectionListRenderer": map[string]any{
+								"contents": []any{
+									map[string]any{
+										"musicPlaylistShelfRenderer": map[string]any{
+											"contents": []any{
+												map[string]any{
+													"musicResponsiveListItemRenderer": map[string]any{
+														"playlistItemData": map[string]any{"videoId": "vidMusic001"},
+														"flexColumns": []any{
+															map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "First Song"}}}}},
+															map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Artist A"}, map[string]any{"text": " & "}, map[string]any{"text": "Artist B"}}}}},
+														},
+														"fixedColumns": []any{
+															map[string]any{"musicResponsiveListItemFixedColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "3:45"}}}}},
+														},
+													},
+												},
+												map[string]any{
+													"musicResponsiveListItemRenderer": map[string]any{
+														"musicItemRendererDisplayPolicy": "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT",
+														"playlistItemData":               map[string]any{"videoId": "vidGrey0002"},
+														"flexColumns": []any{
+															map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Unavailable Song"}}}}},
+														},
+													},
+												},
+												map[string]any{
+													"musicResponsiveListItemRenderer": map[string]any{
+														"playlistItemData": map[string]any{"videoId": "vidMusic003"},
+														"flexColumns": []any{
+															map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Second Song"}}}}},
+															map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Artist C"}}}}},
+														},
+														"fixedColumns": []any{
+															map[string]any{"musicResponsiveListItemFixedColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "1:02:03"}}}}},
+														},
+													},
+												},
+												map[string]any{
+													"continuationItemRenderer": map[string]any{
+														"continuationEndpoint": map[string]any{
+															"continuationCommand": map[string]any{"token": "tok_page_2"},
+														},
+													},
+												},
+											},
+										},
+									},
+									// Sibling Suggestions shelf that MUST be ignored
+									map[string]any{
+										"musicCarouselShelfRenderer": map[string]any{
+											"contents": []any{
+												map[string]any{
+													"musicResponsiveListItemRenderer": map[string]any{
+														"playlistItemData": map[string]any{"videoId": "vidSuggestX"},
+														"flexColumns": []any{
+															map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Suggested Song"}}}}},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+		} else {
+			if cont != "tok_page_2" {
+				return nil, fmt.Errorf("unexpected continuation token %q", cont)
+			}
+			respBody = map[string]any{
+				"onResponseReceivedActions": []any{
+					map[string]any{
+						"appendContinuationItemsAction": map[string]any{
+							"continuationItems": []any{
+								map[string]any{
+									"musicResponsiveListItemRenderer": map[string]any{
+										"playlistItemData": map[string]any{"videoId": "vidMusic004"},
+										"flexColumns": []any{
+											map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Third Song"}}}}},
+											map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Song • Artist D • Album • 2:10"}}}}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+		}
+
+		b, _ := json.Marshal(respBody)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(b)),
+		}, nil
+	})
+
+	tr := newMetaInterceptTransport(base)
+	tr.setSessionProvider(sp)
+	res := &NativeResolver{
+		httpClient: &http.Client{Transport: tr},
+		transport:  tr,
+	}
+
+	tracks, err := res.FetchPlaylist(context.Background(), "https://music.youtube.com/playlist?list=RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY")
+	if err != nil {
+		t.Fatalf("FetchPlaylist failed: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("expected 2 browse calls (initial + continuation), got %d", calls)
+	}
+	if len(tracks) != 3 {
+		t.Fatalf("expected 3 tracks (skipping greyed-out and suggestions), got %d", len(tracks))
+	}
+	if tracks[0].ID != "vidMusic001" || tracks[0].Artist != "Artist A & Artist B" || tracks[0].Duration != (3*time.Minute+45*time.Second) {
+		t.Errorf("unexpected track[0]: %+v", tracks[0])
+	}
+	if tracks[1].ID != "vidMusic003" || tracks[1].Duration != (1*time.Hour+2*time.Minute+3*time.Second) {
+		t.Errorf("unexpected track[1]: %+v", tracks[1])
+	}
+	if tracks[2].ID != "vidMusic004" || tracks[2].Artist != "Artist D" || tracks[2].Duration != (2*time.Minute+10*time.Second) {
+		t.Errorf("unexpected track[2]: %+v", tracks[2])
+	}
+}
+
+func TestFetchPlaylistYouTubeWebFormats(t *testing.T) {
+	t.Run("classic_playlistVideoRenderer_with_continuation", func(t *testing.T) {
+		res := &NativeResolver{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					var body map[string]any
+					_ = json.NewDecoder(req.Body).Decode(&body)
+					var respBody map[string]any
+					if body["continuation"] == nil {
+						respBody = map[string]any{
+							"contents": map[string]any{
+								"twoColumnBrowseResultsRenderer": map[string]any{
+									"tabs": []any{
+										map[string]any{
+											"tabRenderer": map[string]any{
+												"content": map[string]any{
+													"sectionListRenderer": map[string]any{
+														"contents": []any{
+															map[string]any{
+																"itemSectionRenderer": map[string]any{
+																	"contents": []any{
+																		map[string]any{
+																			"playlistVideoListRenderer": map[string]any{
+																				"contents": []any{
+																					map[string]any{
+																						"playlistVideoRenderer": map[string]any{
+																							"videoId":         "classicVid1",
+																							"title":           map[string]any{"runs": []any{map[string]any{"text": "Classic Track 1"}}},
+																							"shortBylineText": map[string]any{"runs": []any{map[string]any{"text": "Classic Artist"}}},
+																							"lengthSeconds":   "195",
+																						},
+																					},
+																					map[string]any{
+																						"continuationItemRenderer": map[string]any{
+																							"continuationEndpoint": map[string]any{
+																								"continuationCommand": map[string]any{"token": "classic_tok2"},
+																							},
+																						},
+																					},
+																				},
+																			},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						}
+					} else {
+						respBody = map[string]any{
+							"continuationContents": map[string]any{
+								"playlistVideoListContinuation": map[string]any{
+									"contents": []any{
+										map[string]any{
+											"playlistVideoRenderer": map[string]any{
+												"videoId":         "classicVid2",
+												"title":           map[string]any{"simpleText": "Classic Track 2"},
+												"shortBylineText": map[string]any{"runs": []any{map[string]any{"text": "Artist 2"}}},
+												"lengthText":      map[string]any{"simpleText": "4:05"},
+											},
+										},
+									},
+								},
+							},
+						}
+					}
+					b, _ := json.Marshal(respBody)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+				}),
+			},
+		}
+
+		tracks, err := res.FetchPlaylist(context.Background(), "https://www.youtube.com/playlist?list=PL1234567890123")
+		if err != nil {
+			t.Fatalf("FetchPlaylist failed: %v", err)
+		}
+		if len(tracks) != 2 || tracks[0].ID != "classicVid1" || tracks[0].Duration != 195*time.Second || tracks[1].ID != "classicVid2" || tracks[1].Duration != 245*time.Second {
+			t.Fatalf("unexpected classic WEB tracks: %+v", tracks)
+		}
+	})
+
+	t.Run("modern_lockupViewModel_ignores_section_level_continuation", func(t *testing.T) {
+		res := &NativeResolver{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					var body map[string]any
+					_ = json.NewDecoder(req.Body).Decode(&body)
+					var respBody map[string]any
+					if body["continuation"] == nil {
+						respBody = map[string]any{
+							"contents": map[string]any{
+								"twoColumnBrowseResultsRenderer": map[string]any{
+									"tabs": []any{
+										map[string]any{
+											"tabRenderer": map[string]any{
+												"content": map[string]any{
+													"sectionListRenderer": map[string]any{
+														"contents": []any{
+															map[string]any{
+																"itemSectionRenderer": map[string]any{
+																	"contents": []any{
+																		map[string]any{
+																			"lockupViewModel": map[string]any{
+																				"contentId":   "lockupVid01",
+																				"contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+																				"metadata": map[string]any{
+																					"lockupMetadataViewModel": map[string]any{
+																						"title": map[string]any{"content": "Modern Track 1"},
+																						"metadata": map[string]any{
+																							"contentMetadataViewModel": map[string]any{
+																								"metadataRows": []any{
+																									map[string]any{"metadataParts": []any{map[string]any{"text": map[string]any{"content": "Modern Artist"}}}},
+																								},
+																							},
+																						},
+																					},
+																				},
+																				"contentImage": map[string]any{
+																					"thumbnailViewModel": map[string]any{
+																						"overlays": []any{
+																							map[string]any{
+																								"thumbnailBottomOverlayViewModel": map[string]any{
+																									"badges": []any{
+																										map[string]any{"thumbnailBadgeViewModel": map[string]any{"text": "4:13"}},
+																									},
+																								},
+																							},
+																						},
+																					},
+																				},
+																			},
+																		},
+																		map[string]any{
+																			"continuationItemViewModel": map[string]any{
+																				"continuationCommand": map[string]any{
+																					"innertubeCommand": map[string]any{
+																						"continuationCommand": map[string]any{"token": "lockup_tok2"},
+																					},
+																				},
+																			},
+																		},
+																	},
+																},
+															},
+															// sec[1] section-level continuation MUST NOT be followed
+															map[string]any{
+																"continuationItemViewModel": map[string]any{
+																	"continuationCommand": map[string]any{
+																		"innertubeCommand": map[string]any{
+																			"continuationCommand": map[string]any{"token": "wrong_section_tok"},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						}
+					} else {
+						if body["continuation"] != "lockup_tok2" {
+							return nil, fmt.Errorf("followed wrong continuation token %v", body["continuation"])
+						}
+						respBody = map[string]any{
+							"onResponseReceivedActions": []any{
+								map[string]any{
+									"appendContinuationItemsAction": map[string]any{
+										"continuationItems": []any{
+											map[string]any{
+												"lockupViewModel": map[string]any{
+													"contentId":   "lockupVid02",
+													"contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+													"metadata": map[string]any{
+														"lockupMetadataViewModel": map[string]any{
+															"title": map[string]any{"content": "Modern Track 2"},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						}
+					}
+					b, _ := json.Marshal(respBody)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+				}),
+			},
+		}
+
+		tracks, err := res.FetchPlaylist(context.Background(), "https://www.youtube.com/playlist?list=PL1234567890123")
+		if err != nil {
+			t.Fatalf("FetchPlaylist failed: %v", err)
+		}
+		if len(tracks) != 2 || tracks[0].ID != "lockupVid01" || tracks[0].Artist != "Modern Artist" || tracks[0].Duration != (4*time.Minute+13*time.Second) || tracks[1].ID != "lockupVid02" {
+			t.Fatalf("unexpected modern WEB tracks: %+v", tracks)
+		}
+	})
+}
+
+func TestFetchPlaylistPrivateAuthFlows(t *testing.T) {
+	t.Run("unauthenticated_returns_signin_hint", func(t *testing.T) {
+		res := &NativeResolver{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					respBody := map[string]any{
+						"contents": map[string]any{
+							"singleColumnBrowseResultsRenderer": map[string]any{
+								"tabs": []any{
+									map[string]any{
+										"tabRenderer": map[string]any{
+											"content": map[string]any{
+												"sectionListRenderer": map[string]any{
+													"contents": []any{
+														map[string]any{
+															"itemSectionRenderer": map[string]any{
+																"contents": []any{
+																	map[string]any{
+																		"messageRenderer": map[string]any{
+																			"text": map[string]any{"runs": []any{map[string]any{"text": "Looking for what you’ve liked?"}}},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					}
+					b, _ := json.Marshal(respBody)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+				}),
+			},
+		}
+
+		_, err := res.FetchPlaylist(context.Background(), "https://music.youtube.com/playlist?list=LM")
+		if err == nil || !strings.Contains(err.Error(), "Connections tab") {
+			t.Fatalf("expected Connections tab sign-in hint, got %v", err)
+		}
+	})
+
+	t.Run("delegated_brand_account_retry", func(t *testing.T) {
+		sp := &mockPlaylistSessionProvider{
+			status:  ytauth.SessionStatus{SignedIn: true, Supported: true},
+			cookies: []*http.Cookie{{Name: "SID", Value: "s"}, {Name: "SAPISID", Value: "sap"}},
+		}
+		var sawPageID atomic.Bool
+		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				html := `<html><script>ytcfg.set({"DELEGATED_SESSION_ID":"10987654321","SESSION_INDEX":"1"});</script></html>`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(html)), Header: make(http.Header)}, nil
+			}
+			if req.Header.Get("X-Goog-PageId") == "10987654321" && req.Header.Get("X-Goog-AuthUser") == "1" {
+				sawPageID.Store(true)
+				b, _ := json.Marshal(map[string]any{
+					"contents": map[string]any{
+						"twoColumnBrowseResultsRenderer": map[string]any{
+							"secondaryContents": map[string]any{
+								"sectionListRenderer": map[string]any{
+									"contents": []any{
+										map[string]any{
+											"musicPlaylistShelfRenderer": map[string]any{
+												"contents": []any{
+													map[string]any{
+														"musicResponsiveListItemRenderer": map[string]any{
+															"playlistItemData": map[string]any{"videoId": "brandVid001"},
+															"flexColumns": []any{
+																map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Brand Track"}}}}},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+			}
+			b, _ := json.Marshal(map[string]any{
+				"alerts": []any{map[string]any{"alertRenderer": map[string]any{"type": "ERROR", "text": map[string]any{"runs": []any{map[string]any{"text": "This playlist type is unviewable."}}}}}},
+			})
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+		})
+
+		tr := newMetaInterceptTransport(base)
+		tr.setSessionProvider(sp)
+		res := &NativeResolver{httpClient: &http.Client{Transport: tr}, transport: tr}
+
+		tracks, err := res.FetchPlaylist(context.Background(), "https://music.youtube.com/playlist?list=PLPrivateBrand123")
+		if err != nil {
+			t.Fatalf("FetchPlaylist delegated retry failed: %v", err)
+		}
+		if !sawPageID.Load() || len(tracks) != 1 || tracks[0].ID != "brandVid001" {
+			t.Fatalf("expected delegated header retry to return brandVid001, sawPageID=%v tracks=%+v", sawPageID.Load(), tracks)
+		}
+	})
+
+	t.Run("stale_cookies_triggers_refresh_and_retries", func(t *testing.T) {
+		sp := &mockPlaylistSessionProvider{
+			status:  ytauth.SessionStatus{SignedIn: true, Supported: true},
+			cookies: []*http.Cookie{{Name: "SID", Value: "stale_sid"}, {Name: "SAPISID", Value: "stale_sap"}},
+			onRefresh: func(m *mockPlaylistSessionProvider) error {
+				m.cookies = []*http.Cookie{{Name: "SID", Value: "fresh_sid"}, {Name: "SAPISID", Value: "fresh_sap"}}
+				return nil
+			},
+		}
+		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<html></html>")), Header: make(http.Header)}, nil
+			}
+			if strings.Contains(req.Header.Get("Cookie"), "fresh_sid") {
+				b, _ := json.Marshal(map[string]any{
+					"contents": map[string]any{
+						"twoColumnBrowseResultsRenderer": map[string]any{
+							"secondaryContents": map[string]any{
+								"sectionListRenderer": map[string]any{
+									"contents": []any{
+										map[string]any{
+											"musicPlaylistShelfRenderer": map[string]any{
+												"contents": []any{
+													map[string]any{
+														"musicResponsiveListItemRenderer": map[string]any{
+															"playlistItemData": map[string]any{"videoId": "freshVid001"},
+															"flexColumns": []any{
+																map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Fresh Track"}}}}},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+			}
+			return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader("unauthorized")), Header: make(http.Header)}, nil
+		})
+
+		tr := newMetaInterceptTransport(base)
+		tr.setSessionProvider(sp)
+		res := &NativeResolver{httpClient: &http.Client{Transport: tr}, transport: tr}
+
+		tracks, err := res.FetchPlaylist(context.Background(), "https://music.youtube.com/playlist?list=PLPrivateStale123")
+		if err != nil {
+			t.Fatalf("FetchPlaylist refresh retry failed: %v", err)
+		}
+		if sp.refreshCalls.Load() != 1 {
+			t.Errorf("expected exactly 1 Refresh call, got %d", sp.refreshCalls.Load())
+		}
+		if len(tracks) != 1 || tracks[0].ID != "freshVid001" {
+			t.Fatalf("unexpected tracks after refresh: %+v", tracks)
+		}
+	})
+
+	t.Run("next_fallback_for_rd_mix", func(t *testing.T) {
+		res := &NativeResolver{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.Contains(req.URL.Path, "/youtubei/v1/browse") {
+						b, _ := json.Marshal(map[string]any{"responseContext": map[string]any{}})
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+					}
+					if strings.Contains(req.URL.Path, "/youtubei/v1/next") {
+						b, _ := json.Marshal(map[string]any{
+							"contents": map[string]any{
+								"singleColumnMusicWatchNextResultsRenderer": map[string]any{
+									"tabbedRenderer": map[string]any{
+										"watchNextTabbedResultsRenderer": map[string]any{
+											"tabs": []any{
+												map[string]any{
+													"tabRenderer": map[string]any{
+														"content": map[string]any{
+															"musicQueueRenderer": map[string]any{
+																"content": map[string]any{
+																	"playlistPanelRenderer": map[string]any{
+																		"contents": []any{
+																			map[string]any{
+																				"playlistPanelVideoRenderer": map[string]any{
+																					"videoId":       "mixVid00001",
+																					"title":         map[string]any{"runs": []any{map[string]any{"text": "Mix Track"}}},
+																					"longBylineText": map[string]any{"runs": []any{map[string]any{"text": "Mix Artist"}, map[string]any{"text": " • Album"}}},
+																					"lengthText":    map[string]any{"runs": []any{map[string]any{"text": "3:12"}}},
+																				},
+																			},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						})
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(b)), Header: make(http.Header)}, nil
+					}
+					return nil, fmt.Errorf("unexpected URL %s", req.URL.String())
+				}),
+			},
+		}
+
+		tracks, err := res.FetchPlaylist(context.Background(), "https://music.youtube.com/playlist?list=RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY")
+		if err != nil {
+			t.Fatalf("FetchPlaylist /next fallback failed: %v", err)
+		}
+		if len(tracks) != 1 || tracks[0].ID != "mixVid00001" || tracks[0].Artist != "Mix Artist" || tracks[0].Duration != (3*time.Minute+12*time.Second) {
+			t.Fatalf("unexpected /next fallback tracks: %+v", tracks)
+		}
+	})
+}
+
+func TestLiveFetchYTMusicPlaylist(t *testing.T) {
+	if os.Getenv("CROWDDJ_LIVE_TEST") == "" {
+		t.Skip("skipping live YouTube Music playlist test (set CROWDDJ_LIVE_TEST=1 to run)")
+	}
+	res := NewNativeResolver()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	tracks, err := res.FetchPlaylist(ctx, "https://music.youtube.com/playlist?list=RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY")
+	if err != nil {
+		t.Fatalf("FetchPlaylist live failed: %v", err)
+	}
+	t.Logf("Fetched %d tracks from YouTube Music playlist (first=%q by %q, %v)", len(tracks), tracks[0].Title, tracks[0].Artist, tracks[0].Duration)
+	if len(tracks) == 0 {
+		t.Fatalf("expected non-empty track list from live YouTube Music playlist")
+	}
+}

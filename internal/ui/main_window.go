@@ -576,8 +576,6 @@ func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count
 	url := strings.TrimSpace(overrideURL)
 	var targetURLs []string
 	if url != "" {
-		mw.cfg.AddBackupPlaylistURL(url)
-		_ = mw.cfg.Save()
 		targetURLs = []string{url}
 	} else {
 		targetURLs = mw.cfg.AllBackupPlaylistURLs()
@@ -605,7 +603,7 @@ func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count
 			return
 		}
 		if onDone != nil {
-			onDone(0, errors.New("no backup playlist URL configured — set a public YouTube playlist in Settings"))
+			onDone(0, errors.New("no backup playlist URL configured — set a YouTube or YouTube Music playlist in Settings"))
 		}
 		return
 	}
@@ -632,6 +630,10 @@ func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count
 					onDone(0, lastErr)
 				}
 				return
+			}
+			if url != "" {
+				mw.cfg.AddBackupPlaylistURL(url)
+				_ = mw.cfg.Save()
 			}
 			playable, bad := media.PartitionPlaylistTracks(allTracks)
 			if len(bad) > 0 && mw.unplayableStore != nil {
