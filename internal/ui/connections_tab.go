@@ -162,11 +162,24 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 			if connected {
 				v.twitchStatusLbl.SetText("🟢 " + status)
 				v.quickConnectBtn.SetText("Disconnect Chat")
-			} else {
-				v.twitchStatusLbl.SetText("⚪ " + status)
-				v.quickConnectBtn.SetText("Quick Connect (Anonymous IRC)")
+				v.syncOAuthStatePreserveStatus(true)
+				return
 			}
-			v.syncOAuthState()
+
+			if status == "" || status == "Disconnected" {
+				v.syncOAuthState()
+				return
+			}
+
+			prefix := "🔴 "
+			if strings.Contains(strings.ToLower(status), "connecting") {
+				prefix = "🟡 "
+			}
+			v.twitchStatusLbl.SetText(prefix + status)
+			v.syncOAuthStatePreserveStatus(true)
+			if v.twitchClient.IsRunning() {
+				v.quickConnectBtn.SetText("Disconnect Chat")
+			}
 		})
 	})
 
@@ -341,7 +354,7 @@ func (v *ConnectionsTabView) runYouTubeSignOut() {
 }
 
 func (v *ConnectionsTabView) handleQuickConnect() {
-	if v.twitchClient.IsConnected() {
+	if v.twitchClient.IsConnected() || v.twitchClient.IsRunning() {
 		v.twitchClient.Disconnect()
 		return
 	}
@@ -476,6 +489,10 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 }
 
 func (v *ConnectionsTabView) syncOAuthState() {
+	v.syncOAuthStatePreserveStatus(false)
+}
+
+func (v *ConnectionsTabView) syncOAuthStatePreserveStatus(preserveStatus bool) {
 	hasOAuth := v.twitchClient.HasOAuth()
 	_, login, displayName := v.twitchClient.OAuth().StoredUser()
 	if login == "" && v.cfg.Twitch.BotUser != "" {
@@ -505,7 +522,7 @@ func (v *ConnectionsTabView) syncOAuthState() {
 		v.deviceAuthBtn.Refresh()
 	}
 
-	if v.quickConnectBtn != nil && !v.twitchClient.IsConnected() {
+	if v.quickConnectBtn != nil && !v.twitchClient.IsConnected() && !v.twitchClient.IsRunning() {
 		if hasOAuth {
 			v.quickConnectBtn.SetText("Connect Chat")
 		} else {
@@ -519,7 +536,7 @@ func (v *ConnectionsTabView) syncOAuthState() {
 		_ = v.cfg.Save()
 	}
 
-	if v.twitchStatusLbl != nil && !v.twitchClient.IsConnected() {
+	if v.twitchStatusLbl != nil && !preserveStatus && !v.twitchClient.IsConnected() {
 		if hasOAuth && login != "" {
 			v.twitchStatusLbl.SetText(fmt.Sprintf("⚪ Twitch: Disconnected (Authorized as @%s)", login))
 		} else {

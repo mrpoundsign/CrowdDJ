@@ -149,6 +149,19 @@ func (m *OAuthManager) ClearTokens() error {
 	return nil
 }
 
+// ForceRefreshAccessToken unconditionally exchanges the stored refresh token for a new access token.
+func (m *OAuthManager) ForceRefreshAccessToken(ctx context.Context) (string, error) {
+	refreshTok, err := m.store.Get(SecretTwitchRefreshToken)
+	if err != nil || refreshTok == "" {
+		return "", errors.New("no Twitch refresh token stored; OAuth re-authorization required")
+	}
+	refreshed, err := m.RefreshToken(ctx, refreshTok)
+	if err != nil {
+		return "", err
+	}
+	return refreshed.AccessToken, nil
+}
+
 // GetValidAccessToken returns a valid access token from the keyring, refreshing automatically if near expiry.
 func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) {
 	accessTok, err := m.store.Get(SecretTwitchAccessToken)
@@ -160,12 +173,17 @@ func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) 
 	if err == nil && expiryStr != "" {
 		if expUnix, parseErr := strconv.ParseInt(expiryStr, 10, 64); parseErr == nil {
 			expiryTime := time.Unix(expUnix, 0)
-			if time.Until(expiryTime) < 60*time.Second {
+			untilExpiry := time.Until(expiryTime)
+			if untilExpiry < 5*time.Minute {
 				refreshTok, rErr := m.store.Get(SecretTwitchRefreshToken)
 				if rErr == nil && refreshTok != "" {
 					if refreshed, refErr := m.RefreshToken(ctx, refreshTok); refErr == nil {
 						return refreshed.AccessToken, nil
+					} else if untilExpiry <= 0 {
+						return "", fmt.Errorf("twitch access token expired and refresh failed: %w", refErr)
 					}
+				} else if untilExpiry <= 0 {
+					return "", errors.New("twitch access token expired and no refresh token is available")
 				}
 			}
 		}
