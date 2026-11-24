@@ -96,9 +96,10 @@ type Config struct {
 	MaxPaidRequestsPerUser int `json:"max_paid_requests_per_user"`
 
 	// Backup Playlist
-	BackupPlaylistURL string `json:"backup_playlist_url"`
-	ShuffleBackup     bool   `json:"shuffle_backup"`
-	RequestsCutIn     bool   `json:"requests_cut_in"`
+	BackupPlaylistURL  string   `json:"backup_playlist_url"`
+	BackupPlaylistURLs []string `json:"backup_playlist_urls,omitempty"`
+	ShuffleBackup      bool     `json:"shuffle_backup"`
+	RequestsCutIn      bool     `json:"requests_cut_in"`
 
 	// Chat & Loyalty
 	LoyaltyCost        int    `json:"loyalty_cost"`
@@ -154,6 +155,7 @@ func DefaultConfig() *Config {
 		MaxFreeRequestsPerUser: 2,
 		MaxPaidRequestsPerUser: 10,
 		BackupPlaylistURL:      "",
+		BackupPlaylistURLs:     make([]string, 0),
 		ShuffleBackup:          true,
 		RequestsCutIn:          false,
 		LoyaltyCost:            5,
@@ -209,6 +211,104 @@ func (c *Config) MaxFreeDuration() time.Duration {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return time.Duration(c.MaxFreeDurationMinutes)*time.Minute + time.Duration(c.MaxFreeDurationSeconds)*time.Second
+}
+
+// AllBackupPlaylistURLs returns all configured backup playlist URLs (deduplicated),
+// combining BackupPlaylistURLs and legacy BackupPlaylistURL.
+func (c *Config) AllBackupPlaylistURLs() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(c.BackupPlaylistURLs)+1)
+	addIfNew := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if _, ok := seen[u]; ok {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	for _, u := range c.BackupPlaylistURLs {
+		addIfNew(u)
+	}
+	addIfNew(c.BackupPlaylistURL)
+	return out
+}
+
+// AddBackupPlaylistURL appends a backup playlist URL to the configured list if not already present.
+// Returns true if the URL was newly added.
+func (c *Config) AddBackupPlaylistURL(rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Ensure legacy BackupPlaylistURL is preserved in the slice before appending.
+	if legacy := strings.TrimSpace(c.BackupPlaylistURL); legacy != "" {
+		hasLegacy := false
+		for _, existing := range c.BackupPlaylistURLs {
+			if strings.TrimSpace(existing) == legacy {
+				hasLegacy = true
+				break
+			}
+		}
+		if !hasLegacy {
+			c.BackupPlaylistURLs = append(c.BackupPlaylistURLs, legacy)
+		}
+	}
+
+	for _, existing := range c.BackupPlaylistURLs {
+		if strings.TrimSpace(existing) == u {
+			if strings.TrimSpace(c.BackupPlaylistURL) == "" {
+				c.BackupPlaylistURL = u
+			}
+			return false
+		}
+	}
+
+	c.BackupPlaylistURLs = append(c.BackupPlaylistURLs, u)
+	c.BackupPlaylistURL = u
+	return true
+}
+
+// RemoveBackupPlaylistURL removes a backup playlist URL from the configured list.
+// Returns true if the URL was found and removed.
+func (c *Config) RemoveBackupPlaylistURL(rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	removed := false
+	filtered := make([]string, 0, len(c.BackupPlaylistURLs))
+	for _, existing := range c.BackupPlaylistURLs {
+		if strings.TrimSpace(existing) == u {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	c.BackupPlaylistURLs = filtered
+
+	if strings.TrimSpace(c.BackupPlaylistURL) == u {
+		removed = true
+		if len(c.BackupPlaylistURLs) > 0 {
+			c.BackupPlaylistURL = c.BackupPlaylistURLs[len(c.BackupPlaylistURLs)-1]
+		} else {
+			c.BackupPlaylistURL = ""
+		}
+	}
+	return removed
 }
 
 // ConfigDir returns the platform-specific directory where CrowdDJ stores configuration and cache.
@@ -371,6 +471,7 @@ func (c *Config) Clone() *Config {
 		MaxFreeRequestsPerUser: c.MaxFreeRequestsPerUser,
 		MaxPaidRequestsPerUser: c.MaxPaidRequestsPerUser,
 		BackupPlaylistURL:      c.BackupPlaylistURL,
+		BackupPlaylistURLs:     append([]string(nil), c.BackupPlaylistURLs...),
 		ShuffleBackup:          c.ShuffleBackup,
 		RequestsCutIn:          c.RequestsCutIn,
 		LoyaltyCost:            c.LoyaltyCost,

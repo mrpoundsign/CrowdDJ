@@ -93,14 +93,24 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 				Reply:   "No song is currently playing.",
 			}
 		}
-		requester := curr.Requester
-		if requester == "" || curr.IsBackup {
-			requester = "Backup Playlist"
+		var credit string
+		if curr.IsBackup {
+			if curr.DiscoveredBy != "" {
+				credit = fmt.Sprintf("Discovered by: @%s", strings.TrimPrefix(curr.DiscoveredBy, "@"))
+			} else {
+				credit = "Backup Playlist"
+			}
+		} else {
+			requester := curr.Requester
+			if requester == "" {
+				requester = "Backup Playlist"
+			}
+			credit = fmt.Sprintf("Requested by: @%s", strings.TrimPrefix(requester, "@"))
 		}
 		return CommandResult{
 			Handled: true,
 			Command: cmd,
-			Reply:   fmt.Sprintf("Now playing: %q by %s (Requested by: @%s) [%s]", curr.Title, curr.Artist, requester, curr.DurationString()),
+			Reply:   fmt.Sprintf("Now playing: %q by %s (%s) [%s]", curr.Title, curr.Artist, credit, curr.DurationString()),
 			Track:   curr,
 		}
 
@@ -113,10 +123,20 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 				Reply:   "The queue is empty.",
 			}
 		}
+		var credit string
+		if next.IsBackup {
+			if next.DiscoveredBy != "" {
+				credit = fmt.Sprintf("Discovered by: @%s", strings.TrimPrefix(next.DiscoveredBy, "@"))
+			} else {
+				credit = "Backup Playlist"
+			}
+		} else {
+			credit = fmt.Sprintf("Requested by: @%s", strings.TrimPrefix(next.Requester, "@"))
+		}
 		return CommandResult{
 			Handled: true,
 			Command: cmd,
-			Reply:   fmt.Sprintf("Next song: %q by %s (Requested by: @%s) [%s]", next.Title, next.Artist, next.Requester, next.DurationString()),
+			Reply:   fmt.Sprintf("Next song: %q by %s (%s) [%s]", next.Title, next.Artist, credit, next.DurationString()),
 			Track:   next,
 		}
 

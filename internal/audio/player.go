@@ -33,6 +33,8 @@ type StreamPlayer struct {
 	cursor       int
 	chimeBuf     []float32
 	chimeCursor  int
+	spectrumRing [SpectrumFFTSize]float32
+	spectrumPos  int
 	totalFrames  atomic.Int64
 	playedFrames atomic.Int64
 
@@ -161,6 +163,11 @@ func (p *StreamPlayer) onAudioCallback(pOutput, pInput []byte, frameCount uint32
 		for i := range outSamples {
 			outSamples[i] = 0
 		}
+		// Decay real-time spectrum ring to silence when paused or stopped.
+		for f := 0; f < numFrames; f++ {
+			p.spectrumRing[p.spectrumPos] = 0
+			p.spectrumPos = (p.spectrumPos + 1) & (SpectrumFFTSize - 1)
+		}
 	} else {
 		// Available stereo frames in p.buffer (Channels = 2)
 		availFrames := (len(p.buffer) - p.cursor) / Channels
@@ -173,6 +180,10 @@ func (p *StreamPlayer) onAudioCallback(pOutput, pInput []byte, frameCount uint32
 			left := p.buffer[p.cursor] * vol
 			right := p.buffer[p.cursor+1] * vol
 			p.cursor += 2
+
+			// Capture real-time mono mix for FFT spectrum analysis (zero-alloc).
+			p.spectrumRing[p.spectrumPos] = (left + right) * 0.5
+			p.spectrumPos = (p.spectrumPos + 1) & (SpectrumFFTSize - 1)
 
 			switch devChannels {
 			case 1:
@@ -192,6 +203,8 @@ func (p *StreamPlayer) onAudioCallback(pOutput, pInput []byte, frameCount uint32
 
 		// Pad underrun with silence
 		for f := framesToCopy; f < numFrames; f++ {
+			p.spectrumRing[p.spectrumPos] = 0
+			p.spectrumPos = (p.spectrumPos + 1) & (SpectrumFFTSize - 1)
 			base := f * devChannels
 			for c := 0; c < devChannels; c++ {
 				outSamples[base+c] = 0
@@ -304,9 +317,28 @@ func (p *StreamPlayer) Stop() {
 	p.bufMu.Lock()
 	p.buffer = p.buffer[:0]
 	p.cursor = 0
+	p.spectrumRing = [SpectrumFFTSize]float32{}
+	p.spectrumPos = 0
 	p.playedFrames.Store(0)
 	p.totalFrames.Store(0)
 	p.bufMu.Unlock()
+}
+
+// SpectrumBands computes real-time normalized FFT frequency bands [0.0..1.0]
+// from the live PCM audio samples currently being played.
+func (p *StreamPlayer) SpectrumBands() []float32 {
+	if !p.IsPlaying() {
+		return make([]float32, SpectrumBandCount)
+	}
+
+	var ordered [SpectrumFFTSize]float32
+	p.bufMu.Lock()
+	pos := p.spectrumPos
+	copy(ordered[:], p.spectrumRing[pos:])
+	copy(ordered[SpectrumFFTSize-pos:], p.spectrumRing[:pos])
+	p.bufMu.Unlock()
+
+	return ComputeSpectrumBands(ordered[:], SampleRate)
 }
 
 // Elapsed returns the duration of audio played so far.

@@ -334,3 +334,87 @@ func TestPlaylistDB_SafetyGuard(t *testing.T) {
 		t.Errorf("unexpected error: %v", err)
 	}
 }
+
+func TestPlaylistDB_DiscoveredByAndMultiPlaylistMerge(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	db, err := OpenPlaylistDB()
+	if err != nil {
+		t.Fatalf("failed to open playlist db: %v", err)
+	}
+	defer db.Close()
+
+	// 1. Add a newly discovered track from viewer @alice
+	if err := db.AddTrack(&Track{
+		ID:           "disc_1",
+		Title:        "Hidden Gem",
+		Artist:       "Indie Band",
+		DiscoveredBy: "@alice",
+	}); err != nil {
+		t.Fatalf("AddTrack failed: %v", err)
+	}
+
+	// 2. Re-adding the same active track with a different discoverer must NOT overwrite discovered_by
+	if err := db.AddTrack(&Track{
+		ID:           "disc_1",
+		Title:        "Hidden Gem",
+		Artist:       "Indie Band",
+		DiscoveredBy: "bob",
+	}); err != nil {
+		t.Fatalf("second AddTrack failed: %v", err)
+	}
+
+	// 3. Import playlist A (contains pl_a1 and disc_1 with empty DiscoveredBy)
+	addedA, _, err := db.ImportTracks([]*Track{
+		{ID: "pl_a1", Title: "Playlist A Song"},
+		{ID: "disc_1", Title: "Hidden Gem"},
+	}, false)
+	if err != nil {
+		t.Fatalf("ImportTracks playlist A failed: %v", err)
+	}
+	if addedA != 1 {
+		t.Errorf("expected 1 new track from playlist A, got %d", addedA)
+	}
+
+	// 4. Attempting to save pl_a1 (which already exists in backlog) with a discoverer must NOT set discovered_by
+	if err := db.AddTrack(&Track{
+		ID:           "pl_a1",
+		Title:        "Playlist A Song",
+		DiscoveredBy: "charlie",
+	}); err != nil {
+		t.Fatalf("AddTrack existing backlog song failed: %v", err)
+	}
+
+	// 5. Import playlist B with replace=false -> should merge, not replace playlist A
+	addedB, _, err := db.ImportTracks([]*Track{
+		{ID: "pl_b1", Title: "Playlist B Song"},
+	}, false)
+	if err != nil {
+		t.Fatalf("ImportTracks playlist B failed: %v", err)
+	}
+	if addedB != 1 {
+		t.Errorf("expected 1 new track from playlist B, got %d", addedB)
+	}
+
+	active, err := db.LoadActiveBackupTracks()
+	if err != nil {
+		t.Fatalf("LoadActiveBackupTracks failed: %v", err)
+	}
+	if len(active) != 3 {
+		t.Fatalf("expected 3 active tracks after merging playlists A & B, got %d", len(active))
+	}
+
+	byID := make(map[string]*Track)
+	for _, tr := range active {
+		byID[tr.ID] = tr
+	}
+	if byID["disc_1"].DiscoveredBy != "alice" {
+		t.Errorf("expected disc_1 DiscoveredBy 'alice', got %q", byID["disc_1"].DiscoveredBy)
+	}
+	if byID["pl_a1"].DiscoveredBy != "" {
+		t.Errorf("expected existing backlog song pl_a1 DiscoveredBy to stay empty, got %q", byID["pl_a1"].DiscoveredBy)
+	}
+	if byID["pl_b1"] == nil {
+		t.Errorf("expected pl_b1 to be present after merge")
+	}
+}

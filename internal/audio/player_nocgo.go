@@ -121,6 +121,11 @@ func (p *StreamPlayer) PlayTestChime() error {
 	return nil
 }
 
+// SpectrumBands returns zeroed spectrum bands when CGO playback is disabled.
+func (p *StreamPlayer) SpectrumBands() []float32 {
+	return make([]float32, SpectrumBandCount)
+}
+
 func (p *StreamPlayer) Close() error {
 	p.Stop()
 	return nil

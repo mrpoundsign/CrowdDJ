@@ -143,6 +143,37 @@ func (s *Server) ClientCount() int {
 	return wsCount + sseCount
 }
 
+// WSClientCount returns the number of connected WebSocket clients.
+func (s *Server) WSClientCount() int {
+	s.wsClientsMu.Lock()
+	defer s.wsClientsMu.Unlock()
+	return len(s.wsClients)
+}
+
+// BroadcastSpectrum sends real-time normalized FFT frequency bands to WebSocket clients only.
+func (s *Server) BroadcastSpectrum(bands []float32) {
+	s.wsClientsMu.Lock()
+	if len(s.wsClients) == 0 {
+		s.wsClientsMu.Unlock()
+		return
+	}
+	wsList := make([]*wsClient, 0, len(s.wsClients))
+	for cl := range s.wsClients {
+		wsList = append(wsList, cl)
+	}
+	s.wsClientsMu.Unlock()
+
+	msg := map[string]interface{}{
+		"type":  "spectrum",
+		"bands": bands,
+	}
+	for _, cl := range wsList {
+		go func(c *wsClient) {
+			_ = c.sendJSON(msg)
+		}(cl)
+	}
+}
+
 // Snapshot returns the current StateSnapshot from the controller or an empty default.
 func (s *Server) Snapshot() StateSnapshot {
 	s.mu.RLock()

@@ -40,12 +40,13 @@ type SettingsTabView struct {
 	maxPaidPerUserEnt *ScrollFriendlyEntry
 
 	// Backup Playlist
-	backupUrlEntry   *ScrollFriendlyEntry
-	backupLoadBtn    *widget.Button
-	backupReloadBtn  *widget.Button
-	backupStatusLbl  *widget.Label
-	backupShuffleChk *widget.Check
-	requestsCutInChk *widget.Check
+	backupUrlEntry     *ScrollFriendlyEntry
+	backupLoadBtn      *widget.Button
+	backupReloadBtn    *widget.Button
+	backupStatusLbl    *widget.Label
+	backupPlaylistsBox *fyne.Container
+	backupShuffleChk   *widget.Check
+	requestsCutInChk   *widget.Check
 
 	// Chat & Loyalty
 	loyaltyCostEntry *ScrollFriendlyEntry
@@ -173,16 +174,21 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	// 3. Backup Playlist
 	v.backupUrlEntry = NewScrollEntry()
 	v.backupUrlEntry.SetPlaceHolder("https://music.youtube.com/playlist?list=... or https://www.youtube.com/playlist?list=...")
-	v.backupUrlEntry.SetText(v.cfg.BackupPlaylistURL)
+	v.backupUrlEntry.OnSubmitted = func(_ string) {
+		v.loadBackupPlaylist()
+	}
 
 	v.backupStatusLbl = widget.NewLabel("")
 
-	v.backupLoadBtn = widget.NewButtonWithIcon("Import / Merge Playlist", theme.DownloadIcon(), func() {
+	v.backupLoadBtn = widget.NewButtonWithIcon("Add Playlist to Backlog", theme.ContentAddIcon(), func() {
 		v.loadBackupPlaylist()
 	})
-	v.backupReloadBtn = widget.NewButtonWithIcon("Reload", theme.ViewRefreshIcon(), func() {
+	v.backupReloadBtn = widget.NewButtonWithIcon("Sync All", theme.ViewRefreshIcon(), func() {
 		v.reloadBackupPlaylist()
 	})
+
+	v.backupPlaylistsBox = container.NewVBox()
+	v.refreshBackupPlaylistsBox()
 
 	v.backupShuffleChk = widget.NewCheck("Shuffle (Pick backup songs in random order)", func(b bool) {
 		v.cfg.ShuffleBackup = b
@@ -197,9 +203,12 @@ func (v *SettingsTabView) Build() fyne.CanvasObject {
 	v.requestsCutInChk.SetChecked(v.cfg.RequestsCutIn)
 
 	backupBox := container.NewVBox(
-		widget.NewLabel("YouTube playlist link:"),
+		widget.NewLabel("Add a YouTube playlist (tracks are appended to your backlog database):"),
 		v.backupUrlEntry,
 		container.NewHBox(v.backupLoadBtn, v.backupReloadBtn, v.backupStatusLbl),
+		widget.NewLabelWithStyle("Added Playlists", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		v.backupPlaylistsBox,
+		widget.NewSeparator(),
 		v.backupShuffleChk,
 		v.requestsCutInChk,
 	)
@@ -550,6 +559,37 @@ func (v *SettingsTabView) refreshBannedUsersBox() {
 	v.bannedUsersBox.Refresh()
 }
 
+func (v *SettingsTabView) refreshBackupPlaylistsBox() {
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+	v.refreshBackupPlaylistsBoxLocked()
+}
+
+func (v *SettingsTabView) refreshBackupPlaylistsBoxLocked() {
+	if v.backupPlaylistsBox == nil {
+		return
+	}
+	v.backupPlaylistsBox.Objects = nil
+	urls := v.cfg.AllBackupPlaylistURLs()
+	if len(urls) == 0 {
+		v.backupPlaylistsBox.Add(widget.NewLabelWithStyle("No playlists added yet.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}))
+	} else {
+		for _, item := range urls {
+			plURL := item
+			lbl := widget.NewLabel(plURL)
+			lbl.Truncation = fyne.TextTruncateEllipsis
+			delBtn := NewTooltipIconButton(theme.DeleteIcon(), "Remove playlist from sync list", func() {
+				v.cfg.RemoveBackupPlaylistURL(plURL)
+				v.refreshBackupPlaylistsBox()
+				v.autoSave()
+			})
+			row := container.NewBorder(nil, nil, nil, delBtn, lbl)
+			v.backupPlaylistsBox.Add(row)
+		}
+	}
+	v.backupPlaylistsBox.Refresh()
+}
+
 func (v *SettingsTabView) loadBackupPlaylist() {
 	url := strings.TrimSpace(v.backupUrlEntry.Text)
 	if url == "" {
@@ -561,7 +601,7 @@ func (v *SettingsTabView) loadBackupPlaylist() {
 	if v.backupReloadBtn != nil {
 		v.backupReloadBtn.Disable()
 	}
-	v.backupStatusLbl.SetText("Loading playlist...")
+	v.backupStatusLbl.SetText("Adding playlist to backlog...")
 
 	if v.onReloadBackup != nil {
 		v.onReloadBackup(url, func(count int, err error) {
@@ -571,11 +611,13 @@ func (v *SettingsTabView) loadBackupPlaylist() {
 					v.backupReloadBtn.Enable()
 				}
 				if err != nil {
-					v.backupStatusLbl.SetText(fmt.Sprintf("Failed to load playlist: %v", err))
+					v.backupStatusLbl.SetText(fmt.Sprintf("Failed to add playlist: %v", err))
 					dialog.ShowError(err, v.window)
 					return
 				}
-				v.backupStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d songs into Backup Playlist.", count))
+				v.backupUrlEntry.SetText("")
+				v.refreshBackupPlaylistsBox()
+				v.backupStatusLbl.SetText(fmt.Sprintf("✓ Playlist merged (%d total songs in Backup Playlist).", count))
 				if v.onSave != nil {
 					v.onSave()
 				}
@@ -584,7 +626,7 @@ func (v *SettingsTabView) loadBackupPlaylist() {
 		return
 	}
 
-	v.cfg.BackupPlaylistURL = url
+	v.cfg.AddBackupPlaylistURL(url)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -605,9 +647,12 @@ func (v *SettingsTabView) loadBackupPlaylist() {
 				store := media.NewUnplayableStore()
 				store.RecordBatch(bad)
 			}
-			v.queueMgr.SetBackupPlaylist(playable, v.cfg.ShuffleBackup)
-			_ = media.SaveBackupPlaylistCache(playable)
-			v.backupStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d songs into Backup Playlist.", len(playable)))
+			merged := mergeBackupTrackSlices(v.queueMgr.Snapshot().BackupQueue, playable)
+			v.queueMgr.SetBackupPlaylist(merged, v.cfg.ShuffleBackup)
+			_ = media.SaveBackupPlaylistCache(merged)
+			v.backupUrlEntry.SetText("")
+			v.refreshBackupPlaylistsBox()
+			v.backupStatusLbl.SetText(fmt.Sprintf("✓ Playlist merged (%d total songs in Backup Playlist).", len(merged)))
 			_ = v.cfg.Save()
 			if v.onSave != nil {
 				v.onSave()
@@ -623,7 +668,7 @@ func (v *SettingsTabView) reloadBackupPlaylist() {
 		if v.backupReloadBtn != nil {
 			v.backupReloadBtn.Disable()
 		}
-		v.backupStatusLbl.SetText("Reloading playlist...")
+		v.backupStatusLbl.SetText("Syncing playlists...")
 		v.onReloadBackup(url, func(count int, err error) {
 			fyne.Do(func() {
 				v.backupLoadBtn.Enable()
@@ -631,11 +676,15 @@ func (v *SettingsTabView) reloadBackupPlaylist() {
 					v.backupReloadBtn.Enable()
 				}
 				if err != nil {
-					v.backupStatusLbl.SetText(fmt.Sprintf("Failed to reload playlist: %v", err))
+					v.backupStatusLbl.SetText(fmt.Sprintf("Failed to sync playlists: %v", err))
 					dialog.ShowError(err, v.window)
 					return
 				}
-				v.backupStatusLbl.SetText(fmt.Sprintf("✓ Reloaded %d songs into Backup Playlist.", count))
+				if url != "" {
+					v.backupUrlEntry.SetText("")
+				}
+				v.refreshBackupPlaylistsBox()
+				v.backupStatusLbl.SetText(fmt.Sprintf("✓ Synced (%d total songs in Backup Playlist).", count))
 				if v.onSave != nil {
 					v.onSave()
 				}
@@ -696,7 +745,9 @@ func (v *SettingsTabView) applyEntriesToConfig() {
 		v.cfg.StreamLocation = strings.TrimSpace(v.streamLocEntry.Text)
 	}
 	if v.backupUrlEntry != nil {
-		v.cfg.BackupPlaylistURL = strings.TrimSpace(v.backupUrlEntry.Text)
+		if pendingURL := strings.TrimSpace(v.backupUrlEntry.Text); pendingURL != "" {
+			v.cfg.AddBackupPlaylistURL(pendingURL)
+		}
 	}
 }
 
@@ -716,5 +767,6 @@ func (v *SettingsTabView) Refresh() {
 	if v.acceptingCheck != nil {
 		v.acceptingCheck.SetChecked(v.cfg.AcceptingRequests)
 	}
+	v.refreshBackupPlaylistsBoxLocked()
 	v.refreshBlacklistBoxLocked()
 }

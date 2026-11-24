@@ -452,26 +452,71 @@ func (mw *MainWindow) initBackupPlaylist() {
 		cached, err := media.LoadBackupPlaylistCache()
 		if err == nil && len(cached) > 0 {
 			mw.applyBackupTracks(cached, false)
+			loaded = true
 		}
 	}
 
-	playlistURL := strings.TrimSpace(mw.cfg.BackupPlaylistURL)
-	if playlistURL == "" {
+	playlistURLs := mw.cfg.AllBackupPlaylistURLs()
+	if len(playlistURLs) == 0 {
 		return
 	}
 
-	// 2. Fetch fresh tracks from YouTube in background to stay in sync
+	// 2. Fetch fresh tracks from all configured YouTube playlists in background and merge into DB
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-
-		tracks, fetchErr := mw.resolver.FetchPlaylist(ctx, playlistURL)
-		if fetchErr == nil && len(tracks) > 0 {
+		var fetched []*media.Track
+		for _, plURL := range playlistURLs {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			tracks, fetchErr := mw.resolver.FetchPlaylist(ctx, plURL)
+			cancel()
+			if fetchErr == nil && len(tracks) > 0 {
+				fetched = append(fetched, tracks...)
+			}
+		}
+		if len(fetched) > 0 {
 			fyne.Do(func() {
-				playable, bad := media.PartitionPlaylistTracks(tracks)
+				playable, bad := media.PartitionPlaylistTracks(fetched)
 				if len(bad) > 0 && mw.unplayableStore != nil {
 					mw.unplayableStore.RecordBatch(bad)
 				}
+				if loaded {
+					// Already loaded and shuffled on startup: merge any new tracks without re-shuffling.
+					var candidates []*media.Track
+					if mw.playlistDB != nil {
+						added, _, _ := mw.playlistDB.ImportTracks(playable, false)
+						if added == 0 {
+							return
+						}
+						if dbActive, err := mw.playlistDB.LoadActiveBackupTracks(); err == nil {
+							candidates = dbActive
+							_ = media.SaveBackupPlaylistCache(dbActive)
+						}
+					} else {
+						candidates = playable
+					}
+					appended := 0
+					for _, t := range candidates {
+						if t == nil || (mw.cfg != nil && mw.cfg.IsVideoBlacklisted(t.ID, t.WebpageURL)) {
+							continue
+						}
+						if !mw.queueMgr.HasBackupTrack(t.ID) {
+							cp := *t
+							mw.queueMgr.AddBackupTrack(&cp)
+							appended++
+						}
+					}
+					if appended > 0 {
+						if mw.playlistDB == nil {
+							_ = media.SaveBackupPlaylistCache(mw.queueMgr.Snapshot().BackupQueue)
+						}
+						mw.updateTransportUI()
+						mw.refreshViews()
+						if mw.wsServer != nil {
+							mw.wsServer.BroadcastState()
+						}
+					}
+					return
+				}
+
 				active := playable
 				if mw.playlistDB != nil {
 					_, _, _ = mw.playlistDB.ImportTracks(playable, false)
@@ -479,6 +524,8 @@ func (mw *MainWindow) initBackupPlaylist() {
 					if err == nil {
 						active = dbActive
 					}
+				} else {
+					active = mergeBackupTrackSlices(mw.queueMgr.Snapshot().BackupQueue, playable)
 				}
 				mw.applyBackupTracks(active, true)
 			})
@@ -486,17 +533,57 @@ func (mw *MainWindow) initBackupPlaylist() {
 	}()
 }
 
-// ReloadBackupPlaylist refreshes the backup playlist from URL or cache.
+// mergeBackupTrackSlices appends tracks from incoming that do not already exist in existing.
+func mergeBackupTrackSlices(existing, incoming []*media.Track) []*media.Track {
+	seen := make(map[string]struct{}, len(existing))
+	out := make([]*media.Track, 0, len(existing)+len(incoming))
+	for _, t := range existing {
+		if t == nil {
+			continue
+		}
+		if t.ID != "" {
+			seen[t.ID] = struct{}{}
+		}
+		if t.WebpageURL != "" {
+			seen[t.WebpageURL] = struct{}{}
+		}
+		out = append(out, t)
+	}
+	for _, t := range incoming {
+		if t == nil {
+			continue
+		}
+		if t.ID != "" {
+			if _, ok := seen[t.ID]; ok {
+				continue
+			}
+			seen[t.ID] = struct{}{}
+		}
+		if t.WebpageURL != "" {
+			if _, ok := seen[t.WebpageURL]; ok {
+				continue
+			}
+			seen[t.WebpageURL] = struct{}{}
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// ReloadBackupPlaylist adds/merges a playlist URL (or syncs all configured playlist URLs when overrideURL is empty)
+// into the persistent backup playlist DB without replacing existing tracks.
 func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count int, err error)) {
 	url := strings.TrimSpace(overrideURL)
-	if url == "" {
-		url = strings.TrimSpace(mw.cfg.BackupPlaylistURL)
-	}
-	if overrideURL != "" && url != mw.cfg.BackupPlaylistURL {
-		mw.cfg.BackupPlaylistURL = url
+	var targetURLs []string
+	if url != "" {
+		mw.cfg.AddBackupPlaylistURL(url)
 		_ = mw.cfg.Save()
+		targetURLs = []string{url}
+	} else {
+		targetURLs = mw.cfg.AllBackupPlaylistURLs()
 	}
-	if url == "" {
+
+	if len(targetURLs) == 0 {
 		var active []*media.Track
 		if mw.playlistDB != nil {
 			dbTracks, err := mw.playlistDB.LoadActiveBackupTracks()
@@ -524,18 +611,29 @@ func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-
-		tracks, err := mw.resolver.FetchPlaylist(ctx, url)
-		fyne.Do(func() {
+		var allTracks []*media.Track
+		var lastErr error
+		anySuccess := false
+		for _, plURL := range targetURLs {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			tracks, err := mw.resolver.FetchPlaylist(ctx, plURL)
+			cancel()
 			if err != nil {
+				lastErr = err
+				continue
+			}
+			anySuccess = true
+			allTracks = append(allTracks, tracks...)
+		}
+
+		fyne.Do(func() {
+			if !anySuccess && lastErr != nil {
 				if onDone != nil {
-					onDone(0, err)
+					onDone(0, lastErr)
 				}
 				return
 			}
-			playable, bad := media.PartitionPlaylistTracks(tracks)
+			playable, bad := media.PartitionPlaylistTracks(allTracks)
 			if len(bad) > 0 && mw.unplayableStore != nil {
 				mw.unplayableStore.RecordBatch(bad)
 			}
@@ -546,8 +644,13 @@ func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count
 				if dbErr == nil {
 					active = dbActive
 				}
+			} else {
+				active = mergeBackupTrackSlices(mw.queueMgr.Snapshot().BackupQueue, playable)
 			}
 			count := mw.applyBackupTracks(active, true)
+			if mw.settingsView != nil {
+				mw.settingsView.Refresh()
+			}
 			if onDone != nil {
 				onDone(count, nil)
 			}
@@ -632,11 +735,20 @@ func (mw *MainWindow) updateTransportUI() {
 	}
 
 	mw.nowTitleLbl.SetText(curr.Title)
-	requester := curr.Requester
-	if requester == "" || curr.IsBackup {
-		requester = "Backup Playlist"
+	var subText string
+	if curr.IsBackup {
+		if curr.DiscoveredBy != "" {
+			subText = fmt.Sprintf("%s • Discovered by @%s", curr.Artist, strings.TrimPrefix(curr.DiscoveredBy, "@"))
+		} else {
+			subText = fmt.Sprintf("%s • Backup Playlist", curr.Artist)
+		}
+	} else {
+		requester := curr.Requester
+		if requester == "" {
+			requester = "Backup Playlist"
+		}
+		subText = fmt.Sprintf("%s • Requested by @%s", curr.Artist, strings.TrimPrefix(requester, "@"))
 	}
-	subText := fmt.Sprintf("%s • Requested by @%s", curr.Artist, requester)
 	if mw.isPaused() {
 		subText += " (Paused)"
 	}
@@ -928,6 +1040,33 @@ func (mw *MainWindow) startTicker() {
 			}
 		}
 	}()
+
+	// Dedicated 25 fps real-time FFT spectrum broadcaster for connected WebSocket overlays.
+	go func() {
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		wasPlaying := false
+		for {
+			select {
+			case <-mw.tickerDone:
+				return
+			case <-ticker.C:
+				if mw.wsServer == nil || mw.player == nil || mw.wsServer.WSClientCount() == 0 {
+					wasPlaying = false
+					continue
+				}
+				playing := mw.player.IsPlaying()
+				if playing {
+					mw.wsServer.BroadcastSpectrum(mw.player.SpectrumBands())
+					wasPlaying = true
+				} else if wasPlaying {
+					// Send one zeroed frame so overlay bars settle cleanly on pause/stop.
+					mw.wsServer.BroadcastSpectrum(make([]float32, audio.SpectrumBandCount))
+					wasPlaying = false
+				}
+			}
+		}
+	}()
 }
 
 // Close shuts down background tickers and resources.
@@ -952,23 +1091,32 @@ func (mw *MainWindow) Close() {
 }
 
 // SaveTrackToBackup adds a track to the persistent SQLite backup playlist and active queue.
+// If the track does not already exist in the backup playlist, the original viewer requester is
+// preserved as DiscoveredBy so they receive credit whenever it plays from the backlog.
 func (mw *MainWindow) SaveTrackToBackup(track *media.Track) error {
 	if track == nil {
 		return nil
 	}
-	cp := *track
-	cp.IsBackup = true
-	if cp.Requester == "" {
-		cp.Requester = "Backup Playlist"
+	if mw.queueMgr.HasBackupTrack(track.ID) {
+		return nil
 	}
+
+	cp := *track
+	if cp.DiscoveredBy == "" && !track.IsBackup {
+		req := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(track.Requester), "@"))
+		if req != "" && !strings.EqualFold(req, "Backup Playlist") {
+			cp.DiscoveredBy = req
+		}
+	}
+	cp.IsBackup = true
+	cp.Requester = "Backup Playlist"
+
 	if mw.playlistDB != nil {
 		if err := mw.playlistDB.AddTrack(&cp); err != nil {
 			return err
 		}
 	}
-	if !mw.queueMgr.HasBackupTrack(cp.ID) {
-		mw.queueMgr.AddBackupTrack(&cp)
-	}
+	mw.queueMgr.AddBackupTrack(&cp)
 	mw.updateTransportUI()
 	mw.refreshViews()
 	if mw.wsServer != nil {

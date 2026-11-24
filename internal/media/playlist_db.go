@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS backup_tracks (
     stream_url TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'youtube',
     requester TEXT NOT NULL DEFAULT 'Backup Playlist',
+    discovered_by TEXT NOT NULL DEFAULT '',
     added_at INTEGER NOT NULL DEFAULT 0,
     sort_order INTEGER NOT NULL DEFAULT 0,
     removed INTEGER NOT NULL DEFAULT 0
@@ -87,9 +88,58 @@ CREATE TABLE IF NOT EXISTS backup_tracks (
 		return nil, fmt.Errorf("create backup_tracks table: %w", err)
 	}
 
+	if err := ensureBackupTracksColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate backup_tracks schema: %w", err)
+	}
+
 	p := &PlaylistDB{db: db}
 	_, _ = p.MigrateFromJSONIfEmpty()
 	return p, nil
+}
+
+// ensureBackupTracksColumns adds newer schema columns to existing SQLite databases.
+func ensureBackupTracksColumns(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(backup_tracks)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	hasDiscoveredBy := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, "discovered_by") {
+			hasDiscoveredBy = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasDiscoveredBy {
+		if _, err := db.Exec("ALTER TABLE backup_tracks ADD COLUMN discovered_by TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanDiscoveredBy(name string) string {
+	cleaned := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(name), "@"))
+	if strings.EqualFold(cleaned, "Backup Playlist") {
+		return ""
+	}
+	return cleaned
 }
 
 // Close closes the underlying SQLite database connection.
@@ -132,8 +182,8 @@ func (p *PlaylistDB) MigrateFromJSONIfEmpty() (int, error) {
 	stmt, err := tx.Prepare(`
 INSERT OR REPLACE INTO backup_tracks (
     id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url,
-    source, requester, added_at, sort_order, removed
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`)
+    source, requester, discovered_by, added_at, sort_order, removed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`)
 	if err != nil {
 		return 0, fmt.Errorf("prepare insert track: %w", err)
 	}
@@ -163,6 +213,7 @@ INSERT OR REPLACE INTO backup_tracks (
 		if requester == "" {
 			requester = "Backup Playlist"
 		}
+		discoveredBy := cleanDiscoveredBy(t.DiscoveredBy)
 		addedAt := t.AddedAt.UnixNano()
 		if addedAt <= 0 {
 			addedAt = time.Now().UnixNano()
@@ -180,6 +231,7 @@ INSERT OR REPLACE INTO backup_tracks (
 			t.StreamURL,
 			source,
 			requester,
+			discoveredBy,
 			addedAt,
 			sortOrder,
 		)
@@ -200,7 +252,7 @@ func (p *PlaylistDB) LoadActiveBackupTracks() ([]*Track, error) {
 	defer p.mu.Unlock()
 
 	rows, err := p.db.Query(`
-		SELECT id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url, requester, added_at
+		SELECT id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url, requester, discovered_by, added_at
 		FROM backup_tracks
 		WHERE removed = 0
 		ORDER BY sort_order ASC, added_at ASC
@@ -213,10 +265,10 @@ func (p *PlaylistDB) LoadActiveBackupTracks() ([]*Track, error) {
 	var tracks []*Track
 	for rows.Next() {
 		var (
-			id, title, artist, thumb, webpage, stream, req string
-			durationNs, addedAtNs                          int64
+			id, title, artist, thumb, webpage, stream, req, discoveredBy string
+			durationNs, addedAtNs                                        int64
 		)
-		if err := rows.Scan(&id, &title, &artist, &durationNs, &thumb, &webpage, &stream, &req, &addedAtNs); err != nil {
+		if err := rows.Scan(&id, &title, &artist, &durationNs, &thumb, &webpage, &stream, &req, &discoveredBy, &addedAtNs); err != nil {
 			return nil, fmt.Errorf("scan backup track: %w", err)
 		}
 		var addedAt time.Time
@@ -232,6 +284,7 @@ func (p *PlaylistDB) LoadActiveBackupTracks() ([]*Track, error) {
 			WebpageURL:   webpage,
 			StreamURL:    stream,
 			Requester:    req,
+			DiscoveredBy: discoveredBy,
 			IsBackup:     true,
 			AddedAt:      addedAt,
 		})
@@ -279,6 +332,7 @@ func (p *PlaylistDB) AddTrack(track *Track) error {
 	if requester == "" {
 		requester = "Backup Playlist"
 	}
+	discoveredBy := cleanDiscoveredBy(track.DiscoveredBy)
 	addedAt := track.AddedAt.UnixNano()
 	if addedAt <= 0 {
 		addedAt = time.Now().UnixNano()
@@ -287,8 +341,8 @@ func (p *PlaylistDB) AddTrack(track *Track) error {
 	query := `
 INSERT INTO backup_tracks (
     id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url,
-    source, requester, added_at, sort_order, removed
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    source, requester, discovered_by, added_at, sort_order, removed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 ON CONFLICT(id) DO UPDATE SET
     title = excluded.title,
     artist = excluded.artist,
@@ -297,6 +351,7 @@ ON CONFLICT(id) DO UPDATE SET
     webpage_url = excluded.webpage_url,
     stream_url = excluded.stream_url,
     source = excluded.source,
+    discovered_by = CASE WHEN backup_tracks.removed = 1 THEN excluded.discovered_by ELSE backup_tracks.discovered_by END,
     removed = 0`
 
 	_, err := p.db.Exec(query,
@@ -309,6 +364,7 @@ ON CONFLICT(id) DO UPDATE SET
 		track.StreamURL,
 		source,
 		requester,
+		discoveredBy,
 		addedAt,
 		nextOrder,
 	)
@@ -370,8 +426,8 @@ func (p *PlaylistDB) ImportTracks(tracks []*Track, replace bool) (int, int, erro
 	stmt, err := tx.Prepare(`
 INSERT INTO backup_tracks (
     id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url,
-    source, requester, added_at, sort_order, removed
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`)
+    source, requester, discovered_by, added_at, sort_order, removed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("prepare insert track: %w", err)
 	}
@@ -417,6 +473,7 @@ INSERT INTO backup_tracks (
 		if requester == "" {
 			requester = "Backup Playlist"
 		}
+		discoveredBy := cleanDiscoveredBy(t.DiscoveredBy)
 		addedAt := t.AddedAt.UnixNano()
 		if addedAt <= 0 {
 			addedAt = time.Now().UnixNano()
@@ -434,6 +491,7 @@ INSERT INTO backup_tracks (
 			t.StreamURL,
 			source,
 			requester,
+			discoveredBy,
 			addedAt,
 			sortOrder,
 		)

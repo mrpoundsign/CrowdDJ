@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -761,5 +762,270 @@ func TestHandleTrackFailureSkipsUnplayableFor403AndMidStream(t *testing.T) {
 	}
 	if !mw.queueMgr.HasBackupTrack(track.ID) {
 		t.Errorf("expected track to remain in backup playlist after mid-stream interruption")
+	}
+}
+
+type multiPlaylistMockResolver struct {
+	*media.MockResolver
+	playlists map[string][]*media.Track
+}
+
+func (m *multiPlaylistMockResolver) FetchPlaylist(_ context.Context, playlistURL string) ([]*media.Track, error) {
+	if list, ok := m.playlists[playlistURL]; ok {
+		out := make([]*media.Track, 0, len(list))
+		for _, t := range list {
+			cp := *t
+			out = append(out, &cp)
+		}
+		return out, nil
+	}
+	return nil, errors.New("playlist not found")
+}
+
+func TestSaveTrackToBackup_DiscoveredByAndMultiplePlaylists(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = false
+	res := &multiPlaylistMockResolver{
+		MockResolver: media.NewMockResolver(),
+		playlists: map[string][]*media.Track{
+			"https://youtube.com/playlist?list=PL1": {
+				{ID: "pl1_a", Title: "Playlist One Song", Artist: "Artist 1", Duration: 120 * time.Second},
+			},
+			"https://youtube.com/playlist?list=PL2": {
+				{ID: "pl2_a", Title: "Playlist Two Song", Artist: "Artist 2", Duration: 150 * time.Second},
+			},
+		},
+	}
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp: %v", err)
+	}
+	defer mw.Close()
+
+	// 1. Viewer @alice requests a track not in the backlog; streamer saves it to backup.
+	viewerReq := &media.Track{
+		ID:        "vid_alice",
+		Title:     "Cool Viewer Track",
+		Artist:    "Synth Artist",
+		Duration:  180 * time.Second,
+		Requester: "alice",
+		IsBackup:  false,
+	}
+	if err := mw.SaveTrackToBackup(viewerReq); err != nil {
+		t.Fatalf("SaveTrackToBackup failed: %v", err)
+	}
+
+	// 2. Another viewer @bob requests the same song; saving again must NOT overwrite DiscoveredBy.
+	viewerReqBob := &media.Track{
+		ID:        "vid_alice",
+		Title:     "Cool Viewer Track",
+		Artist:    "Synth Artist",
+		Duration:  180 * time.Second,
+		Requester: "bob",
+		IsBackup:  false,
+	}
+	if err := mw.SaveTrackToBackup(viewerReqBob); err != nil {
+		t.Fatalf("second SaveTrackToBackup failed: %v", err)
+	}
+
+	// 3. Add playlist 1, then add playlist 2 — both must merge into the backlog DB without replacing.
+	reloadAndWait := func(plURL string) int {
+		t.Helper()
+		doneCh := make(chan int, 1)
+		mw.ReloadBackupPlaylist(plURL, func(count int, err error) {
+			if err != nil {
+				t.Errorf("ReloadBackupPlaylist(%q) error: %v", plURL, err)
+			}
+			doneCh <- count
+		})
+		select {
+		case c := <-doneCh:
+			return c
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for ReloadBackupPlaylist(%q)", plURL)
+			return 0
+		}
+	}
+
+	if c := reloadAndWait("https://youtube.com/playlist?list=PL1"); c != 2 {
+		t.Fatalf("expected 2 tracks after adding PL1 (vid_alice + pl1_a), got %d", c)
+	}
+	if c := reloadAndWait("https://youtube.com/playlist?list=PL2"); c != 3 {
+		t.Fatalf("expected 3 tracks after adding PL2 (vid_alice + pl1_a + pl2_a), got %d", c)
+	}
+
+	if urls := cfg.AllBackupPlaylistURLs(); len(urls) != 2 {
+		t.Errorf("expected 2 stored playlist URLs, got %v", urls)
+	}
+
+	// 4. Verify DiscoveredBy persisted in SQLite and displays in transport UI when playing from backup.
+	dbTracks, err := mw.playlistDB.LoadActiveBackupTracks()
+	if err != nil {
+		t.Fatalf("LoadActiveBackupTracks failed: %v", err)
+	}
+	var aliceBackup *media.Track
+	for _, tr := range dbTracks {
+		if tr.ID == "vid_alice" {
+			aliceBackup = tr
+		}
+	}
+	if aliceBackup == nil {
+		t.Fatalf("expected vid_alice in playlistDB")
+	}
+	if aliceBackup.DiscoveredBy != "alice" {
+		t.Errorf("expected DiscoveredBy 'alice', got %q", aliceBackup.DiscoveredBy)
+	}
+
+	mw.queueMgr.SetCurrentTrack(aliceBackup)
+	mw.updateTransportUI()
+	if !strings.Contains(mw.nowSubLbl.Text, "Discovered by @alice") {
+		t.Errorf("expected transport subtitle to contain 'Discovered by @alice', got %q", mw.nowSubLbl.Text)
+	}
+}
+
+func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	// Seed SQLite DB with 10 tracks before startup
+	db, err := media.OpenPlaylistDB()
+	if err != nil {
+		t.Fatalf("OpenPlaylistDB: %v", err)
+	}
+	existing := make([]*media.Track, 0, 10)
+	for i := 0; i < 10; i++ {
+		tr := &media.Track{
+			ID:       fmt.Sprintf("track_%02d", i),
+			Title:    fmt.Sprintf("Track %02d", i),
+			Artist:   "Artist",
+			Duration: 120 * time.Second,
+		}
+		if err := db.AddTrack(tr); err != nil {
+			t.Fatalf("AddTrack: %v", err)
+		}
+		existing = append(existing, tr)
+	}
+	_ = db.Close()
+
+	// Background sync returns the same 10 tracks + 1 new track after a brief delay
+	syncDone := make(chan struct{})
+	remoteTracks := append([]*media.Track(nil), existing...)
+	remoteTracks = append(remoteTracks, &media.Track{
+		ID:       "track_new",
+		Title:    "Brand New Track",
+		Artist:   "New Artist",
+		Duration: 150 * time.Second,
+	})
+
+	plURL := "https://youtube.com/playlist?list=PLSYNC"
+	res := &delayedPlaylistResolver{
+		MockResolver: media.NewMockResolver(),
+		tracks:       remoteTracks,
+		delay:        40 * time.Millisecond,
+		done:         syncDone,
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = true
+	cfg.AddBackupPlaylistURL(plURL)
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp: %v", err)
+	}
+	defer mw.Close()
+
+	// Capture initial shuffled order immediately after synchronous load
+	initialSnap := mw.queueMgr.Snapshot()
+	if len(initialSnap.BackupQueue) != 10 {
+		t.Fatalf("expected 10 initial backup tracks, got %d", len(initialSnap.BackupQueue))
+	}
+	initialOrder := make([]string, len(initialSnap.BackupQueue))
+	for i, tr := range initialSnap.BackupQueue {
+		initialOrder[i] = tr.ID
+	}
+
+	// Wait for background sync to finish and apply
+	select {
+	case <-syncDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for background playlist sync")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mw.queueMgr.Snapshot().TotalBackupCount == 11 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	afterSnap := mw.queueMgr.Snapshot()
+	if len(afterSnap.BackupQueue) != 11 {
+		t.Fatalf("expected 11 backup tracks after sync, got %d", len(afterSnap.BackupQueue))
+	}
+
+	// Verify the first 10 tracks kept their exact initial shuffled order (no second shuffle!)
+	for i := 0; i < 10; i++ {
+		if afterSnap.BackupQueue[i].ID != initialOrder[i] {
+			t.Fatalf("backup track order changed at index %d: before=%q after=%q (playlist was re-shuffled!)",
+				i, initialOrder[i], afterSnap.BackupQueue[i].ID)
+		}
+	}
+	if afterSnap.BackupQueue[10].ID != "track_new" {
+		t.Errorf("expected newly synced track at index 10, got %q", afterSnap.BackupQueue[10].ID)
+	}
+}
+
+type delayedPlaylistResolver struct {
+	*media.MockResolver
+	tracks []*media.Track
+	delay  time.Duration
+	done   chan struct{}
+}
+
+func (d *delayedPlaylistResolver) FetchPlaylist(_ context.Context, _ string) ([]*media.Track, error) {
+	time.Sleep(d.delay)
+	defer close(d.done)
+	out := make([]*media.Track, 0, len(d.tracks))
+	for _, tr := range d.tracks {
+		cp := *tr
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+func TestFilterBackupTracks_TypeAhead(t *testing.T) {
+	tracks := []*media.Track{
+		{ID: "1", Title: "Ava of Death", Artist: "Eleine - Topic", DiscoveredBy: "dark_3rd_dimension"},
+		{ID: "2", Title: "Beggin'", Artist: "Måneskin - Topic", DiscoveredBy: "karenchaudesigns"},
+		{ID: "3", Title: "The HU - Yuve Yuve Yu", Artist: "The HU", DiscoveredBy: "dark_3rd_dimension"},
+		{ID: "4", Title: "No One Lives Forever", Artist: "Oingo Boingo"},
+	}
+
+	// Empty query returns all tracks starting from startIdx=2 in circular order
+	all := filterBackupTracks(tracks, 2, "")
+	if len(all) != 4 || all[0].ID != "3" || all[3].ID != "2" {
+		t.Fatalf("unexpected unfiltered order: %+v", all)
+	}
+
+	// Multi-term title + artist match
+	hu := filterBackupTracks(tracks, 0, "hu yuve")
+	if len(hu) != 1 || hu[0].ID != "3" {
+		t.Errorf("expected track 3 for 'hu yuve', got %+v", hu)
+	}
+
+	// Discoverer search with leading @
+	disc := filterBackupTracks(tracks, 0, "@dark_3rd")
+	if len(disc) != 2 || disc[0].ID != "1" || disc[1].ID != "3" {
+		t.Errorf("expected tracks 1 and 3 for '@dark_3rd', got %+v", disc)
+	}
+
+	// Non-matching query
+	none := filterBackupTracks(tracks, 0, "nonexistent")
+	if len(none) != 0 {
+		t.Errorf("expected 0 matches, got %d", len(none))
 	}
 }

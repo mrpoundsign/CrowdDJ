@@ -306,6 +306,12 @@ func TestOverlayPages(t *testing.T) {
 	if !strings.Contains(bodyStr, "CrowdDJ Now Playing Overlay") || !strings.Contains(bodyStr, "overlay-root") {
 		t.Errorf("nowplaying overlay HTML missing expected markers")
 	}
+	if strings.Contains(bodyStr, "eqBounce") {
+		t.Errorf("nowplaying overlay HTML must not contain fake CSS eqBounce animation")
+	}
+	if !strings.Contains(bodyStr, "Discovered by ") || !strings.Contains(bodyStr, `id="spectrum"`) {
+		t.Errorf("nowplaying overlay HTML missing Discovered by or real spectrum markers")
+	}
 
 	// GET /overlay/designer
 	dResp, err := client.Get(srv.Addr() + "/overlay/designer")
@@ -543,5 +549,20 @@ func TestWebSocketCommunication(t *testing.T) {
 	ctrl.mu.Unlock()
 	if acc {
 		t.Errorf("expected ctrl.acceptingRequests=false after close_requests")
+	}
+
+	// Broadcast real-time spectrum bands and verify WebSocket client receives them
+	srv.BroadcastSpectrum([]float32{0.1, 0.5, 0.9})
+	var specMsg map[string]interface{}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := websocket.JSON.Receive(ws, &specMsg); err != nil {
+		t.Fatalf("receive spectrum broadcast failed: %v", err)
+	}
+	if specMsg["type"] != "spectrum" {
+		t.Errorf("expected spectrum msg type 'spectrum', got %v", specMsg["type"])
+	}
+	bands, ok := specMsg["bands"].([]interface{})
+	if !ok || len(bands) != 3 {
+		t.Errorf("expected 3 spectrum bands, got %v", specMsg["bands"])
 	}
 }

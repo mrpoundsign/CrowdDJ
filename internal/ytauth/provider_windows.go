@@ -149,9 +149,15 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		return "", "", err
 	}
 
+	expectedID := trimmed
 	targetURL := "https://music.youtube.com/watch?v=" + url.QueryEscape(trimmed)
 	if strings.HasPrefix(strings.ToLower(trimmed), "http://") || strings.HasPrefix(strings.ToLower(trimmed), "https://") {
 		targetURL = trimmed
+		if parsed, parseErr := url.Parse(trimmed); parseErr == nil {
+			expectedID = strings.TrimSpace(parsed.Query().Get("v"))
+		} else {
+			expectedID = ""
+		}
 	}
 
 	var foundURL, foundUA string
@@ -200,6 +206,23 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		}()
 
 		var foundOnce sync.Once
+		var activeVideoID string
+
+		acceptURL := func(u, ua string) {
+			foundOnce.Do(func() {
+				foundURL = u
+				foundUA = ua
+				st.succeeded.Store(true)
+				_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
+			})
+		}
+
+		chromium.MessageCallback = func(message string, _ *edge.ICoreWebView2, _ *edge.ICoreWebView2WebMessageReceivedEventArgs) {
+			if !strings.HasPrefix(message, "vid:") {
+				return
+			}
+			activeVideoID = strings.TrimPrefix(message, "vid:")
+		}
 
 		chromium.WebResourceRequestedCallback = func(request *edge.ICoreWebView2WebResourceRequest, _ *edge.ICoreWebView2WebResourceRequestedEventArgs) {
 			if request == nil {
@@ -216,17 +239,16 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 			if !ok {
 				return
 			}
+			// Reject audio streams from ads or a mismatched video ID.
+			if activeVideoID == "AD" || (expectedID != "" && activeVideoID != "" && activeVideoID != expectedID) {
+				return
+			}
 			var ua string
 			if hdrs, hErr := request.GetHeaders(); hErr == nil && hdrs != nil {
 				ua, _ = hdrs.GetHeader("User-Agent")
 				_ = hdrs.Release()
 			}
-			foundOnce.Do(func() {
-				foundURL = cleanURL
-				foundUA = ua
-				st.succeeded.Store(true)
-				_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
-			})
+			acceptURL(cleanURL, ua)
 		}
 
 		chromium.SetErrorCallback(func(cbErr error) {
@@ -242,27 +264,55 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		_ = chromium.Hide()
 		chromium.Resize()
 		chromium.AddWebResourceRequestedFilter("*googlevideo.com/videoplayback*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0))
-		// Mute media elements, auto-confirm age/content warnings, and ensure playback starts so videoplayback fires.
-		chromium.Init(`(function(){
+		// Mute media elements, report active video_id/ad state to Go, auto-confirm age/content warnings, and ensure playback starts.
+		initScript := fmt.Sprintf(`(function(){
+			const expectedID = %q;
+			let lastSent = null;
+			const report = (val) => {
+				if (val !== lastSent && window.chrome && window.chrome.webview) {
+					lastSent = val;
+					window.chrome.webview.postMessage('vid:' + val);
+				}
+			};
 			const tick = () => {
+				const mp = document.getElementById('movie_player');
+				const isAd = !!(mp && mp.classList && mp.classList.contains('ad-showing'));
+				let vid = '';
+				try {
+					if (mp && typeof mp.getVideoData === 'function') {
+						const vd = mp.getVideoData();
+						if (vd && vd.video_id) vid = vd.video_id;
+					}
+				} catch (_) {}
+				const urlVid = new URLSearchParams(window.location.search).get('v') || '';
+				if (isAd) {
+					report('AD');
+				} else if (vid) {
+					report(vid);
+				} else if (urlVid) {
+					report(urlVid);
+				}
+				const effectiveVid = vid || urlVid;
+				const isTarget = !isAd && (!expectedID || !effectiveVid || effectiveVid === expectedID);
 				let anyPaused = false;
 				document.querySelectorAll('video,audio').forEach(m => {
 					m.muted = true;
 					m.volume = 0;
-					if (m.paused) {
+					if (isTarget && m.paused) {
 						anyPaused = true;
 						if (m.readyState >= 1) { m.play().catch(()=>{}); }
 					}
 				});
-				if (anyPaused) {
+				if (isTarget && anyPaused) {
 					const playBtn = document.querySelector('#play-pause-button[title="Play"], ytmusic-player-bar #play-pause-button[aria-label="Play"], .ytp-large-play-button');
 					if (playBtn) { playBtn.click(); }
 				}
 				const btn = document.querySelector('yt-button-renderer#confirm-button button, #confirm-button button, .yt-player-error-message-renderer button');
 				if (btn) { btn.click(); }
 			};
-			setInterval(tick, 400);
-		})();`)
+			setInterval(tick, 200);
+		})();`, expectedID)
+		chromium.Init(initScript)
 		chromium.Navigate(targetURL)
 
 		stopCancel := make(chan struct{})

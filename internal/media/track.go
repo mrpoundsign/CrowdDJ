@@ -16,6 +16,7 @@ type Track struct {
 	StreamURL     string        `json:"stream_url,omitempty"`
 	Requester     string        `json:"requester"`
 	RequesterRole string        `json:"requester_role"`
+	DiscoveredBy  string        `json:"discovered_by,omitempty"`
 	IsBackup      bool          `json:"is_backup"`
 	Paid          bool          `json:"paid"`
 	Category      string        `json:"category"`

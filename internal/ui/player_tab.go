@@ -51,8 +51,12 @@ type PlayerTabView struct {
 	contentBox      *fyne.Container
 	scrollContainer *container.Scroll
 
-	// Backup playlist display pagination
-	showMoreBackup bool
+	// Backup playlist type-ahead search & pagination
+	backupSearchEntry    *ScrollFriendlyEntry
+	backupSearchClearBtn *TooltipButton
+	backupListBox        *fyne.Container
+	backupFilter         string
+	showMoreBackup       bool
 
 	onTrackChanged      func()
 	unplayableStore     *media.UnplayableStore
@@ -195,6 +199,19 @@ func (v *PlayerTabView) Build() fyne.CanvasObject {
 	v.contentBox = container.NewVBox()
 	v.scrollContainer = container.NewVScroll(v.contentBox)
 	AttachParentScroll(v.addEntry, v.scrollContainer)
+
+	// Persistent backup playlist type-ahead filter controls (kept outside rebuilt list rows so focus never drops)
+	v.backupSearchEntry = NewScrollEntry()
+	v.backupSearchEntry.SetPlaceHolder("Filter backup playlist by title, artist, or discoverer...")
+	v.backupSearchEntry.OnChanged = func(text string) {
+		v.backupFilter = text
+		v.refreshBackupList()
+	}
+	v.backupSearchClearBtn = NewTooltipIconButton(theme.CancelIcon(), "Clear search", func() {
+		v.backupSearchEntry.SetText("")
+	})
+	v.backupListBox = container.NewVBox()
+	AttachParentScroll(v.backupSearchEntry, v.scrollContainer)
 
 	v.Refresh()
 
@@ -366,7 +383,32 @@ func stripedRow(index int, content fyne.CanvasObject) fyne.CanvasObject {
 	return padded
 }
 
+func buildDiscoveredByMap(backup []*media.Track) map[string]string {
+	m := make(map[string]string)
+	for _, t := range backup {
+		if t != nil && t.ID != "" && t.DiscoveredBy != "" {
+			m[t.ID] = strings.TrimPrefix(t.DiscoveredBy, "@")
+		}
+	}
+	return m
+}
+
+func resolveDiscoveredBy(track *media.Track, discoveredMap map[string]string) string {
+	if track == nil {
+		return ""
+	}
+	if d := strings.TrimPrefix(strings.TrimSpace(track.DiscoveredBy), "@"); d != "" {
+		return d
+	}
+	if discoveredMap != nil && track.ID != "" {
+		return discoveredMap[track.ID]
+	}
+	return ""
+}
+
 func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
+	discoveredMap := buildDiscoveredByMap(snap.BackupQueue)
+
 	// A. Pending Approvals section (if enabled and non-empty)
 	if v.cfg.ApproveRequestsFirst && len(snap.ApprovalQueue) > 0 {
 		apprHeader := widget.NewLabelWithStyle(fmt.Sprintf("PENDING APPROVAL (%d)", len(snap.ApprovalQueue)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -376,7 +418,11 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 			track := t
 			thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
 			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), track.Requester))
+			subText := fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), strings.TrimPrefix(track.Requester, "@"))
+			if disc := resolveDiscoveredBy(track, discoveredMap); disc != "" {
+				subText += fmt.Sprintf(" • Discovered by @%s", disc)
+			}
+			subLbl := widget.NewLabel(subText)
 			infoBox := container.NewVBox(titleLbl, subLbl)
 
 			appBtn := widget.NewButtonWithIcon("Approve", theme.ConfirmIcon(), func() {
@@ -444,7 +490,11 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 			leftBox := container.NewHBox(posLbl, thumb)
 
 			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-			subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), track.Requester))
+			subText := fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), strings.TrimPrefix(track.Requester, "@"))
+			if disc := resolveDiscoveredBy(track, discoveredMap); disc != "" {
+				subText += fmt.Sprintf(" • Discovered by @%s", disc)
+			}
+			subLbl := widget.NewLabel(subText)
 			infoBox := container.NewVBox(titleLbl, subLbl)
 
 			playNowBtn := NewTooltipIconButton(theme.MediaPlayIcon(), "Play now", func() {
@@ -501,7 +551,11 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 	}
 
 	// C. THEN FROM YOUR BACKUP PLAYLIST Section
-	backupHeader := container.NewBorder(nil, nil, widget.NewLabelWithStyle("THEN FROM YOUR BACKUP PLAYLIST", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), container.NewHBox(v.addLocalBackupBtn, v.reloadBackupBtn))
+	backupTitle := "THEN FROM YOUR BACKUP PLAYLIST"
+	if len(snap.BackupQueue) > 0 {
+		backupTitle = fmt.Sprintf("THEN FROM YOUR BACKUP PLAYLIST (%d)", len(snap.BackupQueue))
+	}
+	backupHeader := container.NewBorder(nil, nil, widget.NewLabelWithStyle(backupTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), container.NewHBox(v.addLocalBackupBtn, v.reloadBackupBtn))
 	v.contentBox.Add(backupHeader)
 
 	if len(snap.BackupQueue) == 0 {
@@ -510,18 +564,117 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 		return
 	}
 
-	// Calculate tracks to display starting from BackupIndex
-	totalBackup := len(snap.BackupQueue)
+	if v.backupSearchEntry != nil {
+		searchRow := container.NewBorder(nil, nil, widget.NewIcon(theme.SearchIcon()), v.backupSearchClearBtn, v.backupSearchEntry)
+		v.contentBox.Add(searchRow)
+	}
+
+	if v.backupListBox == nil {
+		v.backupListBox = container.NewVBox()
+	}
+	v.renderBackupListLocked(snap)
+	v.contentBox.Add(v.backupListBox)
+}
+
+// filterBackupTracks returns tracks from backup starting at startIdx that match all
+// whitespace-separated query terms (case-insensitive against title, artist, or discoverer).
+func filterBackupTracks(backup []*media.Track, startIdx int, query string) []*media.Track {
+	total := len(backup)
+	if total == 0 {
+		return nil
+	}
+	if startIdx < 0 || startIdx >= total {
+		startIdx = 0
+	}
+
+	rawTerms := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	terms := make([]string, 0, len(rawTerms))
+	for _, t := range rawTerms {
+		t = strings.TrimPrefix(t, "@")
+		if t != "" {
+			terms = append(terms, t)
+		}
+	}
+
+	matches := make([]*media.Track, 0, total)
+	for i := 0; i < total; i++ {
+		tr := backup[(startIdx+i)%total]
+		if tr == nil {
+			continue
+		}
+		if len(terms) == 0 {
+			matches = append(matches, tr)
+			continue
+		}
+		haystack := strings.ToLower(tr.Title + " " + tr.Artist + " " + strings.TrimPrefix(tr.DiscoveredBy, "@"))
+		allMatch := true
+		for _, term := range terms {
+			if !strings.Contains(haystack, term) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			matches = append(matches, tr)
+		}
+	}
+	return matches
+}
+
+func (v *PlayerTabView) refreshBackupList() {
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	if v.backupListBox == nil || v.viewMode != "queue" {
+		return
+	}
+	snap := v.queueMgr.Snapshot()
+	v.renderBackupListLocked(snap)
+}
+
+func (v *PlayerTabView) renderBackupListLocked(snap queue.QueueSnapshot) {
+	if v.backupListBox == nil {
+		return
+	}
+	v.backupListBox.Objects = nil
+
+	if len(snap.BackupQueue) == 0 {
+		v.backupListBox.Refresh()
+		return
+	}
+
+	filterQuery := strings.TrimSpace(v.backupFilter)
+	filtered := filterBackupTracks(snap.BackupQueue, snap.BackupIndex, filterQuery)
+
+	if filterQuery != "" {
+		if len(filtered) == 0 {
+			v.backupListBox.Add(widget.NewLabelWithStyle(
+				fmt.Sprintf("No backup songs matching %q.", filterQuery),
+				fyne.TextAlignLeading,
+				fyne.TextStyle{Italic: true},
+			))
+			v.backupListBox.Refresh()
+			return
+		}
+		v.backupListBox.Add(widget.NewLabelWithStyle(
+			fmt.Sprintf("Found %d matching song(s)", len(filtered)),
+			fyne.TextAlignLeading,
+			fyne.TextStyle{Italic: true},
+		))
+	}
+
 	displayLimit := 5
-	if v.showMoreBackup {
+	if filterQuery != "" {
+		displayLimit = 25
+		if v.showMoreBackup {
+			displayLimit = 100
+		}
+	} else if v.showMoreBackup {
 		displayLimit = 25
 	}
 
-	count := 0
-	for i := 0; i < totalBackup && count < displayLimit; i++ {
-		curIdx := (snap.BackupIndex + i) % totalBackup
-		track := snap.BackupQueue[curIdx]
-		count++
+	for i := 0; i < len(filtered) && i < displayLimit; i++ {
+		track := filtered[i]
 
 		thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
 		leftBox := thumb
@@ -531,8 +684,29 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 		if artistOrReq == "" {
 			artistOrReq = track.Requester
 		}
+		if track.DiscoveredBy != "" {
+			if artistOrReq != "" {
+				artistOrReq = fmt.Sprintf("%s • Discovered by @%s", artistOrReq, strings.TrimPrefix(track.DiscoveredBy, "@"))
+			} else {
+				artistOrReq = fmt.Sprintf("Discovered by @%s", strings.TrimPrefix(track.DiscoveredBy, "@"))
+			}
+		}
 		subLbl := widget.NewLabel(artistOrReq)
 		infoBox := container.NewVBox(titleLbl, subLbl)
+
+		// Play immediately from backup playlist
+		playNowBtn := NewTooltipIconButton(theme.MediaPlayIcon(), "Play now", func() {
+			copyTrack := *track
+			if v.onPlayTrack != nil {
+				v.onPlayTrack(&copyTrack)
+			} else {
+				v.queueMgr.SetCurrentTrack(&copyTrack)
+				if v.onTrackChanged != nil {
+					v.onTrackChanged()
+				}
+			}
+			v.Refresh()
+		})
 
 		// "+" icon to add this backup song straight to the UP NEXT requests queue
 		addUpNextBtn := NewTooltipIconButton(theme.ContentAddIcon(), "Add to Up Next", func() {
@@ -560,22 +734,27 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 			v.Refresh()
 		})
 
-		actions := container.NewHBox(addUpNextBtn, remBackupBtn)
+		actions := container.NewHBox(playNowBtn, addUpNextBtn, remBackupBtn)
 		row := container.NewBorder(nil, nil, leftBox, actions, infoBox)
-		v.contentBox.Add(stripedRow(i, row))
+		v.backupListBox.Add(stripedRow(i, row))
 	}
 
-	if totalBackup > 5 {
+	collapseThreshold := 5
+	if filterQuery != "" {
+		collapseThreshold = 25
+	}
+	if len(filtered) > collapseThreshold {
 		moreBtnText := "Show more"
 		if v.showMoreBackup {
 			moreBtnText = "Show less"
 		}
 		showMoreBtn := widget.NewButton(moreBtnText, func() {
 			v.showMoreBackup = !v.showMoreBackup
-			v.Refresh()
+			v.refreshBackupList()
 		})
-		v.contentBox.Add(container.NewCenter(showMoreBtn))
+		v.backupListBox.Add(container.NewCenter(showMoreBtn))
 	}
+	v.backupListBox.Refresh()
 }
 
 func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
@@ -587,15 +766,30 @@ func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
 		return
 	}
 
+	discoveredMap := buildDiscoveredByMap(snap.BackupQueue)
 	for i, t := range snap.History {
 		track := t
 		thumb := NewThumbnailImage(track.ThumbnailURL, 48, 36)
 		titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		requester := track.Requester
-		if requester == "" || track.IsBackup {
-			requester = "Backup Playlist"
+		var credit string
+		disc := resolveDiscoveredBy(track, discoveredMap)
+		if track.IsBackup {
+			if disc != "" {
+				credit = fmt.Sprintf("Discovered by @%s", disc)
+			} else {
+				credit = "Backup Playlist"
+			}
+		} else {
+			requester := track.Requester
+			if requester == "" {
+				requester = "Backup Playlist"
+			}
+			credit = fmt.Sprintf("Requested by @%s", strings.TrimPrefix(requester, "@"))
+			if disc != "" {
+				credit += fmt.Sprintf(" • Discovered by @%s", disc)
+			}
 		}
-		subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), requester))
+		subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • %s", track.Artist, track.DurationString(), credit))
 		infoBox := container.NewVBox(titleLbl, subLbl)
 
 		requeueBtn := widget.NewButtonWithIcon("Re-queue", theme.MediaReplayIcon(), func() {
@@ -655,12 +849,13 @@ func (v *PlayerTabView) triggerReloadBackup() {
 	}
 
 	// Standalone fallback
-	url := strings.TrimSpace(v.cfg.BackupPlaylistURL)
-	if url == "" {
+	urls := v.cfg.AllBackupPlaylistURLs()
+	if len(urls) == 0 {
 		cached, err := media.LoadBackupPlaylistCache()
 		if err == nil && len(cached) > 0 {
-			v.queueMgr.SetBackupPlaylist(cached, v.cfg.ShuffleBackup)
-			v.addStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d cached backup songs.", len(cached)))
+			merged := mergeBackupTrackSlices(v.queueMgr.Snapshot().BackupQueue, cached)
+			v.queueMgr.SetBackupPlaylist(merged, v.cfg.ShuffleBackup)
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d cached backup songs.", len(merged)))
 		} else {
 			v.addStatusLbl.SetText("No backup playlist URL configured — set a public YouTube playlist in Settings.")
 		}
@@ -672,26 +867,37 @@ func (v *PlayerTabView) triggerReloadBackup() {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-
-		tracks, err := v.resolver.FetchPlaylist(ctx, url)
+		var allTracks []*media.Track
+		var lastErr error
+		anySuccess := false
+		for _, url := range urls {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			tracks, err := v.resolver.FetchPlaylist(ctx, url)
+			cancel()
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			anySuccess = true
+			allTracks = append(allTracks, tracks...)
+		}
 		fyne.Do(func() {
 			if v.reloadBackupBtn != nil {
 				v.reloadBackupBtn.Enable()
 			}
-			if err != nil {
-				v.addStatusLbl.SetText(fmt.Sprintf("Failed to reload backup playlist: %v", err))
+			if !anySuccess && lastErr != nil {
+				v.addStatusLbl.SetText(fmt.Sprintf("Failed to reload backup playlist: %v", lastErr))
 				v.Refresh()
 				return
 			}
-			playable, bad := media.PartitionPlaylistTracks(tracks)
+			playable, bad := media.PartitionPlaylistTracks(allTracks)
 			if len(bad) > 0 {
 				v.getUnplayableStore().RecordBatch(bad)
 			}
-			_ = media.SaveBackupPlaylistCache(playable)
-			v.queueMgr.SetBackupPlaylist(playable, v.cfg.ShuffleBackup)
-			v.addStatusLbl.SetText(fmt.Sprintf("✓ Reloaded backup playlist (%d songs).", len(playable)))
+			merged := mergeBackupTrackSlices(v.queueMgr.Snapshot().BackupQueue, playable)
+			_ = media.SaveBackupPlaylistCache(merged)
+			v.queueMgr.SetBackupPlaylist(merged, v.cfg.ShuffleBackup)
+			v.addStatusLbl.SetText(fmt.Sprintf("✓ Reloaded backup playlist (%d songs).", len(merged)))
 			v.Refresh()
 		})
 	}()
