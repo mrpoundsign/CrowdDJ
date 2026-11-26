@@ -220,3 +220,163 @@ func TestCrowdDJPlayModeVisualConsistency(t *testing.T) {
 	require.Equal(t, "Idle", stStopped.GetSubtitle())
 	require.Equal(t, "#64748B", stStopped.GetColor())
 }
+
+func findUINode(root *pluginv1.UINode, id string) *pluginv1.UINode {
+	if root == nil {
+		return nil
+	}
+	if root.GetId() == id {
+		return root
+	}
+	switch k := root.Kind.(type) {
+	case *pluginv1.UINode_Vbox:
+		for _, ch := range k.Vbox.GetChildren() {
+			if found := findUINode(ch, id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Hbox:
+		for _, ch := range k.Hbox.GetChildren() {
+			if found := findUINode(ch, id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Border:
+		for _, ch := range []*pluginv1.UINode{k.Border.GetTop(), k.Border.GetBottom(), k.Border.GetLeft(), k.Border.GetRight(), k.Border.GetCenter()} {
+			if found := findUINode(ch, id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Scroll:
+		return findUINode(k.Scroll.GetContent(), id)
+	case *pluginv1.UINode_Tabs:
+		for _, tab := range k.Tabs.GetTabs() {
+			if found := findUINode(tab.GetContent(), id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Card:
+		return findUINode(k.Card.GetContent(), id)
+	case *pluginv1.UINode_Padded:
+		return findUINode(k.Padded.GetContent(), id)
+	case *pluginv1.UINode_VirtualList:
+		for _, row := range k.VirtualList.GetRows() {
+			if found := findUINode(row.GetContent(), id); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+func TestCrowdDJPluginBackupSearchPatchAndDiscoveredByDisplay(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = false
+	p := NewCrowdDJPlugin(cfg, nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	backup := []*media.Track{
+		{
+			ID:           "trk-1",
+			Title:        "Ava of Death",
+			Artist:       "Eleine - Topic",
+			Duration:     4 * time.Minute,
+			IsBackup:     true,
+			Requester:    "Backup Playlist",
+			DiscoveredBy: "@dark_3rd_dimension",
+		},
+		{
+			ID:           "trk-2",
+			Title:        "No Discoverer Track",
+			Artist:       "Other Artist",
+			Duration:     3 * time.Minute,
+			IsBackup:     true,
+			Requester:    "Backup Playlist",
+		},
+	}
+	p.queueMgr.SetBackupPlaylist(backup, false)
+
+	// Literal "discovered by" must NOT match tracks whose title/artist/username don't contain those words.
+	require.Empty(t, filterBackupTracks(backup, 0, "discovered by"))
+
+	// Searching by discoverer username returns an incremental ReplaceSubtree patch on "backup-results".
+	batch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "backup-search",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		StringValue: "dark_3rd",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+	require.Len(t, batch.GetOps(), 1)
+	rep := batch.GetOps()[0].GetReplaceSubtree()
+	require.NotNil(t, rep)
+	require.Equal(t, "backup-results", rep.GetTargetId())
+
+	listNode := findUINode(rep.GetNode(), "backup-list")
+	require.NotNil(t, listNode)
+	vl := listNode.GetVirtualList()
+	require.NotNil(t, vl)
+	require.Len(t, vl.GetRows(), 1)
+	require.GreaterOrEqual(t, vl.GetMinHeight(), float32(84))
+
+	subNode := findUINode(vl.GetRows()[0].GetContent(), "bk-s-trk-1")
+	require.NotNil(t, subNode)
+	require.True(t, subNode.GetText().GetTruncate())
+	require.Equal(t, "Eleine - Topic • Discovered by @dark_3rd_dimension", subNode.GetText().GetText())
+
+	// Clearing search resets backup-search with ForceValue and replaces backup-results with all tracks.
+	clearBatch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "backup-clear",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, clearBatch)
+	require.Len(t, clearBatch.GetOps(), 2)
+	sp := clearBatch.GetOps()[0].GetSetProps()
+	require.NotNil(t, sp)
+	require.Equal(t, "backup-search", sp.GetTargetId())
+	require.True(t, sp.GetForceValue())
+	require.Equal(t, "", sp.GetValue())
+	clearRep := clearBatch.GetOps()[1].GetReplaceSubtree()
+	require.NotNil(t, clearRep)
+	require.Equal(t, "backup-results", clearRep.GetTargetId())
+	require.Len(t, findUINode(clearRep.GetNode(), "backup-list").GetVirtualList().GetRows(), 2)
+
+	// Up Next and History rows also display DiscoveredBy from backup playlist cross-reference.
+	p.queueMgr.AddStreamerRequest(&media.Track{
+		ID:        "trk-1",
+		Title:     "Ava of Death",
+		Artist:    "Eleine - Topic",
+		Duration:  4 * time.Minute,
+		Requester: "viewer2",
+	})
+	p.queueMgr.SetCurrentTrack(&media.Track{
+		ID:        "trk-1",
+		Title:     "Ava of Death",
+		Artist:    "Eleine - Topic",
+		Duration:  4 * time.Minute,
+		Requester: "Backup Playlist",
+		IsBackup:  true,
+	})
+	p.queueMgr.SetCurrentTrack(nil)
+
+	snap, err := p.RenderView("player")
+	require.NoError(t, err)
+	upNextSub := findUINode(snap.GetRoot(), "rq-s-trk-1")
+	require.NotNil(t, upNextSub)
+	require.Contains(t, upNextSub.GetText().GetText(), "Requested by @viewer2")
+	require.Contains(t, upNextSub.GetText().GetText(), "Discovered by @dark_3rd_dimension")
+
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{ViewId: "player", NodeId: "mode-history", Kind: pluginv1.UIEventKind_UI_EVENT_KIND_CLICK})
+	require.NoError(t, err)
+	histSnap, err := p.RenderView("player")
+	require.NoError(t, err)
+	histSub := findUINode(histSnap.GetRoot(), "h-s-0")
+	require.NotNil(t, histSub)
+	require.Contains(t, histSub.GetText().GetText(), "Discovered by @dark_3rd_dimension")
+}

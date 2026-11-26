@@ -1248,8 +1248,6 @@ func (p *CrowdDJPlugin) tickProgressAndOverlay() {
 			base := p.revision
 			p.revision++
 			next := p.revision
-			p.uiMu.Unlock()
-
 			_ = h.SendUIPatch(ui.PatchBatch(
 				"player",
 				base,
@@ -1257,6 +1255,7 @@ func (p *CrowdDJPlugin) tickProgressAndOverlay() {
 				ui.SetProgress("now-progress", pct),
 				ui.SetText("now-time", timeStr),
 			))
+			p.uiMu.Unlock()
 		}
 	}
 

@@ -36,10 +36,14 @@ func formatTrackCredit(t *media.Track) string {
 		return "Backup Playlist"
 	}
 	req := strings.TrimPrefix(strings.TrimSpace(t.Requester), "@")
-	if req == "" {
-		return "Backup Playlist"
+	credit := "Backup Playlist"
+	if req != "" {
+		credit = "Requested by @" + req
 	}
-	return "Requested by @" + req
+	if d := strings.TrimPrefix(strings.TrimSpace(t.DiscoveredBy), "@"); d != "" {
+		credit += " • Discovered by @" + d
+	}
+	return credit
 }
 
 func (p *CrowdDJPlugin) marshalOverlayState(playing, paused bool, cur *media.Track, elapsedSec float64, queueLen int) string {

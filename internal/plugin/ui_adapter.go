@@ -34,10 +34,30 @@ func (p *CrowdDJPlugin) pushFullSnapshot() error {
 	}
 	p.uiMu.Lock()
 	p.revision++
-	rev := p.revision
+	snap := p.buildSnapshot("player", p.revision)
+	err := h.SendUISnapshot(snap)
 	p.uiMu.Unlock()
 	p.pushActionVisuals()
-	return h.SendUISnapshot(p.buildSnapshot("player", rev))
+	return err
+}
+
+func (p *CrowdDJPlugin) pushOrReturnPatch(ops ...*pluginv1.UIPatchOp) *pluginv1.UIPatchBatch {
+	p.mu.RLock()
+	h := p.host
+	p.mu.RUnlock()
+
+	p.uiMu.Lock()
+	base := p.revision
+	p.revision++
+	next := p.revision
+	batch := ui.PatchBatch("player", base, next, ops...)
+	if h != nil {
+		_ = h.SendUIPatch(batch)
+		p.uiMu.Unlock()
+		return nil
+	}
+	p.uiMu.Unlock()
+	return batch
 }
 
 func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISnapshot {
@@ -91,8 +111,18 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 	if curr != nil {
 		nowThumbURL = curr.ThumbnailURL
 		nowTitle = curr.Title
+		discoveredMap := buildDiscoveredByMap(snap.BackupQueue)
 		credit := formatTrackCredit(curr)
-		nowSub = fmt.Sprintf("%s • %s", curr.Artist, credit)
+		if !curr.IsBackup && strings.TrimPrefix(strings.TrimSpace(curr.DiscoveredBy), "@") == "" {
+			if disc := resolveDiscoveredBy(curr, discoveredMap); disc != "" {
+				credit += " • Discovered by @" + disc
+			}
+		}
+		if artist := strings.TrimSpace(curr.Artist); artist != "" {
+			nowSub = fmt.Sprintf("%s • %s", artist, credit)
+		} else {
+			nowSub = credit
+		}
 		if p.isPaused() {
 			nowSub += " (Paused)"
 		}
@@ -273,8 +303,34 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 	return ui.Snapshot(viewID, rev, root)
 }
 
+func buildDiscoveredByMap(backup []*media.Track) map[string]string {
+	m := make(map[string]string)
+	for _, t := range backup {
+		if t != nil && t.ID != "" && t.DiscoveredBy != "" {
+			if d := strings.TrimPrefix(strings.TrimSpace(t.DiscoveredBy), "@"); d != "" {
+				m[t.ID] = d
+			}
+		}
+	}
+	return m
+}
+
+func resolveDiscoveredBy(track *media.Track, discoveredMap map[string]string) string {
+	if track == nil {
+		return ""
+	}
+	if d := strings.TrimPrefix(strings.TrimSpace(track.DiscoveredBy), "@"); d != "" {
+		return d
+	}
+	if discoveredMap != nil && track.ID != "" {
+		return discoveredMap[track.ID]
+	}
+	return ""
+}
+
 func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter string, showMore bool) []*pluginv1.UINode {
 	var out []*pluginv1.UINode
+	discoveredMap := buildDiscoveredByMap(snap.BackupQueue)
 
 	// Pending Approval section
 	if p.cfg.ApproveRequestsFirst && len(snap.ApprovalQueue) > 0 {
@@ -289,6 +345,10 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 			} else {
 				thumb = ui.ImageIcon("ap-th-"+t.ID, "music", 32, 32)
 			}
+			subText := fmt.Sprintf("%s • %s • Requested by @%s", t.Artist, t.DurationString(), strings.TrimPrefix(t.Requester, "@"))
+			if disc := resolveDiscoveredBy(t, discoveredMap); disc != "" {
+				subText += " • Discovered by @" + disc
+			}
 			rows = append(rows, ui.ListRow("ap-"+t.ID, ui.Border("ap-row-"+t.ID, nil, nil,
 				thumb,
 				ui.HBox("ap-act-"+t.ID,
@@ -297,13 +357,13 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 				),
 				ui.VBox("ap-info-"+t.ID,
 					ui.Text("ap-t-"+t.ID, t.Title, ui.WithBold(), ui.WithTruncate()),
-					ui.Text("ap-s-"+t.ID, fmt.Sprintf("%s • %s • Requested by @%s", t.Artist, t.DurationString(), strings.TrimPrefix(t.Requester, "@")), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
+					ui.Text("ap-s-"+t.ID, subText, ui.WithTone(pluginv1.SemanticTone_TONE_MUTED), ui.WithTruncate()),
 				),
 			)))
 		}
 		out = append(out,
 			ui.Text("appr-hdr", fmt.Sprintf("PENDING APPROVAL (%d)", len(snap.ApprovalQueue)), ui.WithBold(), ui.WithTone(pluginv1.SemanticTone_TONE_WARNING)),
-			ui.VirtualList("appr-list", rows, ui.WithListMinHeight(minFloat32(float32(len(rows)*62), 190))),
+			ui.VirtualList("appr-list", rows, ui.WithListMinHeight(minFloat32(float32(len(rows)*84), 252))),
 			ui.Separator("appr-sep"),
 		)
 	}
@@ -329,6 +389,10 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 			} else {
 				thumb = ui.ImageIcon("rq-th-"+t.ID, "music", 32, 32)
 			}
+			subText := fmt.Sprintf("%s • %s • Requested by @%s", t.Artist, t.DurationString(), strings.TrimPrefix(t.Requester, "@"))
+			if disc := resolveDiscoveredBy(t, discoveredMap); disc != "" {
+				subText += " • Discovered by @" + disc
+			}
 			rows = append(rows, ui.ListRow("rq-"+t.ID, ui.Border("rq-row-"+t.ID, nil, nil,
 				ui.HBox("rq-l-"+t.ID,
 					ui.Text("rq-idx-"+t.ID, fmt.Sprintf("#%d", i+1), ui.WithBold()),
@@ -342,11 +406,11 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 				),
 				ui.VBox("rq-info-"+t.ID,
 					ui.Text("rq-t-"+t.ID, t.Title, ui.WithBold(), ui.WithTruncate()),
-					ui.Text("rq-s-"+t.ID, fmt.Sprintf("%s • %s • Requested by @%s", t.Artist, t.DurationString(), strings.TrimPrefix(t.Requester, "@")), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
+					ui.Text("rq-s-"+t.ID, subText, ui.WithTone(pluginv1.SemanticTone_TONE_MUTED), ui.WithTruncate()),
 				),
 			)))
 		}
-		out = append(out, ui.VirtualList("upnext-list", rows, ui.WithListMinHeight(minFloat32(float32(len(rows)*62), 240))))
+		out = append(out, ui.VirtualList("upnext-list", rows, ui.WithListMinHeight(minFloat32(float32(len(rows)*84), 252))))
 	}
 
 	// Backup Playlist section
@@ -363,14 +427,21 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 		return out
 	}
 
-	out = append(out, ui.Border("bkp-search-row", nil, nil, nil,
-		ui.Button("backup-clear", "Clear", ui.WithIcon("close")),
-		ui.TextInput("backup-search", ui.WithPlaceholder("Filter backup playlist by title, artist, or discoverer..."), ui.WithValue(backupFilter), ui.WithDebounce(150)),
-	))
+	out = append(out,
+		ui.Border("bkp-search-row", nil, nil, nil,
+			ui.Button("backup-clear", "Clear", ui.WithIcon("close")),
+			ui.TextInput("backup-search", ui.WithPlaceholder("Filter backup playlist by title, artist, or discoverer..."), ui.WithValue(backupFilter), ui.WithDebounce(150)),
+		),
+		p.buildBackupResultsNode(snap, backupFilter, showMore),
+	)
+	return out
+}
 
+func (p *CrowdDJPlugin) buildBackupResultsNode(snap queue.QueueSnapshot, backupFilter string, showMore bool) *pluginv1.UINode {
 	filtered := filterBackupTracks(snap.BackupQueue, snap.BackupIndex, backupFilter)
+	trimmedFilter := strings.TrimSpace(backupFilter)
 	limit := 15
-	if showMore || strings.TrimSpace(backupFilter) != "" {
+	if showMore || trimmedFilter != "" {
 		limit = 50
 	}
 	var bkpRows []*pluginv1.VirtualListRow
@@ -382,9 +453,16 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 		} else {
 			thumb = ui.ImageIcon("bk-th-"+t.ID, "music", 32, 32)
 		}
-		sub := t.Artist
-		if t.DiscoveredBy != "" {
-			sub += " • Discovered by @" + strings.TrimPrefix(t.DiscoveredBy, "@")
+		sub := strings.TrimSpace(t.Artist)
+		if sub == "" {
+			sub = strings.TrimSpace(t.Requester)
+		}
+		if disc := strings.TrimPrefix(strings.TrimSpace(t.DiscoveredBy), "@"); disc != "" {
+			if sub != "" {
+				sub += " • Discovered by @" + disc
+			} else {
+				sub = "Discovered by @" + disc
+			}
 		}
 		bkpRows = append(bkpRows, ui.ListRow("bk-"+t.ID, ui.Border("bk-row-"+t.ID, nil, nil,
 			thumb,
@@ -395,39 +473,53 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 			),
 			ui.VBox("bk-info-"+t.ID,
 				ui.Text("bk-t-"+t.ID, t.Title, ui.WithBold(), ui.WithTruncate()),
-				ui.Text("bk-s-"+t.ID, sub, ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
+				ui.Text("bk-s-"+t.ID, sub, ui.WithTone(pluginv1.SemanticTone_TONE_MUTED), ui.WithTruncate()),
 			),
 		)))
 	}
+
+	var children []*pluginv1.UINode
+	if trimmedFilter != "" && len(filtered) > 0 {
+		children = append(children, ui.Text("bkp-match-count", fmt.Sprintf("Found %d matching song(s)", len(filtered)), ui.WithItalic(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)))
+	}
 	if len(bkpRows) == 0 {
-		out = append(out, ui.Text("bkp-no-match", fmt.Sprintf("No backup tracks match %q.", backupFilter), ui.WithItalic(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)))
+		children = append(children, ui.Text("bkp-no-match", fmt.Sprintf("No backup tracks match %q.", backupFilter), ui.WithItalic(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)))
 	} else {
-		out = append(out, ui.VirtualList("backup-list", bkpRows, ui.WithListMinHeight(minFloat32(float32(len(bkpRows)*60), 260))))
+		children = append(children, ui.VirtualList("backup-list", bkpRows, ui.WithListMinHeight(minFloat32(float32(len(bkpRows)*84), 340))))
 	}
 	if len(filtered) > 15 {
 		moreLbl := "Show More"
 		if showMore {
 			moreLbl = "Show Less"
 		}
-		out = append(out, ui.Button("backup-toggle-more", moreLbl))
+		children = append(children, ui.Button("backup-toggle-more", moreLbl))
 	}
-	return out
+	return ui.VBox("backup-results", children...)
 }
 
 func (p *CrowdDJPlugin) buildHistorySection(snap queue.QueueSnapshot) *pluginv1.UINode {
 	if len(snap.History) == 0 {
 		return ui.EmptyState("hist-empty", "No played history yet", "Songs will appear here after playback.", "history", "", "")
 	}
+	discoveredMap := buildDiscoveredByMap(snap.BackupQueue)
 	var rows []*pluginv1.VirtualListRow
 	for i, t := range snap.History {
 		if t == nil {
 			continue
 		}
+		credit := formatTrackCredit(t)
+		if disc := resolveDiscoveredBy(t, discoveredMap); disc != "" && strings.TrimPrefix(strings.TrimSpace(t.DiscoveredBy), "@") == "" {
+			if t.IsBackup {
+				credit = "Discovered by @" + disc
+			} else {
+				credit += " • Discovered by @" + disc
+			}
+		}
 		rows = append(rows, ui.ListRow(fmt.Sprintf("h-%d-%s", i, t.ID), ui.Border(fmt.Sprintf("h-row-%d", i), nil, nil, nil,
 			ui.Button("act:hist-req:"+t.ID, "Re-queue", ui.WithIcon("add")),
 			ui.VBox(fmt.Sprintf("h-info-%d", i),
 				ui.Text(fmt.Sprintf("h-t-%d", i), t.Title, ui.WithBold(), ui.WithTruncate()),
-				ui.Text(fmt.Sprintf("h-s-%d", i), fmt.Sprintf("%s • %s • %s", t.Artist, t.DurationString(), formatTrackCredit(t)), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
+				ui.Text(fmt.Sprintf("h-s-%d", i), fmt.Sprintf("%s • %s • %s", t.Artist, t.DurationString(), credit), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED), ui.WithTruncate()),
 			),
 		)))
 	}
@@ -510,12 +602,7 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 	case "vol-slider":
 		vol := float32(ev.GetNumberValue() / 100.0)
 		p.setUserVolume(vol, true)
-		p.uiMu.Lock()
-		base := p.revision
-		p.revision++
-		next := p.revision
-		p.uiMu.Unlock()
-		return ui.PatchBatch("player", base, next,
+		return p.pushOrReturnPatch(
 			ui.SetText("vol-lbl", fmt.Sprintf("%d%%", int(vol*100+0.5))),
 		), nil
 
@@ -557,12 +644,7 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		p.duckPercent = pct
 		p.ttsMu.Unlock()
 		p.applyEffectiveVolumeImmediate()
-		p.uiMu.Lock()
-		base := p.revision
-		p.revision++
-		next := p.revision
-		p.uiMu.Unlock()
-		return ui.PatchBatch("player", base, next, ui.SetText("set-duck-lbl", fmt.Sprintf("Ducked Music Volume: %.0f%%", pct))), nil
+		return p.pushOrReturnPatch(ui.SetText("set-duck-lbl", fmt.Sprintf("Ducked Music Volume: %.0f%%", pct))), nil
 
 	case "set-bkp-url":
 		if ev.GetKind() == pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE {
@@ -616,18 +698,44 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 	case "backup-search":
 		p.mu.Lock()
 		p.backupFilter = ev.GetStringValue()
+		mode := p.viewMode
+		filter := p.backupFilter
+		showMore := p.showMoreBackup
 		p.mu.Unlock()
-		_ = p.pushFullSnapshot()
+		if mode == "queue" {
+			snap := p.queueMgr.Snapshot()
+			if len(snap.BackupQueue) > 0 {
+				return p.pushOrReturnPatch(ui.ReplaceNode("backup-results", p.buildBackupResultsNode(snap, filter, showMore))), nil
+			}
+		}
 	case "backup-clear":
 		p.mu.Lock()
 		p.backupFilter = ""
+		mode := p.viewMode
+		showMore := p.showMoreBackup
 		p.mu.Unlock()
-		_ = p.pushFullSnapshot()
+		if mode == "queue" {
+			snap := p.queueMgr.Snapshot()
+			if len(snap.BackupQueue) > 0 {
+				return p.pushOrReturnPatch(
+					ui.SetForceValue("backup-search", ""),
+					ui.ReplaceNode("backup-results", p.buildBackupResultsNode(snap, "", showMore)),
+				), nil
+			}
+		}
 	case "backup-toggle-more":
 		p.mu.Lock()
 		p.showMoreBackup = !p.showMoreBackup
+		mode := p.viewMode
+		filter := p.backupFilter
+		showMore := p.showMoreBackup
 		p.mu.Unlock()
-		_ = p.pushFullSnapshot()
+		if mode == "queue" {
+			snap := p.queueMgr.Snapshot()
+			if len(snap.BackupQueue) > 0 {
+				return p.pushOrReturnPatch(ui.ReplaceNode("backup-results", p.buildBackupResultsNode(snap, filter, showMore))), nil
+			}
+		}
 
 	case "clear-queue-btn":
 		p.queueMgr.ClearRequests()
