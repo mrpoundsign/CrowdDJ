@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CrowdDJ — Now Playing Overlay</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    :root {
+      --accent-color: #6C5CE7;
+      --accent-rgb: 108, 92, 231;
+      --bg-rgb: 18, 18, 24;
+      --bg-opacity: 0.90;
+      --card-bg: rgba(var(--bg-rgb), var(--bg-opacity));
+      --card-border: rgba(255, 255, 255, 0.12);
+      --text-color: #ffffff;
+      --muted-color: rgba(255, 255, 255, 0.72);
+      --dim-color: rgba(255, 255, 255, 0.50);
+      --card-radius: 18px;
+      --overlay-scale: 1.0;
+    }
+    html[data-tc-host-theme="1"] {
+      --card-bg: var(--tc-bg, rgba(15, 23, 42, 0.86));
+      --card-border: var(--tc-border, rgba(56, 189, 248, 0.65));
+      --accent-color: var(--tc-accent, #38BDF8);
+      --text-color: var(--tc-text, #F8FAFC);
+      --muted-color: var(--tc-muted, #94A3B8);
+      --dim-color: var(--tc-muted, #94A3B8);
+      --card-radius: var(--tc-radius, 12px);
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent !important;
+      overflow: hidden;
+      font-family: 'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #overlay-root {
+      position: absolute;
+      transition: all 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .pos-bottom-left { bottom: 28px; left: 28px; transform-origin: bottom left; }
+    .pos-bottom-center { bottom: 28px; left: 50%; transform: translateX(-50%); transform-origin: bottom center; }
+    .pos-bottom-right { bottom: 28px; right: 28px; transform-origin: bottom right; }
+    .pos-top-left { top: 28px; left: 28px; transform-origin: top left; }
+    .pos-top-center { top: 28px; left: 50%; transform: translateX(-50%); transform-origin: top center; }
+    .pos-top-right { top: 28px; right: 28px; transform-origin: top right; }
+
+    html.tc-embedded #overlay-root {
+      position: relative;
+      inset: auto;
+      left: auto;
+      right: auto;
+      top: auto;
+      bottom: auto;
+      transform: none;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 6px;
+    }
+
+    .card {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 14px 18px;
+      min-width: 340px;
+      max-width: 480px;
+      border-radius: var(--card-radius);
+      background: var(--card-bg);
+      backdrop-filter: blur(16px) saturate(180%);
+      -webkit-backdrop-filter: blur(16px) saturate(180%);
+      border: 1px solid var(--card-border);
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.05);
+      opacity: 0;
+      transform: translateY(20px) scale(calc(var(--overlay-scale) * 0.95));
+      transition: opacity 0.45s cubic-bezier(0.16, 1, 0.3, 1), transform 0.45s cubic-bezier(0.16, 1, 0.3, 1), background 0.2s ease, border-color 0.2s ease, border-radius 0.2s ease;
+      pointer-events: none;
+    }
+    html.tc-embedded .card {
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      transform-origin: center center;
+    }
+    .card.visible {
+      opacity: 1;
+      transform: translateY(0) scale(var(--overlay-scale));
+      pointer-events: auto;
+    }
+
+    .thumb-wrap {
+      position: relative;
+      width: 64px;
+      height: 64px;
+      flex-shrink: 0;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #111;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+    }
+    .thumb-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .thumb-fallback {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at center, #2d3436 0%, #111 80%);
+    }
+    .vinyl-icon {
+      width: 40px;
+      height: 40px;
+      animation: vinylSpin 8s linear infinite;
+      animation-play-state: paused;
+    }
+    .playing .vinyl-icon {
+      animation-play-state: running;
+    }
+    @keyframes vinylSpin {
+      100% { transform: rotate(360deg); }
+    }
+
+    .content {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .badge-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.8px;
+      text-transform: uppercase;
+      color: var(--accent-color);
+    }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent-color);
+      box-shadow: 0 0 8px var(--accent-color);
+    }
+    .playing .status-dot {
+      animation: pulseDot 1.8s ease-in-out infinite;
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.8); }
+    }
+
+    .spectrum {
+      display: inline-flex;
+      align-items: flex-end;
+      gap: 2px;
+      height: 16px;
+    }
+    .spec-bar {
+      width: 2.5px;
+      height: 2px;
+      background: var(--accent-color);
+      border-radius: 1.5px;
+      will-change: height;
+      opacity: 0.92;
+    }
+
+    .title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-color);
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .artist {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted-color);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .requester-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      align-self: flex-start;
+      margin-top: 2px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(var(--accent-rgb), 0.16);
+      color: var(--accent-color);
+      border: 1px solid rgba(var(--accent-rgb), 0.34);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    html[data-tc-host-theme="1"] .requester-pill {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: var(--card-border);
+    }
+
+    .progress-section {
+      margin-top: 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 4px;
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent-color);
+      border-radius: 2px;
+      transition: width 0.25s linear;
+      box-shadow: 0 0 6px var(--accent-color);
+    }
+    .time-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: var(--dim-color);
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="overlay-root" class="pos-bottom-left">
+    <div id="card" class="card">
+      <div id="thumb-container" class="thumb-wrap">
+        <img id="thumb-img" class="thumb-img" src="" alt="" style="display:none;" />
+        <div id="thumb-fallback" class="thumb-fallback">
+          <svg class="vinyl-icon" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="50" cy="50" r="46" stroke="rgba(255,255,255,0.25)" stroke-width="4" fill="#1e272e"/>
+            <circle cx="50" cy="50" r="34" stroke="rgba(255,255,255,0.12)" stroke-width="2"/>
+            <circle cx="50" cy="50" r="22" stroke="rgba(255,255,255,0.12)" stroke-width="2"/>
+            <circle cx="50" cy="50" r="14" fill="var(--accent-color)"/>
+            <circle cx="50" cy="50" r="4" fill="#ffffff"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="content">
+        <div class="badge-row">
+          <div class="status-badge">
+            <span class="status-dot"></span>
+            <span id="status-text">Now Playing</span>
+          </div>
+          <div id="spectrum" class="spectrum" aria-hidden="true">
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+          </div>
+        </div>
+
+        <div id="track-title" class="title">Waiting for music...</div>
+        <div id="track-artist" class="artist">CrowdDJ Media Player</div>
+
+        <div id="requester-pill" class="requester-pill">
+          <span id="requester-icon">🎧</span>
+          <span id="requester-name">Backup Playlist</span>
+        </div>
+
+        <div id="progress-container" class="progress-section">
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+          <div class="time-row">
+            <span id="time-elapsed">0:00</span>
+            <span id="time-duration">0:00</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script src="/overlay/assets/sdk.js"></script>
+<script>
+(function() {
+  const params = new URLSearchParams(window.location.search);
+  const qPos = params.get('pos');
+  const qScale = params.get('scale');
+  const qMode = params.get('mode');
+  const qAccent = params.get('accent');
+  const qOpacity = params.get('opacity');
+
+  const root = document.getElementById('overlay-root');
+  const card = document.getElementById('card');
+  const thumbWrap = document.getElementById('thumb-container');
+  const thumbImg = document.getElementById('thumb-img');
+  const thumbFallback = document.getElementById('thumb-fallback');
+  const statusText = document.getElementById('status-text');
+  const titleEl = document.getElementById('track-title');
+  const artistEl = document.getElementById('track-artist');
+  const requesterPill = document.getElementById('requester-pill');
+  const requesterIcon = document.getElementById('requester-icon');
+  const requesterName = document.getElementById('requester-name');
+  const spectrumEl = document.getElementById('spectrum');
+  const specBars = Array.from(document.querySelectorAll('#spectrum .spec-bar'));
+  const targetBands = new Array(specBars.length).fill(0);
+  const displayBands = new Array(specBars.length).fill(0);
+  const progressContainer = document.getElementById('progress-container');
+  const progressFill = document.getElementById('progress-fill');
+  const timeElapsed = document.getElementById('time-elapsed');
+  const timeDuration = document.getElementById('time-duration');
+
+  let currentStyle = {
+    position: 'Bottom-Left',
+    scale: 100,
+    display_mode: 'While Playing',
+    accent_color: '#6C5CE7',
+    bg_color: '#121218',
+    bg_opacity: 90,
+    card_radius: 18,
+    show_thumbnail: true,
+    show_requester: true,
+    show_progress: true,
+    show_spectrum: true
+  };
+  let currentState = null;
+  let currentElapsed = 0;
+  let currentDuration = 0;
+  let lastProgressTickAt = Date.now();
+  let isPlaying = false;
+  let lastTrackKey = '';
+  let trackChangeTimer = null;
+
+  function hexToRgbTuple(hex) {
+    let clean = String(hex || '#6C5CE7').replace('#', '').trim();
+    if (clean.length === 3) clean = clean.split('').map(function(c) { return c + c; }).join('');
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return '108, 92, 231';
+    const num = parseInt(clean, 16);
+    return [(num >> 16) & 255, (num >> 8) & 255, num & 255].join(', ');
+  }
+
+  function formatTime(seconds) {
+    if (!seconds || seconds < 0) return '0:00';
+    const s = Math.floor(seconds);
+    const mins = Math.floor(s / 60);
+    const secs = s % 60;
+    return mins + ':' + (secs < 10 ? '0' : '') + secs;
+  }
+
+  function updateProgressUI() {
+    if (currentDuration > 0) {
+      const clamped = Math.min(currentDuration, Math.max(0, currentElapsed));
+      const pct = (clamped / currentDuration) * 100;
+      progressFill.style.width = pct.toFixed(1) + '%';
+      timeElapsed.textContent = formatTime(clamped);
+      timeDuration.textContent = formatTime(currentDuration);
+    } else {
+      progressFill.style.width = '0%';
+      timeElapsed.textContent = formatTime(currentElapsed);
+      timeDuration.textContent = '0:00';
+    }
+  }
+
+  function clearSpectrum() {
+    for (let i = 0; i < targetBands.length; i++) targetBands[i] = 0;
+  }
+
+  function updateSpectrum(bands) {
+    if (!Array.isArray(bands) || specBars.length === 0) {
+      clearSpectrum();
+      return;
+    }
+    for (let i = 0; i < specBars.length; i++) {
+      const raw = i < bands.length ? Number(bands[i]) : 0;
+      targetBands[i] = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+    }
+  }
+
+  function applyMergedStyle(styleObj) {
+    const vals = (styleObj && styleObj.values) ? styleObj.values : {};
+    const merged = Object.assign({}, currentStyle, vals);
+
+    if (qPos) merged.position = qPos;
+    if (qScale) merged.scale = parseInt(qScale, 10) || 100;
+    if (qMode) merged.display_mode = qMode;
+    if (qAccent) merged.accent_color = qAccent;
+    if (qOpacity) merged.bg_opacity = parseInt(qOpacity, 10);
+
+    currentStyle = merged;
+
+    const posMap = {
+      'bottom-left': 'pos-bottom-left',
+      'bottom-center': 'pos-bottom-center',
+      'bottom-right': 'pos-bottom-right',
+      'top-left': 'pos-top-left',
+      'top-center': 'pos-top-center',
+      'top-right': 'pos-top-right'
+    };
+    const pKey = String(merged.position || 'Bottom-Left').toLowerCase().replace(/\s+/g, '-');
+    root.className = posMap[pKey] || 'pos-bottom-left';
+
+    const docStyle = document.documentElement.style;
+    const accent = String(merged.accent_color || '#6C5CE7');
+    docStyle.setProperty('--accent-color', accent);
+    docStyle.setProperty('--accent-rgb', hexToRgbTuple(accent));
+    docStyle.setProperty('--bg-rgb', hexToRgbTuple(merged.bg_color || '#121218'));
+    const op = (typeof merged.bg_opacity === 'number') ? merged.bg_opacity : 90;
+    docStyle.setProperty('--bg-opacity', String(Math.max(0, Math.min(100, op)) / 100));
+    const rad = (typeof merged.card_radius === 'number') ? merged.card_radius : 18;
+    docStyle.setProperty('--card-radius', Math.max(0, Math.min(36, rad)) + 'px');
+    const sc = (typeof merged.scale === 'number' && merged.scale > 0) ? merged.scale : 100;
+    docStyle.setProperty('--overlay-scale', (sc / 100).toFixed(2));
+
+    thumbWrap.classList.toggle('hidden', merged.show_thumbnail === false);
+    requesterPill.classList.toggle('hidden', merged.show_requester === false);
+    progressContainer.classList.toggle('hidden', merged.show_progress === false);
+    spectrumEl.classList.toggle('hidden', merged.show_spectrum === false);
+
+    if (currentState) {
+      renderThumbnail(currentState);
+      evaluateVisibility();
+    }
+  }
+
+  function renderThumbnail(st) {
+    if (st && st.thumbnail_url && currentStyle.show_thumbnail !== false) {
+      if (thumbImg.dataset.srcLoaded !== st.thumbnail_url) {
+        thumbImg.onload = function() {
+          thumbImg.style.display = 'block';
+          thumbFallback.style.display = 'none';
+        };
+        thumbImg.onerror = function() {
+          thumbImg.style.display = 'none';
+          thumbFallback.style.display = 'flex';
+        };
+        thumbImg.dataset.srcLoaded = st.thumbnail_url;
+        thumbImg.src = st.thumbnail_url;
+      } else {
+        thumbImg.style.display = 'block';
+        thumbFallback.style.display = 'none';
+      }
+    } else {
+      thumbImg.style.display = 'none';
+      thumbFallback.style.display = 'flex';
+    }
+  }
+
+  function evaluateVisibility() {
+    if (sdk.preview) {
+      card.classList.add('visible');
+      return;
+    }
+    const mode = String(currentStyle.display_mode || 'While Playing').toLowerCase();
+    const hasTrack = !!(currentState && currentState.title);
+    if (mode.includes('always')) {
+      card.classList.add('visible');
+    } else if (mode.includes('track change') || mode.includes('10s')) {
+      card.classList.toggle('visible', !!trackChangeTimer && hasTrack);
+    } else {
+      card.classList.toggle('visible', !!(hasTrack && currentState && currentState.playing && !currentState.paused));
+    }
+  }
+
+  function applyTrackState(st) {
+    if (!st) return;
+    currentState = st;
+    isPlaying = !!(st.playing && !st.paused);
+
+    if (isPlaying) {
+      card.classList.add('playing');
+      statusText.textContent = 'Now Playing';
+    } else if (st.paused) {
+      card.classList.remove('playing');
+      statusText.textContent = 'Paused';
+    } else {
+      card.classList.remove('playing');
+      statusText.textContent = 'CrowdDJ';
+    }
+
+    if (st.title) {
+      titleEl.textContent = st.title;
+      artistEl.textContent = st.artist || '';
+
+      const credit = String(st.requester || '').trim();
+      if (credit) {
+        requesterIcon.textContent = credit.indexOf('Discovered') >= 0 ? '✨' : '🎧';
+        requesterName.textContent = credit;
+        requesterPill.style.display = 'inline-flex';
+      } else {
+        requesterPill.style.display = 'none';
+      }
+    } else {
+      titleEl.textContent = 'No track playing';
+      artistEl.textContent = 'Waiting for song requests...';
+      requesterPill.style.display = 'none';
+    }
+
+    renderThumbnail(st);
+    currentElapsed = st.elapsed_sec || 0;
+    currentDuration = st.duration_sec || 0;
+    lastProgressTickAt = Date.now();
+    updateProgressUI();
+
+    const tKey = (st.track_id || '') + '|' + (st.title || '');
+    if (st.title && tKey !== lastTrackKey) {
+      lastTrackKey = tKey;
+      const mode = String(currentStyle.display_mode || '').toLowerCase();
+      if (mode.includes('track change') || mode.includes('10s')) {
+        if (trackChangeTimer) clearTimeout(trackChangeTimer);
+        trackChangeTimer = setTimeout(function() {
+          trackChangeTimer = null;
+          evaluateVisibility();
+        }, 10000);
+      }
+    }
+
+    if (!isPlaying) clearSpectrum();
+    evaluateVisibility();
+  }
+
+  function renderSpectrumLoop() {
+    const minH = 2;
+    const maxH = 16;
+    const now = Date.now();
+    for (let i = 0; i < specBars.length; i++) {
+      let target = isPlaying ? targetBands[i] : 0;
+      if (sdk.preview && isPlaying) {
+        target = 0.25 + 0.55 * Math.abs(Math.sin(now / 260 + i * 0.65));
+      }
+      const curr = displayBands[i];
+      const next = target > curr ? curr + (target - curr) * 0.55 : curr + (target - curr) * 0.22;
+      displayBands[i] = next < 0.005 ? 0 : next;
+      const h = minH + displayBands[i] * (maxH - minH);
+      specBars[i].style.height = h.toFixed(1) + 'px';
+    }
+    requestAnimationFrame(renderSpectrumLoop);
+  }
+  requestAnimationFrame(renderSpectrumLoop);
+
+  setInterval(function() {
+    if (!isPlaying || currentDuration <= 0 || sdk.preview) return;
+    const now = Date.now();
+    const dt = (now - lastProgressTickAt) / 1000;
+    lastProgressTickAt = now;
+    if (dt > 0 && dt < 2) {
+      currentElapsed = Math.min(currentDuration, currentElapsed + dt);
+      updateProgressUI();
+    }
+  }, 250);
+
+  const sdk = window.TownCrierOverlay.connect({
+    widgetId: 'now_playing',
+    events: ['now_playing', 'spectrum']
+  });
+
+  sdk.onStyle(function(styleObj) {
+    applyMergedStyle(styleObj);
+  });
+
+  sdk.onEvent('now_playing', function(payload) {
+    applyTrackState(payload);
+  });
+
+  sdk.onEvent('spectrum', function(payload) {
+    if (payload && Array.isArray(payload.bands)) {
+      updateSpectrum(payload.bands);
+    }
+  });
+
+  if (sdk.preview) {
+    applyTrackState({
+      playing: true,
+      paused: false,
+      track_id: 'preview-1',
+      title: 'Midnight Neon Drive (Synthwave)',
+      artist: 'Neon Pulse • RetroFM',
+      requester: 'Requested by @Viewer42 • Discovered by @NightOwl',
+      elapsed_sec: 84,
+      duration_sec: 215
+    });
+  }
+})();
+</script>
+</body>
+</html>
