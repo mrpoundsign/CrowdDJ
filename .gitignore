@@ -10,6 +10,11 @@ dist/
 *.dll
 *.so
 *.dylib
+*.syso
+cmd/installer/payload/*
+!cmd/installer/payload/placeholder.txt
+**/payload/payload.tar.*
+**/payload/payload.zip
 
 # Test artifacts
 *.test

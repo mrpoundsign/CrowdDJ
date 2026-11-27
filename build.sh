@@ -35,6 +35,10 @@ done
 
 mkdir -p "$BIN_DIR"
 
+if command -v git &>/dev/null && [ -d "$ROOT_DIR/.git" ] && [ -d "$ROOT_DIR/.githooks" ]; then
+    git -C "$ROOT_DIR" config core.hooksPath .githooks 2>/dev/null || true
+fi
+
 run_lint() {
     echo "==> Verifying code modernizations (go fix -diff)..."
     local diff_out
@@ -61,15 +65,28 @@ run_test() {
     echo "✓ All tests passed!"
 }
 
-compile_win_syso() {
-    local rc_dir="$1"
-    local out_syso="$2"
-    if command -v x86_64-w64-mingw32-windres &>/dev/null && [ -f "$ROOT_DIR/assets/icon.ico" ]; then
-        local rc_file="$rc_dir/icon.rc"
-        echo 'IDI_ICON1 ICON "../../assets/icon.ico"' > "$rc_file"
-        (cd "$rc_dir" && x86_64-w64-mingw32-windres icon.rc -O coff -o "$out_syso")
-        rm -f "$rc_file"
+generate_winres_syso() {
+    local out_prefix="$1"
+    local product_name="$2"
+    local description="$3"
+    local orig_filename="$4"
+    local icon_path="$ROOT_DIR/assets/icon.png"
+    if [ ! -f "$icon_path" ]; then
+        return 0
     fi
+    local ver="${VERSION:-0.1.0}"
+    ver="${ver#v}"
+    local file_ver="${ver%%-*}"
+    go tool go-winres simply \
+        --arch amd64 \
+        --out "$out_prefix" \
+        --icon "$icon_path" \
+        --manifest gui \
+        --product-name "$product_name" \
+        --file-description "$description" \
+        --product-version "$ver" \
+        --file-version "$file_ver" \
+        --original-filename "$orig_filename"
 }
 
 build_win() {
@@ -80,8 +97,8 @@ build_win() {
     fi
 
     local core_syso="$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"
-    trap 'rm -f "$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/crowddj/icon.rc"' RETURN
-    compile_win_syso "$ROOT_DIR/cmd/crowddj" "$core_syso"
+    trap 'rm -f "$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"' RETURN
+    generate_winres_syso "$ROOT_DIR/cmd/crowddj/rsrc" "CrowdDJ" "CrowdDJ Interactive Livestream Song Request System" "CrowdDJ.exe"
 
     mkdir -p "$BIN_DIR"
     if [ -f "$BIN_OUTPUT" ]; then
@@ -114,25 +131,30 @@ clean_installer_payload() {
     mkdir -p "$payload_dir"
     find "$payload_dir" -mindepth 1 ! -name 'placeholder.txt' -exec rm -rf {} + 2>/dev/null || true
     touch "$payload_dir/placeholder.txt"
-    rm -f "$ROOT_DIR/cmd/installer/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/installer/icon.rc"
+    rm -rf "$BUILD_DIR/installer_payload_stage_win"
+    rm -f "$ROOT_DIR/cmd/installer/rsrc_windows_amd64.syso"
 }
 
 build_installer() {
     build_win
 
     local inst_payload_dir="$ROOT_DIR/cmd/installer/payload"
-    local installer_syso="$ROOT_DIR/cmd/installer/rsrc_windows_amd64.syso"
+    local stage_dir="$BUILD_DIR/installer_payload_stage_win"
     clean_installer_payload
     trap 'clean_installer_payload' RETURN
 
-    compile_win_syso "$ROOT_DIR/cmd/installer" "$installer_syso"
+    generate_winres_syso "$ROOT_DIR/cmd/installer/rsrc" "CrowdDJ Setup" "CrowdDJ Guided Setup Installer" "CrowdDJ-Setup.exe"
 
-    echo "==> Staging Windows payload for setup installer..."
-    mkdir -p "$DIST_DIR"
-    cp -f "$BIN_OUTPUT" "$inst_payload_dir/crowddj-core.exe"
-    [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$inst_payload_dir/plugin.json"
-    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$inst_payload_dir/LICENSE"
-    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$inst_payload_dir/FyneApp.toml"
+    echo "==> Packing compressed Windows payload for setup installer..."
+    mkdir -p "$DIST_DIR" "$stage_dir"
+    cp -f "$BIN_OUTPUT" "$stage_dir/crowddj-core.exe"
+    [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$stage_dir/plugin.json"
+    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$stage_dir/LICENSE"
+    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$stage_dir/FyneApp.toml"
+    go run github.com/mrpoundsign/appinstaller/cmd/packpayload \
+        -src "$stage_dir" \
+        -out "$inst_payload_dir/payload.tar.zst"
+    rm -rf "$stage_dir"
 
     echo "==> Building Fyne GUI installer CrowdDJ-Setup.exe v${VERSION}..."
     CC=x86_64-w64-mingw32-gcc \
