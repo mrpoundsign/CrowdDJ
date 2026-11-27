@@ -173,7 +173,7 @@ func createTestServer(t *testing.T, port int, token string) (*Server, *mockContr
 
 func TestServerLifecycle(t *testing.T) {
 	srv, _ := createTestServer(t, 0, "")
-	defer srv.Stop()
+	defer func() { _ = srv.Stop() }()
 
 	if !srv.IsRunning() {
 		t.Errorf("expected server to be running")
@@ -207,7 +207,7 @@ func TestServerLifecycle(t *testing.T) {
 
 func TestApiStatusAndControl(t *testing.T) {
 	srv, ctrl := createTestServer(t, 0, "")
-	defer srv.Stop()
+	defer func() { _ = srv.Stop() }()
 
 	client := &http.Client{Timeout: 3 * time.Second}
 
@@ -216,7 +216,7 @@ func TestApiStatusAndControl(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/status failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK, got %d", resp.StatusCode)
@@ -265,7 +265,7 @@ func TestApiStatusAndControl(t *testing.T) {
 		if err := json.NewDecoder(postResp.Body).Decode(&snap); err != nil {
 			t.Fatalf("decode control response for %s failed: %v", tc.payload, err)
 		}
-		postResp.Body.Close()
+		_ = postResp.Body.Close()
 
 		ctrl.mu.Lock()
 		last := ctrl.lastAction
@@ -287,7 +287,7 @@ func TestApiStatusAndControl(t *testing.T) {
 
 func TestOverlayPages(t *testing.T) {
 	srv, _ := createTestServer(t, 0, "")
-	defer srv.Stop()
+	defer func() { _ = srv.Stop() }()
 
 	client := &http.Client{Timeout: 3 * time.Second}
 
@@ -296,7 +296,7 @@ func TestOverlayPages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /overlay/nowplaying failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK, got %d", resp.StatusCode)
@@ -318,7 +318,7 @@ func TestOverlayPages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /overlay/designer failed: %v", err)
 	}
-	defer dResp.Body.Close()
+	defer func() { _ = dResp.Body.Close() }()
 
 	if dResp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK for designer, got %d", dResp.StatusCode)
@@ -332,7 +332,7 @@ func TestOverlayPages(t *testing.T) {
 
 func TestOverlayStyleGetAndPost(t *testing.T) {
 	srv, _ := createTestServer(t, 0, "")
-	defer srv.Stop()
+	defer func() { _ = srv.Stop() }()
 
 	client := &http.Client{Timeout: 3 * time.Second}
 
@@ -341,7 +341,7 @@ func TestOverlayStyleGetAndPost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/overlay/style failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK, got %d", resp.StatusCode)
@@ -372,7 +372,7 @@ func TestOverlayStyleGetAndPost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /api/overlay/style failed: %v", err)
 	}
-	defer postResp.Body.Close()
+	defer func() { _ = postResp.Body.Close() }()
 
 	if postResp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK, got %d", postResp.StatusCode)
@@ -397,7 +397,7 @@ func TestOverlayStyleGetAndPost(t *testing.T) {
 
 func TestAuthTokenProtection(t *testing.T) {
 	srv, _ := createTestServer(t, 0, "secret-token-123")
-	defer srv.Stop()
+	defer func() { _ = srv.Stop() }()
 
 	client := &http.Client{Timeout: 3 * time.Second}
 
@@ -406,7 +406,7 @@ func TestAuthTokenProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/status failed: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("expected 401 Unauthorized, got %d", resp.StatusCode)
 	}
@@ -416,7 +416,7 @@ func TestAuthTokenProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/status with token query failed: %v", err)
 	}
-	respWithQuery.Body.Close()
+	_ = respWithQuery.Body.Close()
 	if respWithQuery.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK with query token, got %d", respWithQuery.StatusCode)
 	}
@@ -428,7 +428,7 @@ func TestAuthTokenProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/status with Bearer auth failed: %v", err)
 	}
-	respWithAuth.Body.Close()
+	_ = respWithAuth.Body.Close()
 	if respWithAuth.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK with Bearer auth, got %d", respWithAuth.StatusCode)
 	}
@@ -436,19 +436,19 @@ func TestAuthTokenProtection(t *testing.T) {
 
 func TestBroadcastTestAlert(t *testing.T) {
 	srv, _ := createTestServer(t, 0, "")
-	defer srv.Stop()
+	defer func() { _ = srv.Stop() }()
 
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Post(srv.Addr()+"/api/overlay/test", "application/json", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatalf("POST /api/overlay/test failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected 200 OK, got %d", resp.StatusCode)
 	}
-	var res map[string]interface{}
+	var res map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&res)
 	if res["success"] != true {
 		t.Errorf("expected success true, got %v", res)
@@ -457,7 +457,7 @@ func TestBroadcastTestAlert(t *testing.T) {
 
 func TestWebSocketCommunication(t *testing.T) {
 	srv, ctrl := createTestServer(t, 0, "")
-	defer srv.Stop()
+	defer func() { _ = srv.Stop() }()
 
 	u, err := url.Parse(srv.Addr())
 	if err != nil {
@@ -469,7 +469,7 @@ func TestWebSocketCommunication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("websocket.Dial failed: %v", err)
 	}
-	defer ws.Close()
+	defer func() { _ = ws.Close() }()
 
 	// Wait for client registry update
 	time.Sleep(50 * time.Millisecond)
@@ -478,7 +478,7 @@ func TestWebSocketCommunication(t *testing.T) {
 	}
 
 	// Read initial message
-	var initMsg map[string]interface{}
+	var initMsg map[string]any
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if err := websocket.JSON.Receive(ws, &initMsg); err != nil {
 		t.Fatalf("receive initial ws msg failed: %v", err)
@@ -494,7 +494,7 @@ func TestWebSocketCommunication(t *testing.T) {
 		t.Fatalf("send ws action failed: %v", err)
 	}
 
-	var toggleBroadcast map[string]interface{}
+	var toggleBroadcast map[string]any
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if err := websocket.JSON.Receive(ws, &toggleBroadcast); err != nil {
 		t.Fatalf("receive toggle_play broadcast failed: %v", err)
@@ -515,7 +515,7 @@ func TestWebSocketCommunication(t *testing.T) {
 	if err := websocket.JSON.Send(ws, ControlAction{Action: "get_state"}); err != nil {
 		t.Fatalf("send get_state failed: %v", err)
 	}
-	var stateReply map[string]interface{}
+	var stateReply map[string]any
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if err := websocket.JSON.Receive(ws, &stateReply); err != nil {
 		t.Fatalf("receive get_state reply failed: %v", err)
@@ -535,12 +535,12 @@ func TestWebSocketCommunication(t *testing.T) {
 	if err := websocket.JSON.Send(ws, ControlAction{Action: "close_requests"}); err != nil {
 		t.Fatalf("send close_requests failed: %v", err)
 	}
-	var closeBroadcast map[string]interface{}
+	var closeBroadcast map[string]any
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if err := websocket.JSON.Receive(ws, &closeBroadcast); err != nil {
 		t.Fatalf("receive close_requests broadcast failed: %v", err)
 	}
-	stateObj, _ := closeBroadcast["state"].(map[string]interface{})
+	stateObj, _ := closeBroadcast["state"].(map[string]any)
 	if stateObj == nil || stateObj["accepting_requests"] != false {
 		t.Errorf("expected broadcast state accepting_requests=false, got %v", closeBroadcast["state"])
 	}
@@ -553,7 +553,7 @@ func TestWebSocketCommunication(t *testing.T) {
 
 	// Broadcast real-time spectrum bands and verify WebSocket client receives them
 	srv.BroadcastSpectrum([]float32{0.1, 0.5, 0.9})
-	var specMsg map[string]interface{}
+	var specMsg map[string]any
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if err := websocket.JSON.Receive(ws, &specMsg); err != nil {
 		t.Fatalf("receive spectrum broadcast failed: %v", err)
@@ -561,7 +561,7 @@ func TestWebSocketCommunication(t *testing.T) {
 	if specMsg["type"] != "spectrum" {
 		t.Errorf("expected spectrum msg type 'spectrum', got %v", specMsg["type"])
 	}
-	bands, ok := specMsg["bands"].([]interface{})
+	bands, ok := specMsg["bands"].([]any)
 	if !ok || len(bands) != 3 {
 		t.Errorf("expected 3 spectrum bands, got %v", specMsg["bands"])
 	}

@@ -61,7 +61,7 @@ type StoredCookie struct {
 	Value    string    `json:"value"`
 	Domain   string    `json:"domain"`
 	Path     string    `json:"path"`
-	Expires  time.Time `json:"expires,omitempty"`
+	Expires  time.Time `json:"expires"`
 	Secure   bool      `json:"secure"`
 	HttpOnly bool      `json:"http_only"`
 }
@@ -428,8 +428,8 @@ func stripQueryParams(rawQuery string, dropKeys ...string) string {
 			continue
 		}
 		key := part
-		if idx := strings.IndexByte(part, '='); idx >= 0 {
-			key = part[:idx]
+		if before, _, ok := strings.Cut(part, "="); ok {
+			key = before
 		}
 		if unescaped, err := url.QueryUnescape(key); err == nil {
 			key = unescaped

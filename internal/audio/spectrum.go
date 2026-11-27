@@ -14,7 +14,7 @@ const (
 var hannWindow [SpectrumFFTSize]float64
 
 func init() {
-	for i := 0; i < SpectrumFFTSize; i++ {
+	for i := range SpectrumFFTSize {
 		hannWindow[i] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/float64(SpectrumFFTSize-1)))
 	}
 }
@@ -63,7 +63,7 @@ func ComputeSpectrumBands(samples []float32, sampleRate int) []float32 {
 	)
 	logRatio := math.Pow(maxFreq/minFreq, 1.0/float64(SpectrumBandCount))
 
-	for b := 0; b < SpectrumBandCount; b++ {
+	for b := range SpectrumBandCount {
 		fLow := minFreq * math.Pow(logRatio, float64(b))
 		fHigh := minFreq * math.Pow(logRatio, float64(b+1))
 
@@ -137,7 +137,7 @@ func fftRadix2(re, im []float64) {
 		for start := 0; start < n; start += size {
 			wRe := 1.0
 			wIm := 0.0
-			for k := 0; k < half; k++ {
+			for k := range half {
 				even := start + k
 				odd := even + half
 

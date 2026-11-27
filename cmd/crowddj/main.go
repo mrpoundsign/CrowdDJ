@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"slices"
@@ -16,7 +17,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
 )
 
-func main() {
+func run() error {
 	logPath, err := logging.Init("")
 	if err != nil {
 		log.Printf("Warning: failed to initialize log file: %v", err)
@@ -48,15 +49,23 @@ func main() {
 			log.Printf("CrowdDJ plugin exited with error: %v", runErr)
 		}
 		_ = p.Shutdown()
-		return
+		return nil
 	}
 
 	mainWindow, err := ui.NewMainWindow(cfg, resolver)
 	if err != nil {
-		log.Fatalf("Fatal: failed to initialize CrowdDJ main window: %v", err)
+		return fmt.Errorf("failed to initialize CrowdDJ main window: %w", err)
 	}
 	defer mainWindow.Close()
 	mainWindow.SetYouTubeSessionProvider(ytProvider)
 
 	mainWindow.ShowAndRun()
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Printf("Fatal: %v", err)
+		os.Exit(1)
+	}
 }

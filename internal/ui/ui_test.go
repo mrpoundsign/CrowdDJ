@@ -21,6 +21,7 @@ import (
 	"github.com/mrpoundsign/CrowdDJ/internal/platform"
 	"github.com/mrpoundsign/CrowdDJ/internal/queue"
 	"github.com/mrpoundsign/CrowdDJ/internal/streamdeck"
+	"github.com/mrpoundsign/CrowdDJ/internal/towncrierlink"
 	"github.com/mrpoundsign/CrowdDJ/internal/ws"
 )
 
@@ -36,7 +37,7 @@ func TestUIComponentsBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create audio player: %v", err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 
 	res := media.NewMockResolver()
 	vs := queue.NewVoteSkip()
@@ -97,8 +98,11 @@ func TestUIComponentsBuild(t *testing.T) {
 
 	// 6. Test OverlaysTabView build, refresh and controls
 	tmpSDDir := t.TempDir()
+	tmpTCNativeDir := t.TempDir()
+	tmpTCPluginDir := t.TempDir()
 	overlaysView := NewOverlaysTabView(testWin, cfg, mw.wsServer, nil)
 	overlaysView.SetStreamDeckPluginsDir(tmpSDDir)
+	overlaysView.SetTownCrierDirs(tmpTCNativeDir, tmpTCPluginDir)
 	overlaysObj := overlaysView.Build()
 	if overlaysObj == nil {
 		t.Errorf("OverlaysTabView.Build returned nil")
@@ -109,6 +113,9 @@ func TestUIComponentsBuild(t *testing.T) {
 	if overlaysView.sdStatusLbl == nil || overlaysView.sdInstallBtn == nil {
 		t.Fatalf("expected stream deck status label and install button to be initialized")
 	}
+	if overlaysView.tcStatusLbl == nil || overlaysView.tcInstallBtn == nil || overlaysView.tcRemoveBtn == nil {
+		t.Fatalf("expected towncrier integration controls to be initialized")
+	}
 
 	// Click install Stream Deck plugin
 	test.Tap(overlaysView.sdInstallBtn)
@@ -116,6 +123,19 @@ func TestUIComponentsBuild(t *testing.T) {
 		t.Errorf("expected Stream Deck plugin to be installed in %s", tmpSDDir)
 	}
 	overlaysView.Refresh()
+
+	// Click Register in TownCrier and then Remove Link
+	test.Tap(overlaysView.tcInstallBtn)
+	if linked, _ := towncrierlink.IsLinked(tmpTCNativeDir); !linked {
+		t.Errorf("expected TownCrier link to be created in %s", tmpTCNativeDir)
+	}
+	if _, err := os.Stat(filepath.Join(tmpTCPluginDir, towncrierlink.ManifestFileName)); err != nil {
+		t.Errorf("expected plugin.json created in %s: %v", tmpTCPluginDir, err)
+	}
+	test.Tap(overlaysView.tcRemoveBtn)
+	if linked, _ := towncrierlink.IsLinked(tmpTCNativeDir); linked {
+		t.Errorf("expected TownCrier link to be removed from %s", tmpTCNativeDir)
+	}
 
 	// Test action buttons
 	test.Tap(overlaysView.copyOverlayBtn)
@@ -895,7 +915,7 @@ func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
 		t.Fatalf("OpenPlaylistDB: %v", err)
 	}
 	existing := make([]*media.Track, 0, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		tr := &media.Track{
 			ID:       fmt.Sprintf("track_%02d", i),
 			Title:    fmt.Sprintf("Track %02d", i),
@@ -968,7 +988,7 @@ func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
 	}
 
 	// Verify the first 10 tracks kept their exact initial shuffled order (no second shuffle!)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if afterSnap.BackupQueue[i].ID != initialOrder[i] {
 			t.Fatalf("backup track order changed at index %d: before=%q after=%q (playlist was re-shuffled!)",
 				i, initialOrder[i], afterSnap.BackupQueue[i].ID)

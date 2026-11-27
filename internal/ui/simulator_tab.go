@@ -108,7 +108,7 @@ func (v *SimulatorTabView) handleSend() {
 	res := v.sim.Send(user, role, text)
 	if res.Handled {
 		if res.Reply != "" {
-			v.logAppend(fmt.Sprintf("  🤖 [Bot Reply]: %s", res.Reply))
+			v.logAppend("  🤖 [Bot Reply]: " + res.Reply)
 		}
 		if res.Action != "" {
 			v.logAppend(fmt.Sprintf("  ⚡ [Triggered Action]: %s", res.Action))

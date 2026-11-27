@@ -219,7 +219,7 @@ func (m *OAuthManager) RequestDeviceCode(ctx context.Context, scopes []string) (
 	if err != nil {
 		return nil, fmt.Errorf("request device code: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
@@ -336,7 +336,7 @@ func (m *OAuthManager) RefreshToken(ctx context.Context, refreshToken string) (*
 	if err != nil {
 		return nil, fmt.Errorf("refresh token: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
@@ -379,7 +379,7 @@ func (m *OAuthManager) FetchAuthenticatedUser(ctx context.Context) (userID, logi
 	if err != nil {
 		return "", "", "", fmt.Errorf("fetch user info: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)

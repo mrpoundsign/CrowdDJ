@@ -46,10 +46,7 @@ func (v *VoteSkip) CastVote(trackID, username string, votesRequired int) (int, i
 
 	v.voters[cleanUser] = struct{}{}
 	votes := len(v.voters)
-	needed := votesRequired
-	if needed < 1 {
-		needed = 1
-	}
+	needed := max(votesRequired, 1)
 
 	triggered := votes >= needed
 	return votes, needed, triggered

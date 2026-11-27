@@ -3,6 +3,7 @@ package queue
 import (
 	"errors"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,11 +13,11 @@ import (
 )
 
 var (
-	ErrQueueFull          = errors.New("the request queue is full")
-	ErrUserLimitReached   = errors.New("you have reached your maximum active song requests")
-	ErrTrackNotFound      = errors.New("track not found")
-	ErrRequestsDisabled   = errors.New("song requests are currently closed")
-	ErrUserLevelTooLow    = errors.New("your chat user level does not meet the minimum required for song requests")
+	ErrQueueFull        = errors.New("the request queue is full")
+	ErrUserLimitReached = errors.New("you have reached your maximum active song requests")
+	ErrTrackNotFound    = errors.New("track not found")
+	ErrRequestsDisabled = errors.New("song requests are currently closed")
+	ErrUserLevelTooLow  = errors.New("your chat user level does not meet the minimum required for song requests")
 )
 
 // QueueSnapshot provides a point-in-time immutable copy of the player state and queues.
@@ -189,8 +190,8 @@ func (m *Manager) RemoveUserLastRequest(username string) (*media.Track, error) {
 	defer m.mu.Unlock()
 
 	userClean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
-	for i := len(m.requests) - 1; i >= 0; i-- {
-		t := m.requests[i]
+	for i, t := range slices.Backward(m.requests) {
+
 		if strings.ToLower(strings.TrimPrefix(strings.TrimSpace(t.Requester), "@")) == userClean {
 			m.requests = append(m.requests[:i], m.requests[i+1:]...)
 			return t, nil

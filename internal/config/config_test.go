@@ -205,7 +205,7 @@ func TestSaveUnitTestSafetyGuard(t *testing.T) {
 	}
 	nonTempDir := filepath.Join(home, ".crowddj-safety-test")
 	_ = os.MkdirAll(nonTempDir, 0755)
-	defer os.RemoveAll(nonTempDir)
+	defer func() { _ = os.RemoveAll(nonTempDir) }()
 
 	t.Setenv("CROWDDJ_CONFIG_DIR", nonTempDir)
 

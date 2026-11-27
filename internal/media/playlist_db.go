@@ -59,11 +59,11 @@ func OpenPlaylistDB() (*PlaylistDB, error) {
 	}
 
 	if _, err := db.Exec("PRAGMA journal_mode=WAL;"); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("set wal journal mode: %w", err)
 	}
 	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("set busy timeout: %w", err)
 	}
 
@@ -84,12 +84,12 @@ CREATE TABLE IF NOT EXISTS backup_tracks (
     removed INTEGER NOT NULL DEFAULT 0
 );`
 	if _, err := db.Exec(createTableQuery); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("create backup_tracks table: %w", err)
 	}
 
 	if err := ensureBackupTracksColumns(db); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("migrate backup_tracks schema: %w", err)
 	}
 
@@ -104,7 +104,7 @@ func ensureBackupTracksColumns(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	hasDiscoveredBy := false
 	for rows.Next() {
@@ -177,7 +177,7 @@ func (p *PlaylistDB) MigrateFromJSONIfEmpty() (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("begin migration tx: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.Prepare(`
 INSERT OR REPLACE INTO backup_tracks (
@@ -187,7 +187,7 @@ INSERT OR REPLACE INTO backup_tracks (
 	if err != nil {
 		return 0, fmt.Errorf("prepare insert track: %w", err)
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 
 	inserted := 0
 	for _, t := range cached {
@@ -260,7 +260,7 @@ func (p *PlaylistDB) LoadActiveBackupTracks() ([]*Track, error) {
 	if err != nil {
 		return nil, fmt.Errorf("query active backup tracks: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var tracks []*Track
 	for rows.Next() {
@@ -384,7 +384,7 @@ func (p *PlaylistDB) ImportTracks(tracks []*Track, replace bool) (int, int, erro
 	if err != nil {
 		return 0, 0, fmt.Errorf("begin import tx: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if replace {
 		if _, err := tx.Exec("DELETE FROM backup_tracks"); err != nil {
@@ -401,7 +401,7 @@ func (p *PlaylistDB) ImportTracks(tracks []*Track, replace bool) (int, int, erro
 		var id, webpage, stream string
 		var removed int
 		if err := rows.Scan(&id, &webpage, &stream, &removed); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return 0, 0, fmt.Errorf("scan existing track: %w", err)
 		}
 		if id != "" {
@@ -415,10 +415,10 @@ func (p *PlaylistDB) ImportTracks(tracks []*Track, replace bool) (int, int, erro
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return 0, 0, fmt.Errorf("iterate existing tracks: %w", err)
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	var maxOrder int
 	_ = tx.QueryRow("SELECT COALESCE(MAX(sort_order), 0) FROM backup_tracks").Scan(&maxOrder)
@@ -431,7 +431,7 @@ INSERT INTO backup_tracks (
 	if err != nil {
 		return 0, 0, fmt.Errorf("prepare insert track: %w", err)
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 
 	var added, skippedRemoved int
 	for _, t := range tracks {

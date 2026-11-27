@@ -5,7 +5,7 @@
   "author": "mrpoundsign",
   "description": "Stream song requests, backup playlists, YouTube Music playback, TTS audio ducking, and OBS Now Playing overlay.",
   "binaries": {
-    "windows/amd64": "crowddj.exe",
+    "windows/amd64": "CrowdDJ.exe",
     "linux/amd64": "crowddj",
     "darwin/arm64": "crowddj",
     "darwin/amd64": "crowddj"

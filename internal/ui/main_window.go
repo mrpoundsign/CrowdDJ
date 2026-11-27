@@ -661,7 +661,8 @@ func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count
 }
 
 func (mw *MainWindow) resumeOrPlay() {
-	if mw.cuedPaused.Load() {
+	switch {
+	case mw.cuedPaused.Load():
 		curr := mw.queueMgr.CurrentTrack()
 		mw.cuedPaused.Store(false)
 		if curr != nil && curr.IsBackup && mw.cfg.RequestsCutIn && mw.queueMgr.Snapshot().TotalRequestCount > 0 {
@@ -674,11 +675,11 @@ func (mw *MainWindow) resumeOrPlay() {
 			return
 		}
 		mw.playNext(false)
-	} else if mw.player.IsPaused() {
+	case mw.player.IsPaused():
 		mw.player.Resume()
 		mw.updateTransportUI()
 		mw.refreshViews()
-	} else if !mw.player.IsPlaying() {
+	case !mw.player.IsPlaying():
 		mw.playNext(false)
 	}
 }
@@ -742,7 +743,7 @@ func (mw *MainWindow) updateTransportUI() {
 		if curr.DiscoveredBy != "" {
 			subText = fmt.Sprintf("%s • Discovered by @%s", curr.Artist, strings.TrimPrefix(curr.DiscoveredBy, "@"))
 		} else {
-			subText = fmt.Sprintf("%s • Backup Playlist", curr.Artist)
+			subText = curr.Artist + " • Backup Playlist"
 		}
 	} else {
 		requester := curr.Requester
@@ -1184,7 +1185,7 @@ func (mw *MainWindow) SnapshotState() ws.StateSnapshot {
 	}
 
 	var isPlaying, isPaused bool
-	var vol float32 = mw.cfg.Volume
+	vol := mw.cfg.Volume
 	if mw.player != nil {
 		isPlaying = mw.player.IsPlaying()
 		vol = mw.player.Volume()

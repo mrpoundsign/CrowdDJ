@@ -114,7 +114,7 @@ func loadOrFetchThumbnail(thumbURL string) (fyne.Resource, bool) {
 		}
 		return nil, false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil || len(data) == 0 {

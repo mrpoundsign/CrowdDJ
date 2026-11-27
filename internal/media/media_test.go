@@ -433,11 +433,12 @@ func TestSearchVideoIDLimitToMusic(t *testing.T) {
 }
 
 func TestSelectBestAudioFormatPremiumPriority(t *testing.T) {
-	formats := youtube.FormatList{
-		{ItagNo: 140, MimeType: `audio/mp4; codecs="mp4a.40.2"`, Bitrate: 129000},
-		{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, Bitrate: 160000},
-		{ItagNo: 141, MimeType: `audio/mp4; codecs="mp4a.40.2"`, Bitrate: 256000},
-	}
+	formats := make(youtube.FormatList, 0, 4)
+	formats = append(formats,
+		youtube.Format{ItagNo: 140, MimeType: `audio/mp4; codecs="mp4a.40.2"`, Bitrate: 129000},
+		youtube.Format{ItagNo: 251, MimeType: `audio/webm; codecs="opus"`, Bitrate: 160000},
+		youtube.Format{ItagNo: 141, MimeType: `audio/mp4; codecs="mp4a.40.2"`, Bitrate: 256000},
+	)
 	chosen, err := selectBestAudioFormat(formats)
 	if err != nil {
 		t.Fatalf("selectBestAudioFormat failed: %v", err)
@@ -446,7 +447,9 @@ func TestSelectBestAudioFormatPremiumPriority(t *testing.T) {
 		t.Errorf("expected Premium AAC itag 141 over itag 251, got itag %d", chosen.ItagNo)
 	}
 
-	formatsWith774 := append(formats, youtube.Format{ItagNo: 774, MimeType: `audio/webm; codecs="opus"`, Bitrate: 256000})
+	formatsWith774 := make(youtube.FormatList, 0, len(formats)+1)
+	formatsWith774 = append(formatsWith774, formats...)
+	formatsWith774 = append(formatsWith774, youtube.Format{ItagNo: 774, MimeType: `audio/webm; codecs="opus"`, Bitrate: 256000})
 	chosen, err = selectBestAudioFormat(formatsWith774)
 	if err != nil {
 		t.Fatalf("selectBestAudioFormat failed: %v", err)
@@ -477,7 +480,7 @@ func TestLiveYouTubeNativeResolveAndStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenAudioStream failed for %s: %v", track.ID, err)
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	var decodedSamples int
 	var peakAmp float32
@@ -570,7 +573,7 @@ func TestOpenHTTPStreamFollowsALRRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openHTTPStream failed: %v", err)
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	got, err := io.ReadAll(rc)
 	if err != nil {
@@ -600,7 +603,7 @@ func TestOpenHTTPStreamRejectsNonAudioBody(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "unsupported audio container header") {
 		if rc != nil {
-			rc.Close()
+			_ = rc.Close()
 		}
 		t.Fatalf("expected unsupported audio container header error, got %v", err)
 	}
@@ -651,7 +654,7 @@ func TestResumableHTTPBodyPrematureEOFWithBytes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("openHTTPStream failed: %v", err)
 			}
-			defer rc.Close()
+			defer func() { _ = rc.Close() }()
 
 			// Read with a large buffer so splitEOFReader delivers bytes + io.EOF in the same Read call.
 			var out bytes.Buffer
@@ -737,7 +740,7 @@ func TestResumableHTTPBodyMidStreamALRAndRefreshOn403(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openHTTPStream failed: %v", err)
 		}
-		defer rc.Close()
+		defer func() { _ = rc.Close() }()
 
 		got, err := io.ReadAll(rc)
 		if err != nil {
@@ -782,7 +785,7 @@ func TestResumableHTTPBodyMidStreamALRAndRefreshOn403(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openHTTPStream failed: %v", err)
 		}
-		defer rc.Close()
+		defer func() { _ = rc.Close() }()
 
 		_, readErr := io.ReadAll(rc)
 		if readErr == nil || !strings.Contains(readErr.Error(), "403") {
@@ -831,7 +834,7 @@ func TestResumableHTTPBodyChunkedMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openHTTPStream failed: %v", err)
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	got, err := io.ReadAll(rc)
 	if err != nil {
@@ -875,7 +878,7 @@ func TestResumableHTTPBodyHandles200OnRangeResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openHTTPStream failed: %v", err)
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	got, err := io.ReadAll(rc)
 	if err != nil {

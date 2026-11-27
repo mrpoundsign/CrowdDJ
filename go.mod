@@ -3,11 +3,12 @@ module github.com/mrpoundsign/CrowdDJ
 go 1.27.1
 
 require (
-	fyne.io/fyne/v2 v2.8.2
+	fyne.io/fyne/v2 v2.8.3
 	github.com/gempir/go-twitch-irc/v4 v4.4.1
 	github.com/gen2brain/malgo v0.11.26
 	github.com/kkdai/youtube/v2 v2.10.8
-	github.com/mrpoundsign/appinstaller v0.0.1
+	github.com/mrpoundsign/TownCrier v0.0.16-0.20261127005801-241551e96067
+	github.com/mrpoundsign/appinstaller v0.1.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tphakala/go-opus v1.4.0
 	github.com/wailsapp/go-webview2 v1.0.23
@@ -60,6 +61,7 @@ require (
 	github.com/yuin/goldmark v1.8.2 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/text v0.43.0 // indirect
+	google.golang.org/protobuf v1.33.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect

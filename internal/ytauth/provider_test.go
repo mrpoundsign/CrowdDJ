@@ -140,19 +140,18 @@ type mockSessionProvider struct {
 	refreshCount atomic.Int32
 }
 
-func (m *mockSessionProvider) Status() SessionStatus                      { return m.status }
-func (m *mockSessionProvider) SignIn(context.Context) error               { return nil }
-func (m *mockSessionProvider) SignOut(context.Context) error              { return nil }
+func (m *mockSessionProvider) Status() SessionStatus                           { return m.status }
+func (m *mockSessionProvider) SignIn(context.Context) error                    { return nil }
+func (m *mockSessionProvider) SignOut(context.Context) error                   { return nil }
 func (m *mockSessionProvider) Cookies(context.Context) ([]*http.Cookie, error) { return nil, nil }
-func (m *mockSessionProvider) AuthHeaders(string) http.Header             { return nil }
+func (m *mockSessionProvider) AuthHeaders(string) http.Header                  { return nil }
 func (m *mockSessionProvider) Refresh(context.Context) error {
 	m.refreshCount.Add(1)
 	return nil
 }
 
 func TestStartBackgroundRefresherTriggersWhenStale(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mock := &mockSessionProvider{
 		status: SessionStatus{

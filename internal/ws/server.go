@@ -3,8 +3,8 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -70,7 +70,7 @@ type wsClient struct {
 	mu sync.Mutex
 }
 
-func (c *wsClient) sendJSON(v interface{}) error {
+func (c *wsClient) sendJSON(v any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_ = c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -163,7 +163,7 @@ func (s *Server) BroadcastSpectrum(bands []float32) {
 	}
 	s.wsClientsMu.Unlock()
 
-	msg := map[string]interface{}{
+	msg := map[string]any{
 		"type":  "spectrum",
 		"bands": bands,
 	}
@@ -197,7 +197,7 @@ func (s *Server) Start() error {
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
-		return fmt.Errorf("server already running")
+		return errors.New("server already running")
 	}
 
 	host := s.cfg.WebServer.Host
@@ -236,9 +236,7 @@ func (s *Server) Start() error {
 	s.mu.Unlock()
 
 	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			// server closed or errored
-		}
+		_ = srv.Serve(ln)
 	}()
 
 	return nil
@@ -351,7 +349,7 @@ func (s *Server) ExecuteControl(action ControlAction) StateSnapshot {
 // BroadcastState broadcasts updated state to all connected clients.
 func (s *Server) BroadcastState() {
 	snap := s.Snapshot()
-	msg := map[string]interface{}{
+	msg := map[string]any{
 		"type":  "state",
 		"state": snap,
 	}
@@ -374,7 +372,7 @@ func (s *Server) BroadcastStyleReload() {
 	}
 	s.mu.RUnlock()
 
-	s.broadcastJSON(map[string]interface{}{
+	s.broadcastJSON(map[string]any{
 		"type":  "reload_style",
 		"style": style,
 	})
@@ -405,7 +403,7 @@ func (s *Server) BroadcastTestAlert() {
 		DurationSec:       225.0,
 		CurrentTrack:      testTrack,
 	}
-	msg := map[string]interface{}{
+	msg := map[string]any{
 		"type":       "test_alert",
 		"state":      testState,
 		"duration_s": 6,
@@ -413,7 +411,7 @@ func (s *Server) BroadcastTestAlert() {
 	s.broadcastJSON(msg)
 }
 
-func (s *Server) broadcastJSON(v interface{}) {
+func (s *Server) broadcastJSON(v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return
@@ -464,8 +462,8 @@ func (s *Server) isAuthorized(r *http.Request) bool {
 
 	// Check Authorization header
 	authHeader := r.Header.Get("Authorization")
-	if strings.HasPrefix(authHeader, "Bearer ") {
-		if strings.TrimPrefix(authHeader, "Bearer ") == token {
+	if after, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
+		if after == token {
 			return true
 		}
 	}
@@ -498,7 +496,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	wsServer := websocket.Server{
 		Handshake: func(cfg *websocket.Config, req *http.Request) error {
 			if !s.isAuthorized(req) {
-				return fmt.Errorf("unauthorized")
+				return errors.New("unauthorized")
 			}
 			return nil
 		},
@@ -540,7 +538,7 @@ func (s *Server) handleWebSocket(ws *websocket.Conn) {
 	}()
 
 	// Send initial state snapshot on connect
-	initialMsg := map[string]interface{}{
+	initialMsg := map[string]any{
 		"type":  "state",
 		"state": s.Snapshot(),
 	}
@@ -549,17 +547,13 @@ func (s *Server) handleWebSocket(ws *websocket.Conn) {
 	// Listen for incoming commands
 	for {
 		var action ControlAction
-		err := websocket.JSON.Receive(ws, &action)
-		if err != nil {
-			if err != io.EOF {
-				// connection closed or read error
-			}
+		if err := websocket.JSON.Receive(ws, &action); err != nil {
 			break
 		}
 
 		if action.Action != "" {
 			if strings.EqualFold(strings.TrimSpace(action.Action), "get_state") {
-				_ = client.sendJSON(map[string]interface{}{
+				_ = client.sendJSON(map[string]any{
 					"type":  "state",
 					"state": s.Snapshot(),
 				})
@@ -600,7 +594,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	// Send initial state
 	snap := s.Snapshot()
-	initData, _ := json.Marshal(map[string]interface{}{
+	initData, _ := json.Marshal(map[string]any{
 		"type":  "state",
 		"state": snap,
 	})
@@ -745,7 +739,7 @@ func (s *Server) handleOverlayStyle(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 
 		// Broadcast reload_style to all connected clients
-		s.broadcastJSON(map[string]interface{}{
+		s.broadcastJSON(map[string]any{
 			"type":  "reload_style",
 			"style": updatedStyle,
 		})
@@ -771,7 +765,7 @@ func (s *Server) handleOverlayTest(w http.ResponseWriter, r *http.Request) {
 	}
 	s.BroadcastTestAlert()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success": true,
 		"message": "Test alert broadcasted",
 	})

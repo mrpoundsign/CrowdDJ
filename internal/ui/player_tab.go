@@ -241,11 +241,12 @@ func (v *PlayerTabView) updateModeButtons() {
 		v.historyModeBtn.Importance = widget.MediumImportance
 	}
 
-	if v.viewMode == "unplayable" {
+	switch {
+	case v.viewMode == "unplayable":
 		v.unplayableModeBtn.Importance = widget.HighImportance
-	} else if count > 0 {
+	case count > 0:
 		v.unplayableModeBtn.Importance = widget.WarningImportance
-	} else {
+	default:
 		v.unplayableModeBtn.Importance = widget.MediumImportance
 	}
 
@@ -316,7 +317,7 @@ func (v *PlayerTabView) openLocalFileDialog() {
 		if uc == nil {
 			return
 		}
-		defer uc.Close()
+		defer func() { _ = uc.Close() }()
 
 		path := uc.URI().Path()
 		if len(path) > 2 && (path[0] == '/' || path[0] == '\\') && path[2] == ':' {
@@ -361,11 +362,12 @@ func (v *PlayerTabView) Refresh() {
 	v.contentBox.Objects = nil
 	snap := v.queueMgr.Snapshot()
 
-	if v.viewMode == "history" {
+	switch v.viewMode {
+	case "history":
 		v.renderHistoryView(snap)
-	} else if v.viewMode == "unplayable" {
+	case "unplayable":
 		v.renderUnplayableView()
-	} else {
+	default:
 		v.renderQueueView(snap)
 	}
 
@@ -420,7 +422,7 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 			subText := fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), strings.TrimPrefix(track.Requester, "@"))
 			if disc := resolveDiscoveredBy(track, discoveredMap); disc != "" {
-				subText += fmt.Sprintf(" • Discovered by @%s", disc)
+				subText += " • Discovered by @" + disc
 			}
 			subLbl := widget.NewLabel(subText)
 			infoBox := container.NewVBox(titleLbl, subLbl)
@@ -492,7 +494,7 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 			titleLbl := widget.NewLabelWithStyle(track.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 			subText := fmt.Sprintf("%s • %s • Requested by @%s", track.Artist, track.DurationString(), strings.TrimPrefix(track.Requester, "@"))
 			if disc := resolveDiscoveredBy(track, discoveredMap); disc != "" {
-				subText += fmt.Sprintf(" • Discovered by @%s", disc)
+				subText += " • Discovered by @" + disc
 			}
 			subLbl := widget.NewLabel(subText)
 			infoBox := container.NewVBox(titleLbl, subLbl)
@@ -597,7 +599,7 @@ func filterBackupTracks(backup []*media.Track, startIdx int, query string) []*me
 	}
 
 	matches := make([]*media.Track, 0, total)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		tr := backup[(startIdx+i)%total]
 		if tr == nil {
 			continue
@@ -688,7 +690,7 @@ func (v *PlayerTabView) renderBackupListLocked(snap queue.QueueSnapshot) {
 			if artistOrReq != "" {
 				artistOrReq = fmt.Sprintf("%s • Discovered by @%s", artistOrReq, strings.TrimPrefix(track.DiscoveredBy, "@"))
 			} else {
-				artistOrReq = fmt.Sprintf("Discovered by @%s", strings.TrimPrefix(track.DiscoveredBy, "@"))
+				artistOrReq = "Discovered by @" + strings.TrimPrefix(track.DiscoveredBy, "@")
 			}
 		}
 		subLbl := widget.NewLabel(artistOrReq)
@@ -775,7 +777,7 @@ func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
 		disc := resolveDiscoveredBy(track, discoveredMap)
 		if track.IsBackup {
 			if disc != "" {
-				credit = fmt.Sprintf("Discovered by @%s", disc)
+				credit = "Discovered by @" + disc
 			} else {
 				credit = "Backup Playlist"
 			}
@@ -784,7 +786,7 @@ func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
 			if requester == "" {
 				requester = "Backup Playlist"
 			}
-			credit = fmt.Sprintf("Requested by @%s", strings.TrimPrefix(requester, "@"))
+			credit = "Requested by @" + strings.TrimPrefix(requester, "@")
 			if disc != "" {
 				credit += fmt.Sprintf(" • Discovered by @%s", disc)
 			}

@@ -443,11 +443,12 @@ func (s *UnplayableStore) FormatPlainTextList() string {
 	lines := make([]string, 0, len(s.items))
 	for i, item := range s.items {
 		titleArtist := item.Title
-		if item.Title != "" && item.Artist != "" {
+		switch {
+		case item.Title != "" && item.Artist != "":
 			titleArtist = item.Title + " - " + item.Artist
-		} else if item.Artist != "" {
+		case item.Artist != "":
 			titleArtist = item.Artist
-		} else if item.Title == "" {
+		case item.Title == "":
 			titleArtist = "Unknown Track"
 		}
 

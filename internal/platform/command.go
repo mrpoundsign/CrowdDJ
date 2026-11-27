@@ -96,7 +96,7 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 		var credit string
 		if curr.IsBackup {
 			if curr.DiscoveredBy != "" {
-				credit = fmt.Sprintf("Discovered by: @%s", strings.TrimPrefix(curr.DiscoveredBy, "@"))
+				credit = "Discovered by: @" + strings.TrimPrefix(curr.DiscoveredBy, "@")
 			} else {
 				credit = "Backup Playlist"
 			}
@@ -105,7 +105,7 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 			if requester == "" {
 				requester = "Backup Playlist"
 			}
-			credit = fmt.Sprintf("Requested by: @%s", strings.TrimPrefix(requester, "@"))
+			credit = "Requested by: @" + strings.TrimPrefix(requester, "@")
 		}
 		return CommandResult{
 			Handled: true,
@@ -126,12 +126,12 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 		var credit string
 		if next.IsBackup {
 			if next.DiscoveredBy != "" {
-				credit = fmt.Sprintf("Discovered by: @%s", strings.TrimPrefix(next.DiscoveredBy, "@"))
+				credit = "Discovered by: @" + strings.TrimPrefix(next.DiscoveredBy, "@")
 			} else {
 				credit = "Backup Playlist"
 			}
 		} else {
-			credit = fmt.Sprintf("Requested by: @%s", strings.TrimPrefix(next.Requester, "@"))
+			credit = "Requested by: @" + strings.TrimPrefix(next.Requester, "@")
 		}
 		return CommandResult{
 			Handled: true,
@@ -393,9 +393,7 @@ func (p *CommandProcessor) removeSpecificSong(target string) *media.Track {
 	clean := strings.ToLower(strings.TrimSpace(target))
 
 	// By index number #1, #2, etc.
-	if strings.HasPrefix(clean, "#") {
-		clean = clean[1:]
-	}
+	clean = strings.TrimPrefix(clean, "#")
 	if idx, err := strconv.Atoi(clean); err == nil && idx > 0 && idx <= len(snap.RequestQueue) {
 		t := snap.RequestQueue[idx-1]
 		if rem, err := p.queueMgr.RemoveRequest(t.ID); err == nil {

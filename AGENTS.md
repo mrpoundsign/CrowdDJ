@@ -6,11 +6,10 @@
 > Always adhere strictly to these core working preferences:
 > 1. **True Pair Programming Assistant (No "Vibe Coding")**: Always communicate technical findings, underlying root causes, and proposed designs first and align with the user before making major architectural changes, filing tickets, or opening PRs.
 > 2. **Pre-Commit Quality Gate**: Before committing changes, run:
->    - `go fix -diff ./...` (must report 0 diff)
->    - `golangci-lint-v2 run ./...` (must report 0 issues)
->    - `./build.sh test` (all unit tests pass)
+>    - `./build.sh lint` (`go fix -diff ./...` + `golangci-lint-v2 run ./...`, 0 issues)
+>    - `./build.sh test` (`CGO_ENABLED=1 go test -race -count=1 ./...`)
 > 3. **User Tests GUI Before Finalizing**: Let the user manually test desktop GUI and plugin behavior when practical before finalizing or pushing commits.
-> 4. **Always Build Windows Binaries via WSL (`./build.sh win`)**: Build `build/bin/crowddj.exe` via WSL (`wsl -e bash -lc "./build.sh win"`), never natively on Windows via `go build` (so `-ldflags="-H windowsgui"` and icon resources are included). Keep build outputs inside `build/bin/` (except when explicitly staging `crowddj.exe` into TownCrier's plugin folder for integration testing).
+> 4. **Always Build Windows Binaries via WSL (`./build.sh win` / `./build.sh installer`)**: Build `build/bin/crowddj.exe` and `build/bin/CrowdDJ-Setup.exe` via WSL, never natively on Windows via `go build` (so `-ldflags="-H windowsgui"` and icon resources are included). Keep build outputs inside `build/bin/`.
 > 5. **Strict Test Isolation**: Tests MUST never touch real `%APPDATA%` or `~/.config` paths. Always use `t.TempDir()`, temporary config stores, or test safety guards.
 > 6. **Local `go.work` Rule**: During cross-repo development against an unpushed `TownCrier` branch, a local untracked `go.work` / `go.work.sum` may point to the TownCrier checkout/worktree. Never commit `go.work` or `go.work.sum`.
 
@@ -58,9 +57,9 @@ CrowdDJ/
 
 1. **Loopback TCP Protobuf Host**:
    - `internal/plugin/` (`plugin.go`, `ui_adapter.go`, `overlay.go`, `visuals.go`) connects to TownCrier's loopback TCP host using `proto/plugin/v1` (`TCRP` preamble + bearer token + `pkg/pluginsdk`).
-2. **Staging & SHA-256 Trust Approval**:
-   - To test CrowdDJ inside TownCrier, copy `build/bin/crowddj.exe` (and `plugin.json`) to `%APPDATA%\com.github.mrpoundsign.towncrier\plugins\native\crowddj\`.
-   - TownCrier pins native binary SHA-256 hashes in `config.json` (`plugins.trusted_native`); after every rebuild of `crowddj.exe`, re-approve the updated binary in TownCrier's **Plugins** tab so it auto-starts.
+2. **Registration & SHA-256 Trust Approval**:
+   - `CrowdDJ-Setup.exe` (via its optional `Install / Register in TownCrier` component) and CrowdDJ's **OBS & Stream Deck → TownCrier Integration** tab register CrowdDJ by writing a drop-in `%APPDATA%\com.github.mrpoundsign.towncrier\plugins\native\com.github.mrpoundsign.crowddj.link.json` pointing to CrowdDJ's directory (alongside `plugin.json`), avoiding duplicate binaries or `config.json` races.
+   - TownCrier pins native binary SHA-256 hashes in `config.json` (`plugins.trusted_native`); after installing or rebuilding CrowdDJ, approve the binary once in TownCrier's **Settings → Plugins** tab so it auto-starts.
 3. **Deck Visual State & Play Mode Consistency**:
    - `visuals.go` generates borderless 144×144 Obsidian Slate SVG action tiles for PoundControl/Stream Deck and declares rich `Manifest().Actions` (`HideTitle`, `DefaultImage`, Keypad+Encoder `volume`).
    - `plugin.go` tracks `playMode` (`atomic.Bool`) across track transitions via `computeActionVisuals()` and `tickProgressAndOverlay()` so `play_pause` remains in the Playing state between tracks and keeps track titles synchronized.

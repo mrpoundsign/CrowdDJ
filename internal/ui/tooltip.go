@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"image/color"
 	"sync"
 	"time"
 
@@ -124,9 +123,6 @@ func (b *TooltipButton) showTooltip() {
 	}
 
 	bgColor := theme.Color(theme.ColorNameOverlayBackground)
-	if bgColor == nil {
-		bgColor = color.NRGBA{R: 30, G: 30, B: 30, A: 240}
-	}
 	bg := canvas.NewRectangle(bgColor)
 	bg.CornerRadius = 4
 	bg.StrokeColor = theme.Color(theme.ColorNameInputBorder)

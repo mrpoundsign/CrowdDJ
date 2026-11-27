@@ -310,7 +310,7 @@ func TestMockResolverStreamErrByID(t *testing.T) {
 		t.Fatalf("expected custom stream failure from OpenAudioStream, got %v", err)
 	}
 	if rc != nil {
-		rc.Close()
+		_ = rc.Close()
 	}
 
 	// Calling other ID should return normal stream URL and reader
@@ -323,5 +323,5 @@ func TestMockResolverStreamErrByID(t *testing.T) {
 	if err != nil || rc == nil {
 		t.Fatalf("expected valid stream reader, got %v, err=%v", rc, err)
 	}
-	rc.Close()
+	_ = rc.Close()
 }

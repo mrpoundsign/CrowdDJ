@@ -239,7 +239,7 @@ func parseMoovBox(data []byte, meta *mp4TrackMeta) {
 					}
 				} else if count > 0 && len(payload) >= 12+count*4 {
 					meta.sampleSizes = make([]uint32, count)
-					for i := 0; i < count; i++ {
+					for i := range count {
 						meta.sampleSizes[i] = binary.BigEndian.Uint32(payload[12+i*4 : 16+i*4])
 					}
 				}
@@ -425,7 +425,7 @@ func normalizeTo48kStereo(pcm []float32, srcRate, srcChannels int) []float32 {
 
 	// Convert to stereo frames at srcRate first
 	stereo := make([]float32, srcFrames*2)
-	for i := 0; i < srcFrames; i++ {
+	for i := range srcFrames {
 		l := pcm[i*srcChannels]
 		r := l
 		if srcChannels >= 2 {
@@ -445,7 +445,7 @@ func normalizeTo48kStereo(pcm []float32, srcRate, srcChannels int) []float32 {
 	}
 	out := make([]float32, dstFrames*2)
 	ratio := float64(srcRate) / float64(SampleRate)
-	for i := 0; i < dstFrames; i++ {
+	for i := range dstFrames {
 		pos := float64(i) * ratio
 		idx := int(pos)
 		frac := float32(pos - float64(idx))

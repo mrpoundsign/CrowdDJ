@@ -140,7 +140,7 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 		ytStatus = "Signed in via YouTube Music WebView"
 	}
 
-	var devOpts []*pluginv1.SelectOption
+	devOpts := make([]*pluginv1.SelectOption, 0, len(deviceNames))
 	for _, name := range deviceNames {
 		devOpts = append(devOpts, &pluginv1.SelectOption{Label: name, Value: name})
 	}

@@ -1,3 +1,4 @@
+// Command installer launches the guided Obsidian Slate setup and uninstall wizard for CrowdDJ.
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"github.com/mrpoundsign/CrowdDJ/assets"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/streamdeck"
+	"github.com/mrpoundsign/CrowdDJ/internal/towncrierlink"
 )
 
 //go:embed payload/*
@@ -21,13 +23,34 @@ var payloadFS embed.FS
 var (
 	AppVersion = "0.0.1"
 
-	// Overridable in unit tests to guarantee strict test isolation inside os.TempDir().
+	// Overridable in unit tests to guarantee strict test isolation inside t.TempDir().
 	streamDeckPluginsDirOverride string
+	townCrierNativeDirOverride   string
 )
 
 func main() {
 	spec := buildAppSpec()
 	os.Exit(installerui.RunMain(spec, assets.AppIcon))
+}
+
+func resolveStreamDeckTargetDir() string {
+	if streamDeckPluginsDirOverride != "" {
+		return streamDeckPluginsDirOverride
+	}
+	if testing.Testing() {
+		return filepath.Join(os.TempDir(), "crowddj-test-sd-plugins")
+	}
+	return ""
+}
+
+func resolveTownCrierNativeTargetDir() string {
+	if townCrierNativeDirOverride != "" {
+		return townCrierNativeDirOverride
+	}
+	if testing.Testing() {
+		return filepath.Join(os.TempDir(), "crowddj-test-tc-native")
+	}
+	return ""
 }
 
 func buildAppSpec() installer.AppSpec {
@@ -57,18 +80,40 @@ func buildAppSpec() installer.AppSpec {
 				ID:          "streamdeck_plugin",
 				Title:       "Install / Update Elgato Stream Deck Plugin",
 				Description: "Install com.github.mrpoundsign.crowddj.sdPlugin (v" + streamdeck.BundledPluginVersion() + ") for hardware keypad & dial control",
-				DefaultOn:   true,
+				DefaultOn:   streamdeck.IsElgatoInstalled(streamDeckPluginsDirOverride),
+				RunOnUpdate: true,
+				IsInstalled: func(_ string) bool {
+					return streamdeck.IsPluginInstalled(resolveStreamDeckTargetDir())
+				},
 				Run: func(_ context.Context, _ string, progress func(cur, total int64, status string)) error {
 					progress(0, 1, "Installing Elgato Stream Deck plugin...")
-					targetDir := streamDeckPluginsDirOverride
-					if targetDir == "" && testing.Testing() {
-						targetDir = filepath.Join(os.TempDir(), "crowddj-test-sd-plugins")
-					}
-					if _, err := streamdeck.InstallPlugin(targetDir); err != nil {
+					if _, err := streamdeck.InstallPlugin(resolveStreamDeckTargetDir()); err != nil {
 						return err
 					}
 					progress(1, 1, "Installed Elgato Stream Deck plugin v"+streamdeck.BundledPluginVersion()+".")
 					return nil
+				},
+			},
+			{
+				ID:          "towncrier_plugin",
+				Title:       "Install / Register in TownCrier",
+				Description: "Register CrowdDJ as a TownCrier native plugin (creates a .link.json drop-in; approve once in TownCrier -> Plugins)",
+				DefaultOn:   towncrierlink.IsTownCrierInstalled(townCrierNativeDirOverride),
+				RunOnUpdate: true,
+				IsInstalled: func(_ string) bool {
+					linked, _ := towncrierlink.IsLinked(resolveTownCrierNativeTargetDir())
+					return linked
+				},
+				Run: func(_ context.Context, installDir string, progress func(cur, total int64, status string)) error {
+					progress(0, 1, "Registering CrowdDJ plugin link in TownCrier...")
+					if _, err := towncrierlink.InstallLink(installDir, resolveTownCrierNativeTargetDir()); err != nil {
+						return err
+					}
+					progress(1, 1, "Registered CrowdDJ in TownCrier (approve in TownCrier -> Settings -> Plugins).")
+					return nil
+				},
+				Uninstall: func(_ context.Context, _ string) error {
+					return towncrierlink.RemoveLink(resolveTownCrierNativeTargetDir())
 				},
 			},
 		},

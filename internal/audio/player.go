@@ -41,7 +41,6 @@ type StreamPlayer struct {
 	volumeBits atomic.Uint32 // float32 stored as uint32
 	paused     atomic.Bool
 	playing    atomic.Bool
-	stopChan   chan struct{}
 	curCancel  context.CancelFunc
 }
 
@@ -164,19 +163,16 @@ func (p *StreamPlayer) onAudioCallback(pOutput, pInput []byte, frameCount uint32
 			outSamples[i] = 0
 		}
 		// Decay real-time spectrum ring to silence when paused or stopped.
-		for f := 0; f < numFrames; f++ {
+		for range numFrames {
 			p.spectrumRing[p.spectrumPos] = 0
 			p.spectrumPos = (p.spectrumPos + 1) & (SpectrumFFTSize - 1)
 		}
 	} else {
 		// Available stereo frames in p.buffer (Channels = 2)
 		availFrames := (len(p.buffer) - p.cursor) / Channels
-		framesToCopy := numFrames
-		if availFrames < framesToCopy {
-			framesToCopy = availFrames
-		}
+		framesToCopy := min(availFrames, numFrames)
 
-		for f := 0; f < framesToCopy; f++ {
+		for f := range framesToCopy {
 			left := p.buffer[p.cursor] * vol
 			right := p.buffer[p.cursor+1] * vol
 			p.cursor += 2
@@ -224,15 +220,12 @@ func (p *StreamPlayer) onAudioCallback(pOutput, pInput []byte, frameCount uint32
 	// Mix any active test chime samples on top
 	if p.chimeCursor < len(p.chimeBuf) {
 		chimeAvailFrames := (len(p.chimeBuf) - p.chimeCursor) / Channels
-		chimeCopyFrames := numFrames
-		if chimeAvailFrames < chimeCopyFrames {
-			chimeCopyFrames = chimeAvailFrames
-		}
+		chimeCopyFrames := min(chimeAvailFrames, numFrames)
 		chimeVol := vol
 		if chimeVol < 0.25 {
 			chimeVol = 0.5 // ensure test chime is audible even if slider is low
 		}
-		for f := 0; f < chimeCopyFrames; f++ {
+		for f := range chimeCopyFrames {
 			cL := p.chimeBuf[p.chimeCursor] * chimeVol
 			cR := p.chimeBuf[p.chimeCursor+1] * chimeVol
 			p.chimeCursor += 2
@@ -359,7 +352,7 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 	p.Stop()
 
 	if r == nil {
-		return fmt.Errorf("nil audio stream reader")
+		return errors.New("nil audio stream reader")
 	}
 
 	streamCtx, cancel := context.WithCancel(ctx)
@@ -386,7 +379,7 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 			}
 		}()
 
-		const prebufferSamples = SampleRate * Channels * 1    // 1.0s jitter cushion
+		const prebufferSamples = SampleRate * Channels * 1     // 1.0s jitter cushion
 		const maxLookaheadSamples = SampleRate * Channels * 15 // 15 seconds lookahead cap
 		var bufferedEnough bool
 
@@ -467,7 +460,7 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinished func(err error)) error {
 	trimmed := strings.TrimSpace(audioURL)
 	if trimmed == "" {
-		return fmt.Errorf("empty audio stream URL")
+		return errors.New("empty audio stream URL")
 	}
 
 	if strings.HasPrefix(strings.ToLower(trimmed), "http://") || strings.HasPrefix(strings.ToLower(trimmed), "https://") {

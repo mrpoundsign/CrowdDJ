@@ -638,8 +638,8 @@ func stripStreamQueryParams(rawURL string) string {
 			continue
 		}
 		key := part
-		if idx := strings.IndexByte(part, '='); idx >= 0 {
-			key = part[:idx]
+		if before, _, ok := strings.Cut(part, "="); ok {
+			key = before
 		}
 		if unescaped, uErr := url.QueryUnescape(key); uErr == nil {
 			key = unescaped
@@ -726,7 +726,7 @@ func doAudioGETWithALR(ctx context.Context, client *http.Client, rawURL, userAge
 	}
 	curURL := stripStreamQueryParams(rawURL)
 
-	for hop := 0; hop < maxALRRedirects; hop++ {
+	for hop := range maxALRRedirects {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curURL, nil)
 		if err != nil {
 			return nil, nil, curURL, err
@@ -842,15 +842,17 @@ func openHTTPStream(ctx context.Context, client *http.Client, opts openStreamOpt
 	chunkSize := opts.chunkSize
 	var chunkEnd int64
 	if chunkSize > 0 {
-		if resp.StatusCode == http.StatusPartialContent {
-			if crEnd >= 0 {
+		switch resp.StatusCode {
+		case http.StatusPartialContent:
+			switch {
+			case crEnd >= 0:
 				chunkEnd = crEnd
-			} else if resp.ContentLength > 0 {
+			case resp.ContentLength > 0:
 				chunkEnd = resp.ContentLength - 1
-			} else {
+			default:
 				chunkEnd = chunkSize - 1
 			}
-		} else if resp.StatusCode == http.StatusOK {
+		case http.StatusOK:
 			chunkSize = 0
 		}
 	}
@@ -970,10 +972,7 @@ func (r *resumableHTTPBody) resume() error {
 				return io.ErrUnexpectedEOF
 			}
 			if !testing.Testing() {
-				backoff := time.Duration(r.retries) * 200 * time.Millisecond
-				if backoff > 1500*time.Millisecond {
-					backoff = 1500 * time.Millisecond
-				}
+				backoff := min(time.Duration(r.retries)*200*time.Millisecond, 1500*time.Millisecond)
 				timer := time.NewTimer(backoff)
 				select {
 				case <-r.ctx.Done():
@@ -1001,8 +1000,7 @@ func (r *resumableHTTPBody) resume() error {
 
 		resp, peek, finalURL, err := doAudioGETWithALR(r.ctx, r.client, r.url, r.userAgent, r.origin, r.referer, rangeHeader)
 		if err != nil {
-			var statusErr *httpStatusError
-			if errors.As(err, &statusErr) {
+			if statusErr, ok := errors.AsType[*httpStatusError](err); ok {
 				if statusErr.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
 					((r.contentLength > 0 && r.offset >= r.contentLength) || (r.contentLength <= 0 && wasPlannedChunk)) {
 					return io.EOF
@@ -1037,11 +1035,12 @@ func (r *resumableHTTPBody) resume() error {
 					r.contentLength = total
 				}
 				if r.chunkSize > 0 {
-					if endPos >= 0 {
+					switch {
+					case endPos >= 0:
 						r.chunkEnd = endPos
-					} else if resp.ContentLength > 0 {
+					case resp.ContentLength > 0:
 						r.chunkEnd = r.offset + resp.ContentLength - 1
-					} else {
+					default:
 						r.chunkEnd = reqEnd
 					}
 				}
@@ -1257,7 +1256,7 @@ func (r *NativeResolver) fetchVideoCategory(ctx context.Context, videoID string)
 	if err != nil {
 		return "", false, fmt.Errorf("innertube player category request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", false, fmt.Errorf("innertube player category HTTP %d", resp.StatusCode)
@@ -1303,7 +1302,7 @@ func (r *NativeResolver) postInnerTubeSearch(ctx context.Context, endpoint strin
 	if err != nil {
 		return nil, fmt.Errorf("innertube search request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("innertube search HTTP %d", resp.StatusCode)

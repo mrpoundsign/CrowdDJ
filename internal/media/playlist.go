@@ -260,8 +260,8 @@ func (r *NativeResolver) fetchPlaylistViaNext(
 	extraHeaders http.Header,
 ) ([]*Track, string, error) {
 	payload := map[string]any{
-		"context":                      buildInnerTubeClientContext(spec),
-		"playlistId":                   playlistID,
+		"context":                       buildInnerTubeClientContext(spec),
+		"playlistId":                    playlistID,
 		"enablePersistentPlaylistPanel": true,
 	}
 	root, err := r.postInnerTubePlaylistJSON(ctx, spec.nextURL, spec, payload, extraHeaders)
@@ -313,7 +313,7 @@ func (r *NativeResolver) postInnerTubePlaylistJSON(
 	if err != nil {
 		return nil, fmt.Errorf("innertube %s request: %w", spec.name, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("innertube %s HTTP %d", spec.name, resp.StatusCode)
@@ -339,7 +339,7 @@ func (r *NativeResolver) fetchDelegatedSessionHeaders(ctx context.Context, origi
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("delegated session probe HTTP %d", resp.StatusCode)
@@ -398,7 +398,8 @@ func parsePlaylistInput(raw string) (playlistID string, preferMusic bool, err er
 		strings.HasPrefix(lower, "m.youtube.com/") ||
 		strings.HasPrefix(lower, "youtu.be/")
 
-	if looksLikeURL {
+	switch {
+	case looksLikeURL:
 		parseTarget := trimmed
 		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
 			parseTarget = "https://" + trimmed
@@ -421,10 +422,10 @@ func parsePlaylistInput(raw string) (playlistID string, preferMusic bool, err er
 				playlistID = seg
 			}
 		}
-	} else if strings.Contains(trimmed, "list=") {
-		qPart := trimmed
-		if idx := strings.IndexByte(trimmed, '?'); idx >= 0 {
-			qPart = trimmed[idx+1:]
+	case strings.Contains(trimmed, "list="):
+		var qPart string
+		if _, after, ok := strings.Cut(trimmed, "?"); ok {
+			qPart = after
 		} else {
 			qPart = strings.TrimPrefix(trimmed, "&")
 		}
@@ -432,7 +433,7 @@ func parsePlaylistInput(raw string) (playlistID string, preferMusic bool, err er
 		if qErr == nil {
 			playlistID = strings.TrimSpace(vals.Get("list"))
 		}
-	} else {
+	default:
 		playlistID = trimmed
 	}
 
@@ -923,7 +924,7 @@ func parseMusicResponsiveListItem(m map[string]any) *Track {
 				continue
 			}
 			txt := extractJSONText(mapPath(fcMap, "musicResponsiveListItemFlexColumnRenderer")["text"])
-			for _, part := range strings.Split(txt, "•") {
+			for part := range strings.SplitSeq(txt, "•") {
 				if d := parseDurationText(part); d > 0 {
 					duration = d
 					break
@@ -968,7 +969,7 @@ func parseLockupViewModel(m map[string]any) *Track {
 	if contentID == "" {
 		return nil
 	}
-	if contentType != "LOCKUP_CONTENT_TYPE_VIDEO" && !(contentType == "" && videoIDPattern.MatchString(contentID)) {
+	if contentType != "LOCKUP_CONTENT_TYPE_VIDEO" && (contentType != "" || !videoIDPattern.MatchString(contentID)) {
 		return nil
 	}
 

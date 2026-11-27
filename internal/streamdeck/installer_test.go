@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,7 +27,25 @@ import (
 )
 
 func TestInstallPlugin(t *testing.T) {
+	if streamdeck.IsElgatoInstalled("") {
+		t.Fatal("expected IsElgatoInstalled(\"\") to return false during unit tests")
+	}
+	if streamdeck.IsPluginInstalled("") {
+		t.Fatal("expected IsPluginInstalled(\"\") to return false during unit tests")
+	}
+
 	baseDir := t.TempDir()
+	elgatoPluginsDir := filepath.Join(baseDir, "Elgato", "StreamDeck", "Plugins")
+	if streamdeck.IsElgatoInstalled(elgatoPluginsDir) {
+		t.Fatal("expected IsElgatoInstalled=false before Elgato directory exists")
+	}
+	if err := os.MkdirAll(filepath.Dir(elgatoPluginsDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !streamdeck.IsElgatoInstalled(elgatoPluginsDir) {
+		t.Fatal("expected IsElgatoInstalled=true when StreamDeck parent directory exists")
+	}
+
 	if streamdeck.IsPluginInstalled(baseDir) {
 		t.Fatalf("expected IsPluginInstalled=false before installation")
 	}
@@ -1048,9 +1067,7 @@ func TestStreamDeckPluginButtonsGoGreyWhenCrowdDJCloses(t *testing.T) {
 	waitForExpectedImages := func(wantByCtx map[string]string, requireGrey bool, wantFeedbackVal string, wantIndicatorZero bool) {
 		t.Helper()
 		remaining := make(map[string]string, len(wantByCtx))
-		for k, v := range wantByCtx {
-			remaining[k] = v
-		}
+		maps.Copy(remaining, wantByCtx)
 		gotFeedback := wantFeedbackVal == ""
 		for len(remaining) > 0 || !gotFeedback {
 			select {

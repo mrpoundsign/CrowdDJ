@@ -63,7 +63,7 @@ func startMockIRCServer(t *testing.T, handler func(connIndex int, passLine strin
 			wg.Add(1)
 			go func(c net.Conn, connIdx int) {
 				defer wg.Done()
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 
 				reader := bufio.NewReader(c)
 				var passLine string

@@ -1,18 +1,13 @@
-name: Release Build
+name: Release CrowdDJ
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version (e.g. 0.0.1)'
-        required: false
-        default: '0.0.1'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   meta:
@@ -21,20 +16,70 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
     steps:
-      - name: Compute Version & Tag
+      - name: Compute Release Metadata
         id: meta
         run: |
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            RAW_VER="${GITHUB_REF#refs/tags/v}"
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            TAG_NAME="${{ github.ref_name }}"
+            RAW_VER="${TAG_NAME#v}"
+            IS_TAG="true"
           else
-            RAW_VER="${{ github.event.inputs.version || '0.0.1' }}"
-            RAW_VER="${RAW_VER#v}"
+            RAW_VER="0.0.1-snapshot"
             TAG_NAME="v${RAW_VER}"
+            IS_TAG="false"
+          fi
+          IS_PRERELEASE="false"
+          if [[ "${RAW_VER}" == *-* ]]; then
+            IS_PRERELEASE="true"
           fi
           echo "version=${RAW_VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Run Test Suite & Validation
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Install Linux GUI & Audio Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libxi-dev libxxf86vm-dev libwayland-dev \
+            libxkbcommon-dev libasound2-dev fonts-dejavu-core
+
+      - name: Check Go Modernization
+        run: |
+          diff="$(go fix -diff ./...)"
+          if [ -n "$diff" ]; then
+            echo "$diff"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint (v2)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+
+      - name: Run Full Test Suite
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
 
   build-windows:
     name: Build & Package Desktop GUI (Windows)
@@ -50,17 +95,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.27'
-          cache: false
-
-      - name: Cache Go Modules
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ runner.os }}-go-1.27-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-1.27-
+          cache: true
 
       - name: Install Cross-Compilation Dependencies
         run: |
@@ -69,25 +104,52 @@ jobs:
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 zip \
             libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
             libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
-            libwayland-dev libxkbcommon-dev
-
-      - name: Download Go Modules
-        run: go mod download
-
-      - name: Run Unit Tests
-        run: |
-          chmod +x ./build.sh
-          ./build.sh test
+            libwayland-dev libxkbcommon-dev fonts-dejavu-core
 
       - name: Build & Package Windows Distribution & Installer
         run: |
           chmod +x ./build.sh
           ./build.sh package
 
-      - name: Upload Build Artifacts
+      - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-windows
+          path: dist/
+
+  build-linux:
+    name: Build & Package Desktop GUI (Linux)
+    needs: meta
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Install Linux GUI & Audio Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
+            libwayland-dev libxkbcommon-dev fonts-dejavu-core
+
+      - name: Build & Package Linux Distribution
+        run: |
+          chmod +x ./build.sh
+          ./build.sh package-linux
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
           path: dist/
 
   build-macos:
@@ -106,13 +168,9 @@ jobs:
           go-version: '1.27'
           cache: true
 
-      - name: Download Go Modules
-        run: go mod download
-
       - name: Build & Package macOS Distribution
         run: |
           chmod +x ./build.sh
-          ./build.sh mac
           ./build.sh package-mac
 
       - name: Upload macOS Artifacts
@@ -123,31 +181,72 @@ jobs:
 
   release:
     name: Consolidate Artifacts & Publish Release
-    needs: [meta, build-windows, build-macos]
+    needs: [meta, test, build-windows, build-linux, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Clean Git State
+        run: |
+          git status --porcelain
+          test -z "$(git status --porcelain)" || (echo "Dirty git state detected:" && git status && exit 1)
+
       - name: Download Build Artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
-          path: dist
+          path: release-assets
           merge-multiple: true
 
       - name: Consolidate Checksums
         run: |
-          cd dist
-          rm -f checksums.txt SHA256SUMS.txt
-          sha256sum * >> checksums.txt
-          sort -k2 -o checksums.txt checksums.txt
-          cp -f checksums.txt SHA256SUMS.txt
+          mkdir -p dist
+          cd release-assets
+          TMP_SUMS="$(mktemp)"
+          for f in *; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              checksums.txt|SHA256SUMS.txt) continue ;;
+            esac
+            sha256sum "$f" >> "$TMP_SUMS"
+          done
+          sort -u -k2 -o ../dist/checksums.txt "$TMP_SUMS"
+          rm -f "$TMP_SUMS"
+          cd ..
+          cp -f dist/checksums.txt dist/SHA256SUMS.txt
+          rm -f release-assets/checksums.txt release-assets/SHA256SUMS.txt
           echo "=== Final Consolidated Checksums ==="
-          cat checksums.txt
+          cat dist/checksums.txt
+
+      - name: Attest Build Provenance (SLSA OIDC)
+        if: needs.meta.outputs.is_tag == 'true' && github.event.repository.private == false
+        uses: actions/attest@v4
+        with:
+          subject-checksums: dist/checksums.txt
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          name: CrowdDJ ${{ needs.meta.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            dist/*
+        if: needs.meta.outputs.is_tag == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            FLAGS=(--verify-tag --generate-notes)
+            if [ "${{ needs.meta.outputs.prerelease }}" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "${FLAGS[@]}"
+          fi
+          ASSETS=()
+          for f in release-assets/*; do
+            [ -f "$f" ] && ASSETS+=("$f")
+          done
+          ASSETS+=(dist/checksums.txt dist/SHA256SUMS.txt)
+          gh release upload "$TAG" "${ASSETS[@]}" --clobber

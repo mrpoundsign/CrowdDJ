@@ -522,7 +522,7 @@ func (v *SettingsTabView) refreshBannedTagsBox() {
 		for i, item := range v.cfg.BannedTags {
 			idx := i
 			val := item
-			lbl := widget.NewLabel(fmt.Sprintf("#%s", val))
+			lbl := widget.NewLabel("#" + val)
 			delBtn := NewTooltipIconButton(theme.DeleteIcon(), "Remove banned tag", func() {
 				v.cfg.BannedTags = append(v.cfg.BannedTags[:idx], v.cfg.BannedTags[idx+1:]...)
 				v.refreshBannedTagsBox()
@@ -546,7 +546,7 @@ func (v *SettingsTabView) refreshBannedUsersBox() {
 		for i, u := range v.cfg.BannedUsers {
 			idx := i
 			user := u
-			lbl := widget.NewLabel(fmt.Sprintf("@%s", user))
+			lbl := widget.NewLabel("@" + user)
 			unbanBtn := widget.NewButtonWithIcon("Unban", theme.CancelIcon(), func() {
 				v.cfg.BannedUsers = append(v.cfg.BannedUsers[:idx], v.cfg.BannedUsers[idx+1:]...)
 				v.refreshBannedUsersBox()

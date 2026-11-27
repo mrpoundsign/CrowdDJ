@@ -28,7 +28,7 @@ func TestStreamPlayerBasics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create player: %v", err)
 	}
-	defer player.Close()
+	defer func() { _ = player.Close() }()
 
 	player.SetVolume(0.5)
 	if vol := player.Volume(); vol < 0.49 || vol > 0.51 {
@@ -64,7 +64,7 @@ func TestDecodeOggOpusAndPlayReader(t *testing.T) {
 	// Generate 100ms of 440Hz stereo 48kHz PCM (int16 little-endian)
 	const numFrames = 4800
 	pcmBytes := make([]byte, numFrames*2*2)
-	for i := 0; i < numFrames; i++ {
+	for i := range numFrames {
 		val := int16(math.Sin(2*math.Pi*440*float64(i)/48000.0) * 16000)
 		binary.LittleEndian.PutUint16(pcmBytes[i*4:i*4+2], uint16(val))
 		binary.LittleEndian.PutUint16(pcmBytes[i*4+2:i*4+4], uint16(val))
@@ -97,7 +97,7 @@ func TestDecodeOggOpusAndPlayReader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStreamPlayer: %v", err)
 	}
-	defer player.Close()
+	defer func() { _ = player.Close() }()
 
 	done := make(chan error, 1)
 	if err := player.PlayReader(context.Background(), io.NopCloser(bytes.NewReader(oggBuf.Bytes())), func(err error) {
@@ -128,7 +128,7 @@ func TestDecodeWebMOpus(t *testing.T) {
 	}
 
 	pcmIn := make([]int16, 960*2)
-	for i := 0; i < 960; i++ {
+	for i := range 960 {
 		v := int16(math.Sin(2*math.Pi*440*float64(i)/48000.0) * 14000)
 		pcmIn[i*2] = v
 		pcmIn[i*2+1] = v
@@ -287,5 +287,3 @@ func TestIsSupportedContainerHeader(t *testing.T) {
 		}
 	}
 }
-
-

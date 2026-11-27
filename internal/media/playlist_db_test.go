@@ -41,7 +41,7 @@ func TestPlaylistDB_OpenAndMigrateFromJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to open playlist db: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	count, err := db.CountActive()
 	if err != nil {
@@ -83,7 +83,7 @@ func TestPlaylistDB_AddTrackAndNewLocalTrack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to open playlist db: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Test NewLocalTrack error cases
 	if _, err := NewLocalTrack(filepath.Join(tempDir, "nonexistent.wav")); err == nil {
@@ -172,7 +172,7 @@ func TestPlaylistDB_RemoveTrackTombstoneAndImport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to open playlist db: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Call RemoveTrack for a track that does not exist in the DB yet -> should insert tombstone
 	if err := db.RemoveTrack("tombstone_item"); err != nil {
@@ -241,7 +241,7 @@ func TestPlaylistDB_ImportTracksReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to open playlist db: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Add an initial track
 	if err := db.AddTrack(&Track{ID: "initial_1", Title: "Initial Track"}); err != nil {
@@ -285,7 +285,7 @@ func TestPlaylistDB_ClearAllAndCountActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to open playlist db: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	if err := db.AddTrack(&Track{ID: "t1", Title: "Track 1"}); err != nil {
 		t.Fatalf("failed to add track: %v", err)
@@ -322,7 +322,7 @@ func TestPlaylistDB_SafetyGuard(t *testing.T) {
 	}
 	nonTempDir := filepath.Join(home, ".crowddj-safety-db-test")
 	_ = os.MkdirAll(nonTempDir, 0755)
-	defer os.RemoveAll(nonTempDir)
+	defer func() { _ = os.RemoveAll(nonTempDir) }()
 
 	t.Setenv("CROWDDJ_CONFIG_DIR", nonTempDir)
 
@@ -342,7 +342,7 @@ func TestPlaylistDB_DiscoveredByAndMultiPlaylistMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to open playlist db: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// 1. Add a newly discovered track from viewer @alice
 	if err := db.AddTrack(&Track{

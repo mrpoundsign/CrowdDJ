@@ -114,12 +114,13 @@ func (t *TwitchClient) buildIRCClient(ctx context.Context, forceRefresh bool) (c
 			login = t.cfg.Twitch.BotUser
 		}
 
-		if tokErr == nil && tok != "" && login != "" {
+		switch {
+		case tokErr == nil && tok != "" && login != "":
 			client = twitch.NewClient(login, "oauth:"+strings.TrimPrefix(tok, "oauth:"))
 			authenticated = true
-		} else if tokErr != nil && t.oauthMgr.HasToken() {
+		case tokErr != nil && t.oauthMgr.HasToken():
 			return nil, false, tokErr
-		} else {
+		default:
 			log.Printf("[Twitch] OAuth credentials unavailable or revoked (%v); connecting in Read-Only IRC mode", tokErr)
 			client = twitch.NewAnonymousClient()
 		}
@@ -146,7 +147,7 @@ func (t *TwitchClient) Connect(ctx context.Context, channel string) error {
 
 	cleanChan := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(channel), "#"))
 	if cleanChan == "" {
-		return fmt.Errorf("channel name cannot be empty")
+		return errors.New("channel name cannot be empty")
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -357,10 +358,10 @@ func (t *TwitchClient) SendMessage(msg string) error {
 	defer t.mu.Unlock()
 
 	if !t.connected || t.client == nil {
-		return fmt.Errorf("twitch not connected")
+		return errors.New("twitch not connected")
 	}
 	if !t.oauthMgr.HasToken() {
-		return fmt.Errorf("cannot send chat message: anonymous read-only mode active")
+		return errors.New("cannot send chat message: anonymous read-only mode active")
 	}
 	t.client.Say(t.channel, msg)
 	return nil
