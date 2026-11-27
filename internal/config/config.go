@@ -96,9 +96,8 @@ type Config struct {
 	MaxPaidRequestsPerUser int `json:"max_paid_requests_per_user"`
 
 	// Backup Playlist
-	BackupPlaylistURL string `json:"backup_playlist_url"`
-	ShuffleBackup     bool   `json:"shuffle_backup"`
-	RequestsCutIn     bool   `json:"requests_cut_in"`
+	ShuffleBackup bool `json:"shuffle_backup"`
+	RequestsCutIn bool `json:"requests_cut_in"`
 
 	// Chat & Loyalty
 	LoyaltyCost        int    `json:"loyalty_cost"`
@@ -153,7 +152,6 @@ func DefaultConfig() *Config {
 		MaxFreeDurationSeconds: 0,
 		MaxFreeRequestsPerUser: 2,
 		MaxPaidRequestsPerUser: 10,
-		BackupPlaylistURL:      "",
 		ShuffleBackup:          true,
 		RequestsCutIn:          false,
 		LoyaltyCost:            5,
@@ -177,7 +175,7 @@ func DefaultConfig() *Config {
 			Channel:     "",
 			Enabled:     false,
 			ClientID:    DefaultTwitchClientID,
-			ReplyInChat: false,
+			ReplyInChat: true,
 			RewardTitle: "Song Request",
 			RewardOnly:  false,
 		},
@@ -370,7 +368,6 @@ func (c *Config) Clone() *Config {
 		MaxFreeDurationSeconds: c.MaxFreeDurationSeconds,
 		MaxFreeRequestsPerUser: c.MaxFreeRequestsPerUser,
 		MaxPaidRequestsPerUser: c.MaxPaidRequestsPerUser,
-		BackupPlaylistURL:      c.BackupPlaylistURL,
 		ShuffleBackup:          c.ShuffleBackup,
 		RequestsCutIn:          c.RequestsCutIn,
 		LoyaltyCost:            c.LoyaltyCost,

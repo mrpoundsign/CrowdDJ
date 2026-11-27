@@ -78,6 +78,11 @@ func (p *StreamPlayer) Elapsed() time.Duration {
 	return time.Duration(float64(frames) / float64(SampleRate) * float64(time.Second))
 }
 
+// DecodedDuration returns the duration of audio decoded into the playback buffer so far.
+func (p *StreamPlayer) DecodedDuration() time.Duration {
+	return p.Elapsed()
+}
+
 func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinished func(err error)) error {
 	p.Stop()
 	p.playing.Store(true)
@@ -114,6 +119,11 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 func (p *StreamPlayer) PlayTestChime() error {
 	_ = SynthesizeTestChime()
 	return nil
+}
+
+// SpectrumBands returns zeroed spectrum bands when CGO playback is disabled.
+func (p *StreamPlayer) SpectrumBands() []float32 {
+	return make([]float32, SpectrumBandCount)
 }
 
 func (p *StreamPlayer) Close() error {

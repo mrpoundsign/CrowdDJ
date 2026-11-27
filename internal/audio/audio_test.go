@@ -28,7 +28,7 @@ func TestStreamPlayerBasics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create player: %v", err)
 	}
-	defer player.Close()
+	defer func() { _ = player.Close() }()
 
 	player.SetVolume(0.5)
 	if vol := player.Volume(); vol < 0.49 || vol > 0.51 {
@@ -64,7 +64,7 @@ func TestDecodeOggOpusAndPlayReader(t *testing.T) {
 	// Generate 100ms of 440Hz stereo 48kHz PCM (int16 little-endian)
 	const numFrames = 4800
 	pcmBytes := make([]byte, numFrames*2*2)
-	for i := 0; i < numFrames; i++ {
+	for i := range numFrames {
 		val := int16(math.Sin(2*math.Pi*440*float64(i)/48000.0) * 16000)
 		binary.LittleEndian.PutUint16(pcmBytes[i*4:i*4+2], uint16(val))
 		binary.LittleEndian.PutUint16(pcmBytes[i*4+2:i*4+4], uint16(val))
@@ -97,7 +97,7 @@ func TestDecodeOggOpusAndPlayReader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStreamPlayer: %v", err)
 	}
-	defer player.Close()
+	defer func() { _ = player.Close() }()
 
 	done := make(chan error, 1)
 	if err := player.PlayReader(context.Background(), io.NopCloser(bytes.NewReader(oggBuf.Bytes())), func(err error) {
@@ -128,7 +128,7 @@ func TestDecodeWebMOpus(t *testing.T) {
 	}
 
 	pcmIn := make([]int16, 960*2)
-	for i := 0; i < 960; i++ {
+	for i := range 960 {
 		v := int16(math.Sin(2*math.Pi*440*float64(i)/48000.0) * 14000)
 		pcmIn[i*2] = v
 		pcmIn[i*2+1] = v
@@ -236,3 +236,54 @@ func writeEBMLDataSize(w *bytes.Buffer, n int) {
 	w.WriteByte(byte(n & 0xFF))
 }
 
+func TestMP4AACHelpers(t *testing.T) {
+	// 44100 Hz stereo AAC-LC -> 0x12 0x10
+	cfg := synthesizeAACLCConfig(44100, 2)
+	if len(cfg) != 2 || cfg[0] != 0x12 || cfg[1] != 0x10 {
+		t.Fatalf("expected 0x12 0x10 for 44100Hz stereo AAC-LC, got %x", cfg)
+	}
+
+	// parseESDSAudioSpecificConfig extracts tag 0x05 payload (0x03 ES_Descriptor -> 0x04 DecoderConfig -> 0x05 DecoderSpecificInfo)
+	esds := []byte{
+		0x03, 0x16, 0x00, 0x01, 0x00,
+		0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x05, 0x02, 0x11, 0x90,
+	}
+	asc := parseESDSAudioSpecificConfig(esds)
+	if len(asc) != 2 || asc[0] != 0x11 || asc[1] != 0x90 {
+		t.Fatalf("expected 0x11 0x90 from esds, got %x", asc)
+	}
+
+	// normalizeTo48kStereo resamples 44100 Hz stereo -> 48000 Hz stereo
+	in := make([]float32, 441*2) // 10ms at 44.1kHz stereo
+	out := normalizeTo48kStereo(in, 44100, 2)
+	if len(out) != 480*2 {
+		t.Errorf("expected 960 samples (480 stereo frames), got %d", len(out))
+	}
+}
+
+func TestIsSupportedContainerHeader(t *testing.T) {
+	cases := []struct {
+		name string
+		hdr  []byte
+		want bool
+	}{
+		{"webm", []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81}, true},
+		{"ogg", []byte("OggS\x00\x02\x00\x00"), true},
+		{"wav", []byte("RIFF\x24\x00\x00\x00"), true},
+		{"mp4_ftyp", []byte("\x00\x00\x00\x18ftyp"), true},
+		{"mp4_moov", []byte("\x00\x00\x00\x20moov"), true},
+		{"mp4_moof", []byte("\x00\x00\x00\x10moof"), true},
+		{"mp4_sidx", []byte("\x00\x00\x00\x1csidx"), true},
+		{"alr_https", []byte("https://"), false},
+		{"html", []byte("<!DOCTYP"), false},
+		{"too_short", []byte{0x1A, 0x45, 0xDF, 0xA3}, false},
+		{"empty", nil, false},
+	}
+
+	for _, tc := range cases {
+		if got := IsSupportedContainerHeader(tc.hdr); got != tc.want {
+			t.Errorf("%s: IsSupportedContainerHeader(%x) = %v, want %v", tc.name, tc.hdr, got, tc.want)
+		}
+	}
+}

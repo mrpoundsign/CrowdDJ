@@ -93,14 +93,24 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 				Reply:   "No song is currently playing.",
 			}
 		}
-		requester := curr.Requester
-		if requester == "" || curr.IsBackup {
-			requester = "Backup Playlist"
+		var credit string
+		if curr.IsBackup {
+			if curr.DiscoveredBy != "" {
+				credit = "Discovered by: @" + strings.TrimPrefix(curr.DiscoveredBy, "@")
+			} else {
+				credit = "Backup Playlist"
+			}
+		} else {
+			requester := curr.Requester
+			if requester == "" {
+				requester = "Backup Playlist"
+			}
+			credit = "Requested by: @" + strings.TrimPrefix(requester, "@")
 		}
 		return CommandResult{
 			Handled: true,
 			Command: cmd,
-			Reply:   fmt.Sprintf("Now playing: %q by %s (Requested by: @%s) [%s]", curr.Title, curr.Artist, requester, curr.DurationString()),
+			Reply:   fmt.Sprintf("Now playing: %q by %s (%s) [%s]", curr.Title, curr.Artist, credit, curr.DurationString()),
 			Track:   curr,
 		}
 
@@ -113,10 +123,20 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 				Reply:   "The queue is empty.",
 			}
 		}
+		var credit string
+		if next.IsBackup {
+			if next.DiscoveredBy != "" {
+				credit = "Discovered by: @" + strings.TrimPrefix(next.DiscoveredBy, "@")
+			} else {
+				credit = "Backup Playlist"
+			}
+		} else {
+			credit = "Requested by: @" + strings.TrimPrefix(next.Requester, "@")
+		}
 		return CommandResult{
 			Handled: true,
 			Command: cmd,
-			Reply:   fmt.Sprintf("Next song: %q by %s (Requested by: @%s) [%s]", next.Title, next.Artist, next.Requester, next.DurationString()),
+			Reply:   fmt.Sprintf("Next song: %q by %s (%s) [%s]", next.Title, next.Artist, credit, next.DurationString()),
 			Track:   next,
 		}
 
@@ -308,7 +328,8 @@ func (p *CommandProcessor) handleSongRequest(ctx context.Context, username strin
 	}
 
 	// 1. Resolve metadata via zero-auth resolver
-	track, err := p.resolver.Resolve(ctx, query)
+	resolveCtx := media.WithLimitToMusic(ctx, p.cfg.LimitToMusic)
+	track, err := p.resolver.Resolve(resolveCtx, query)
 	if err != nil {
 		return CommandResult{
 			Handled: true,
@@ -372,9 +393,7 @@ func (p *CommandProcessor) removeSpecificSong(target string) *media.Track {
 	clean := strings.ToLower(strings.TrimSpace(target))
 
 	// By index number #1, #2, etc.
-	if strings.HasPrefix(clean, "#") {
-		clean = clean[1:]
-	}
+	clean = strings.TrimPrefix(clean, "#")
 	if idx, err := strconv.Atoi(clean); err == nil && idx > 0 && idx <= len(snap.RequestQueue) {
 		t := snap.RequestQueue[idx-1]
 		if rem, err := p.queueMgr.RemoveRequest(t.ID); err == nil {

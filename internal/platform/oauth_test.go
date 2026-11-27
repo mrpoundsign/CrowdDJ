@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mrpoundsign/CrowdDJ/internal/secrets"
 )
@@ -100,5 +103,111 @@ func TestFetchAuthenticatedUserMock(t *testing.T) {
 	storedID, storedLogin, storedDisp := mgr.StoredUser()
 	if storedID != "123456" || storedLogin != "testbroadcaster" || storedDisp != "TestBroadcaster" {
 		t.Errorf("expected stored user details in keyring store, got %s, %s, %s", storedID, storedLogin, storedDisp)
+	}
+}
+
+func TestOAuthGetValidAccessTokenRefreshesWhenExpired(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = r.ParseForm()
+		if r.Form.Get("grant_type") != "refresh_token" || r.Form.Get("refresh_token") != "old-refresh" {
+			http.Error(w, "bad refresh request", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken:  "fresh-access",
+			RefreshToken: "fresh-refresh",
+			ExpiresIn:    3600,
+		})
+	}))
+	defer server.Close()
+
+	store := secrets.NewMemoryStore()
+	mgr := NewOAuthManager("test-client", store)
+	mgr.tokenEndpoint = server.URL
+
+	_ = store.Set(SecretTwitchAccessToken, "expired-access")
+	_ = store.Set(SecretTwitchRefreshToken, "old-refresh")
+	_ = store.Set(SecretTwitchTokenExpiry, strconv.FormatInt(time.Now().Add(-1*time.Minute).Unix(), 10))
+
+	tok, err := mgr.GetValidAccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error refreshing expired token: %v", err)
+	}
+	if tok != "fresh-access" {
+		t.Fatalf("expected fresh-access, got %q", tok)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 refresh call, got %d", calls.Load())
+	}
+}
+
+func TestOAuthGetValidAccessTokenReturnsErrorWhenExpiredAndRefreshFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream failure", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	store := secrets.NewMemoryStore()
+	mgr := NewOAuthManager("test-client", store)
+	mgr.tokenEndpoint = server.URL
+
+	_ = store.Set(SecretTwitchAccessToken, "expired-access")
+	_ = store.Set(SecretTwitchRefreshToken, "old-refresh")
+	_ = store.Set(SecretTwitchTokenExpiry, strconv.FormatInt(time.Now().Add(-1*time.Minute).Unix(), 10))
+
+	tok, err := mgr.GetValidAccessToken(context.Background())
+	if err == nil {
+		t.Fatalf("expected error when expired and refresh returns 500, got token %q", tok)
+	}
+	if !mgr.HasToken() {
+		t.Fatalf("expected transient 500 failure not to wipe stored tokens")
+	}
+
+	// Token near expiry (2 minutes remaining) should still fall back to existing token on transient 500.
+	_ = store.Set(SecretTwitchTokenExpiry, strconv.FormatInt(time.Now().Add(2*time.Minute).Unix(), 10))
+	tok, err = mgr.GetValidAccessToken(context.Background())
+	if err != nil || tok != "expired-access" {
+		t.Fatalf("expected fallback to unexpired token on transient 500, got tok=%q err=%v", tok, err)
+	}
+}
+
+func TestOAuthForceRefreshAccessToken(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken:  "forced-access",
+			RefreshToken: "forced-refresh",
+			ExpiresIn:    3600,
+		})
+	}))
+	defer server.Close()
+
+	store := secrets.NewMemoryStore()
+	mgr := NewOAuthManager("test-client", store)
+	mgr.tokenEndpoint = server.URL
+
+	_ = mgr.SaveTokens(&TokenResponse{
+		AccessToken:  "still-valid-access",
+		RefreshToken: "initial-refresh",
+		ExpiresIn:    3600,
+	})
+
+	tok, err := mgr.ForceRefreshAccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error force-refreshing token: %v", err)
+	}
+	if tok != "forced-access" {
+		t.Fatalf("expected forced-access, got %q", tok)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 refresh call, got %d", calls.Load())
+	}
+
+	storedRefresh, _ := store.Get(SecretTwitchRefreshToken)
+	if storedRefresh != "forced-refresh" {
+		t.Fatalf("expected persisted refresh token forced-refresh, got %q", storedRefresh)
 	}
 }

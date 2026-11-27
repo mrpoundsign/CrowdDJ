@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CrowdDJ Build Script (WSL / Linux)
-# Compiles Windows GUI binary using MinGW-w64 GCC and CGO
+# CrowdDJ Build Script (WSL / Linux / macOS)
 # Usage:
-#   ./build.sh          # Build Windows GUI executable into ./crowddj.exe
-#   ./build.sh win      # Build Windows GUI executable into ./crowddj.exe
-#   ./build.sh test     # Run unit tests
-#   ./build.sh clean    # Clean build outputs
+#   ./build.sh win           # Cross-compile Windows GUI -> ./build/bin/crowddj.exe
+#   ./build.sh installer     # Cross-compile Windows installer -> ./build/bin/CrowdDJ-Setup.exe & dist/
+#   ./build.sh linux         # Build native Linux GUI -> ./build/bin/crowddj
+#   ./build.sh package-linux # Package Linux archive into dist/
+#   ./build.sh mac           # Build native macOS GUI -> ./build/bin/crowddj
+#   ./build.sh package-mac   # Package macOS .app archive into dist/
+#   ./build.sh package       # Build Windows installer + portable zip + checksums into dist/
+#   ./build.sh test          # Run unit tests with race detector
+#   ./build.sh lint          # Run go fix -diff & golangci-lint-v2
+#   ./build.sh clean         # Clean build & dist outputs
 
 TARGET="${1:-win}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_OUTPUT="$ROOT_DIR/crowddj.exe"
+BUILD_DIR="$ROOT_DIR/build"
+BIN_DIR="$BUILD_DIR/bin"
+BIN_OUTPUT="$BIN_DIR/crowddj.exe"
+SETUP_OUTPUT="$BIN_DIR/CrowdDJ-Setup.exe"
+LINUX_BIN="$BIN_DIR/crowddj"
+MAC_BIN="$BIN_DIR/crowddj"
 DIST_DIR="$ROOT_DIR/dist"
 VERSION="${VERSION:-0.0.1}"
 VERSION="${VERSION#v}"
@@ -23,29 +33,57 @@ for dir in "/home/linuxbrew/.linuxbrew/bin" "/home/linuxbrew/.linuxbrew/sbin" "$
     fi
 done
 
+mkdir -p "$BIN_DIR"
+
+run_lint() {
+    echo "==> Verifying code modernizations (go fix -diff)..."
+    local diff_out
+    diff_out="$(go fix -diff ./...)"
+    if [ -n "$diff_out" ]; then
+        echo "$diff_out"
+        echo "Error: Unfixed code modernization diffs found. Run 'go fix ./...' to apply them."
+        exit 1
+    fi
+    echo "✓ Code modernizations verified (0 diff)!"
+
+    echo "==> Running golangci-lint-v2..."
+    if ! command -v golangci-lint-v2 &>/dev/null; then
+        echo "Error: golangci-lint-v2 not found in PATH."
+        exit 1
+    fi
+    golangci-lint-v2 run ./...
+    echo "✓ Lint passed (0 issues)!"
+}
+
 run_test() {
-    echo "==> Running unit tests in WSL..."
-    CGO_ENABLED=1 go test -v ./...
+    echo "==> Running unit tests (with race detector)..."
+    CGO_ENABLED=1 go test -race -count=1 ./...
     echo "✓ All tests passed!"
 }
 
+compile_win_syso() {
+    local rc_dir="$1"
+    local out_syso="$2"
+    if command -v x86_64-w64-mingw32-windres &>/dev/null && [ -f "$ROOT_DIR/assets/icon.ico" ]; then
+        local rc_file="$rc_dir/icon.rc"
+        echo 'IDI_ICON1 ICON "../../assets/icon.ico"' > "$rc_file"
+        (cd "$rc_dir" && x86_64-w64-mingw32-windres icon.rc -O coff -o "$out_syso")
+        rm -f "$rc_file"
+    fi
+}
+
 build_win() {
-    echo "==> Building Windows GUI executable (MinGW CGO)..."
+    echo "==> Building Windows GUI executable v${VERSION} (MinGW CGO)..."
     if ! command -v x86_64-w64-mingw32-gcc &>/dev/null; then
         echo "Error: x86_64-w64-mingw32-gcc cross-compiler not found in WSL PATH."
         exit 1
     fi
 
     local core_syso="$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"
-    if command -v x86_64-w64-mingw32-windres &>/dev/null && [ -f "$ROOT_DIR/assets/icon.ico" ]; then
-        echo "==> Compiling Windows icon resources (.syso)..."
-        local rc_file="$ROOT_DIR/cmd/crowddj/icon.rc"
-        echo 'IDI_ICON1 ICON "../../assets/icon.ico"' > "$rc_file"
-        (cd "$ROOT_DIR/cmd/crowddj" && x86_64-w64-mingw32-windres icon.rc -O coff -o "$core_syso")
-        rm -f "$rc_file"
-        trap 'rm -f "$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"' RETURN
-    fi
+    trap 'rm -f "$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/crowddj/icon.rc"' RETURN
+    compile_win_syso "$ROOT_DIR/cmd/crowddj" "$core_syso"
 
+    mkdir -p "$BIN_DIR"
     if [ -f "$BIN_OUTPUT" ]; then
         rm -f "$BIN_OUTPUT.old" 2>/dev/null || true
         mv -f "$BIN_OUTPUT" "$BIN_OUTPUT.old" 2>/dev/null || true
@@ -63,28 +101,38 @@ build_win() {
     rm -f "$BIN_OUTPUT.old" "$core_syso" 2>/dev/null || true
     trap - RETURN
 
+    if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
+        echo "==> Verifying crowddj.exe DLL Dependencies..."
+        x86_64-w64-mingw32-objdump -p "$BIN_OUTPUT" | grep "DLL Name"
+    fi
+
     echo "✓ Successfully built $BIN_OUTPUT"
+}
+
+clean_installer_payload() {
+    local payload_dir="$ROOT_DIR/cmd/installer/payload"
+    mkdir -p "$payload_dir"
+    find "$payload_dir" -mindepth 1 ! -name 'placeholder.txt' -exec rm -rf {} + 2>/dev/null || true
+    touch "$payload_dir/placeholder.txt"
+    rm -f "$ROOT_DIR/cmd/installer/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/installer/icon.rc"
 }
 
 build_installer() {
     build_win
 
+    local inst_payload_dir="$ROOT_DIR/cmd/installer/payload"
     local installer_syso="$ROOT_DIR/cmd/installer/rsrc_windows_amd64.syso"
-    if command -v x86_64-w64-mingw32-windres &>/dev/null && [ -f "$ROOT_DIR/assets/icon.ico" ]; then
-        echo "==> Compiling installer icon resources (.syso)..."
-        local rc_file="$ROOT_DIR/cmd/installer/icon.rc"
-        echo 'IDI_ICON1 ICON "../../assets/icon.ico"' > "$rc_file"
-        (cd "$ROOT_DIR/cmd/installer" && x86_64-w64-mingw32-windres icon.rc -O coff -o "$installer_syso")
-        rm -f "$rc_file"
-    fi
+    clean_installer_payload
+    trap 'clean_installer_payload' RETURN
+
+    compile_win_syso "$ROOT_DIR/cmd/installer" "$installer_syso"
 
     echo "==> Staging Windows payload for setup installer..."
-    local inst_payload_dir="$ROOT_DIR/cmd/installer/payload"
-    mkdir -p "$inst_payload_dir" "$DIST_DIR"
-    rm -f "$inst_payload_dir/crowddj-core"* "$inst_payload_dir/LICENSE" "$inst_payload_dir/FyneApp.toml"
+    mkdir -p "$DIST_DIR"
     cp -f "$BIN_OUTPUT" "$inst_payload_dir/crowddj-core.exe"
-    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$inst_payload_dir/"
-    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$inst_payload_dir/"
+    [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$inst_payload_dir/plugin.json"
+    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$inst_payload_dir/LICENSE"
+    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$inst_payload_dir/FyneApp.toml"
 
     echo "==> Building Fyne GUI installer CrowdDJ-Setup.exe v${VERSION}..."
     CC=x86_64-w64-mingw32-gcc \
@@ -93,16 +141,49 @@ build_installer() {
     GOARCH=amd64 \
         go build -trimpath \
         -ldflags="-H windowsgui -s -w -X main.AppVersion=${VERSION} -extldflags '-static-libgcc'" \
-        -o "$ROOT_DIR/CrowdDJ-Setup.exe" \
+        -o "$SETUP_OUTPUT" \
         ./cmd/installer
 
-    # Also copy to dist with versioned name for release
-    cp -f "$ROOT_DIR/CrowdDJ-Setup.exe" "$DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
+    cp -f "$SETUP_OUTPUT" "$DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
 
-    rm -f "$inst_payload_dir/crowddj-core"* "$inst_payload_dir/LICENSE" "$inst_payload_dir/FyneApp.toml"
-    rm -f "$installer_syso"
+    if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
+        echo "==> Verifying CrowdDJ-Setup.exe DLL Dependencies..."
+        x86_64-w64-mingw32-objdump -p "$SETUP_OUTPUT" | grep "DLL Name"
+    fi
 
-    echo "✓ Successfully built $ROOT_DIR/CrowdDJ-Setup.exe and $DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
+    clean_installer_payload
+    trap - RETURN
+
+    echo "✓ Successfully built $SETUP_OUTPUT and $DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
+}
+
+build_linux() {
+    echo "==> Building CrowdDJ v${VERSION} (Linux amd64 CGO)..."
+    mkdir -p "$BIN_DIR"
+    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+        go build -trimpath \
+        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=v${VERSION}" \
+        -o "$LINUX_BIN" \
+        ./cmd/crowddj
+    chmod +x "$LINUX_BIN"
+    echo "✓ Built $LINUX_BIN"
+}
+
+package_linux() {
+    build_linux
+    mkdir -p "$DIST_DIR"
+    local tar_file="$DIST_DIR/CrowdDJ-v${VERSION}-linux-amd64.tar.gz"
+    local stage="$BUILD_DIR/package_staging_linux"
+    rm -rf "$stage" "$tar_file"
+    mkdir -p "$stage"
+    cp -f "$LINUX_BIN" "$stage/crowddj"
+    [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$stage/"
+    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$stage/"
+    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$stage/"
+    [ -f "$ROOT_DIR/assets/icon.png" ] && cp -f "$ROOT_DIR/assets/icon.png" "$stage/icon.png"
+    (cd "$stage" && tar -czf "$tar_file" .)
+    rm -rf "$stage"
+    echo "✓ Successfully packaged $tar_file"
 }
 
 build_mac() {
@@ -114,17 +195,18 @@ build_mac() {
     fi
 
     echo "==> Building CrowdDJ v${VERSION} (macOS ${goarch} CGO)..."
-    CGO_ENABLED=1 GOOS=darwin GOARCH=${goarch} \
+    mkdir -p "$BIN_DIR"
+    CGO_ENABLED=1 GOOS=darwin GOARCH="${goarch}" \
         go build -trimpath \
         -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=v${VERSION}" \
-        -o "$ROOT_DIR/crowddj" \
+        -o "$MAC_BIN" \
         ./cmd/crowddj
-    chmod +x "$ROOT_DIR/crowddj"
-    echo "✓ Built $ROOT_DIR/crowddj"
+    chmod +x "$MAC_BIN"
+    echo "✓ Built $MAC_BIN"
 }
 
 package_mac() {
-    if [ ! -f "$ROOT_DIR/crowddj" ]; then
+    if [ ! -f "$MAC_BIN" ]; then
         build_mac
     fi
 
@@ -140,17 +222,16 @@ package_mac() {
     echo "==> Packaging macOS (${pkg_arch}) CrowdDJ.app bundle into $tar_file..."
     rm -f "$tar_file"
 
-    local staging="$ROOT_DIR/build/package_staging_mac"
+    local staging="$BUILD_DIR/package_staging_mac"
     local app_dir="$staging/CrowdDJ.app"
     rm -rf "$staging"
     mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 
-    cp "$ROOT_DIR/crowddj" "$app_dir/Contents/MacOS/CrowdDJ"
+    cp "$MAC_BIN" "$app_dir/Contents/MacOS/CrowdDJ"
     chmod +x "$app_dir/Contents/MacOS/CrowdDJ"
 
-    # Convert assets/icon.png into icon.icns if sips + iconutil are available on macOS
     if [ -f "$ROOT_DIR/assets/icon.png" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-        local iconset="$ROOT_DIR/build/CrowdDJ.iconset"
+        local iconset="$BUILD_DIR/CrowdDJ.iconset"
         rm -rf "$iconset"
         mkdir -p "$iconset"
         sips -z 16 16     "$ROOT_DIR/assets/icon.png" --out "$iconset/icon_16x16.png" >/dev/null 2>&1 || true
@@ -200,6 +281,7 @@ EOF
         codesign --force --deep --sign - "$app_dir" 2>/dev/null || true
     fi
 
+    [ -f "$ROOT_DIR/plugin.json" ] && cp "$ROOT_DIR/plugin.json" "$staging/"
     [ -f "$ROOT_DIR/LICENSE" ] && cp "$ROOT_DIR/LICENSE" "$staging/"
     [ -f "$ROOT_DIR/FyneApp.toml" ] && cp "$ROOT_DIR/FyneApp.toml" "$staging/"
     (cd "$staging" && tar -czf "$tar_file" .)
@@ -213,14 +295,20 @@ package_all() {
     echo "==> Packaging portable zip distribution..."
     mkdir -p "$DIST_DIR"
     local zip_name="CrowdDJ-v${VERSION}-windows-amd64.zip"
-    rm -f "$DIST_DIR/$zip_name"
+    local zip_stage="$BUILD_DIR/package_staging_win"
+    rm -rf "$zip_stage" "$DIST_DIR/$zip_name"
+    mkdir -p "$zip_stage"
+    cp -f "$BIN_OUTPUT" "$zip_stage/CrowdDJ.exe"
+    [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$zip_stage/plugin.json"
+    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$zip_stage/LICENSE"
+    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$zip_stage/FyneApp.toml"
+
     if command -v zip >/dev/null 2>&1; then
-        (cd "$ROOT_DIR" && zip -j "$DIST_DIR/$zip_name" "crowddj.exe" LICENSE FyneApp.toml)
+        (cd "$zip_stage" && zip -r "$DIST_DIR/$zip_name" .)
     elif command -v python3 >/dev/null 2>&1; then
-        (cd "$ROOT_DIR" && python3 -c "import zipfile, os; z = zipfile.ZipFile('$DIST_DIR/$zip_name', 'w', zipfile.ZIP_DEFLATED); [z.write(f, arcname=f) for f in ['crowddj.exe', 'LICENSE', 'FyneApp.toml'] if os.path.exists(f)]; z.close()")
-    elif command -v powershell.exe >/dev/null 2>&1; then
-        powershell.exe -NoProfile -Command "Compress-Archive -Path 'crowddj.exe', 'LICENSE', 'FyneApp.toml' -DestinationPath '$DIST_DIR/$zip_name' -Force"
+        (cd "$zip_stage" && python3 -c "import zipfile, os; z = zipfile.ZipFile('$DIST_DIR/$zip_name', 'w', zipfile.ZIP_DEFLATED); [z.write(f, arcname=f) for f in sorted(os.listdir('.')) if os.path.isfile(f)]; z.close()")
     fi
+    rm -rf "$zip_stage"
 
     echo "==> Consolidating release checksums..."
     (cd "$DIST_DIR" && rm -f checksums.txt SHA256SUMS.txt && sha256sum * >> checksums.txt && sort -k2 -o checksums.txt checksums.txt && cp -f checksums.txt SHA256SUMS.txt)
@@ -235,6 +323,12 @@ case "$TARGET" in
     installer)
         build_installer
         ;;
+    linux)
+        build_linux
+        ;;
+    package-linux)
+        package_linux
+        ;;
     mac)
         build_mac
         ;;
@@ -247,14 +341,17 @@ case "$TARGET" in
     test)
         run_test
         ;;
+    lint)
+        run_lint
+        ;;
     clean)
         echo "==> Cleaning build artifacts..."
-        rm -f "$BIN_OUTPUT" "$ROOT_DIR/crowddj" "$ROOT_DIR/CrowdDJ-Setup.exe"
-        rm -rf "$DIST_DIR" "$ROOT_DIR/build"
+        rm -f "$ROOT_DIR/crowddj" "$ROOT_DIR/crowddj.exe" "$ROOT_DIR/CrowdDJ-Setup.exe"
+        rm -rf "$DIST_DIR" "$BUILD_DIR"
         echo "✓ Clean complete."
         ;;
     *)
-        echo "Unknown target: $TARGET (use: win, installer, mac, package-mac, package, all, test, clean)"
+        echo "Unknown target: $TARGET (use: win, installer, linux, package-linux, mac, package-mac, package, all, test, lint, clean)"
         exit 1
         ;;
 esac

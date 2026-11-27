@@ -13,6 +13,12 @@ type FilterResult struct {
 	Reason  string
 }
 
+// IsMusicCategory reports whether a YouTube video category corresponds to Music.
+func IsMusicCategory(category string) bool {
+	catLower := strings.ToLower(strings.TrimSpace(category))
+	return catLower == "music" || strings.Contains(catLower, "music")
+}
+
 // EvaluateTrack verifies whether track meets all configured content filters and limits.
 func EvaluateTrack(track *Track, cfg *config.Config) FilterResult {
 	if track == nil {
@@ -43,8 +49,7 @@ func EvaluateTrack(track *Track, cfg *config.Config) FilterResult {
 
 	// 4. Check "Limit to music"
 	if cfg.LimitToMusic {
-		catLower := strings.ToLower(strings.TrimSpace(track.Category))
-		if catLower != "" && catLower != "music" && !strings.Contains(catLower, "music") {
+		if strings.TrimSpace(track.Category) != "" && !IsMusicCategory(track.Category) {
 			return FilterResult{
 				Allowed: false,
 				Reason:  fmt.Sprintf("video category %q is not in YouTube's Music category", track.Category),

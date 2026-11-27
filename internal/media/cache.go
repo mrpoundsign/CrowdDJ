@@ -81,3 +81,28 @@ func LoadBackupPlaylistCache() ([]*Track, error) {
 	}
 	return tracks, nil
 }
+
+// RemoveTrackFromBackupCache removes a track matching trackID or URL from the cached backup playlist.
+func RemoveTrackFromBackupCache(trackID string) error {
+	tracks, err := LoadBackupPlaylistCache()
+	if err != nil || len(tracks) == 0 {
+		return nil
+	}
+
+	filtered := make([]*Track, 0, len(tracks))
+	for _, t := range tracks {
+		if t == nil {
+			continue
+		}
+		if t.ID == trackID || (trackID != "" && t.WebpageURL == trackID) {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+
+	if len(filtered) != len(tracks) {
+		return SaveBackupPlaylistCache(filtered)
+	}
+	return nil
+}
+

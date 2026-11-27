@@ -142,30 +142,20 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
       50% { opacity: 0.4; transform: scale(0.8); }
     }
 
-    /* Equalizer */
-    .equalizer {
+    /* Live Audio Spectrum (real-time FFT bands from audio engine) */
+    .spectrum {
       display: inline-flex;
       align-items: flex-end;
-      gap: 2.5px;
-      height: 12px;
+      gap: 2px;
+      height: 16px;
     }
-    .eq-bar {
+    .spec-bar {
       width: 2.5px;
+      height: 2px;
       background: var(--accent-color);
       border-radius: 1.5px;
-      animation: eqBounce 1.1s ease-in-out infinite alternate;
-      animation-play-state: paused;
-    }
-    .playing .eq-bar {
-      animation-play-state: running;
-    }
-    .eq-bar:nth-child(1) { height: 6px; animation-delay: 0.1s; }
-    .eq-bar:nth-child(2) { height: 12px; animation-delay: 0.35s; }
-    .eq-bar:nth-child(3) { height: 4px; animation-delay: 0.2s; }
-    .eq-bar:nth-child(4) { height: 9px; animation-delay: 0.45s; }
-    @keyframes eqBounce {
-      0% { height: 3px; }
-      100% { height: 12px; }
+      will-change: height;
+      opacity: 0.9;
     }
 
     /* Titles */
@@ -265,11 +255,19 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
             <span class="status-dot"></span>
             <span id="status-text">Now Playing</span>
           </div>
-          <div class="equalizer">
-            <div class="eq-bar"></div>
-            <div class="eq-bar"></div>
-            <div class="eq-bar"></div>
-            <div class="eq-bar"></div>
+          <div id="spectrum" class="spectrum" aria-hidden="true">
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
+            <div class="spec-bar"></div>
           </div>
         </div>
 
@@ -277,7 +275,7 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
         <div id="track-artist" class="artist">CrowdDJ Media Player</div>
 
         <div id="requester-pill" class="requester-pill">
-          <span>🎧</span>
+          <span id="requester-icon">🎧</span>
           <span id="requester-name">Requested by @Streamer</span>
         </div>
 
@@ -314,7 +312,11 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
     const titleEl = document.getElementById('track-title');
     const artistEl = document.getElementById('track-artist');
     const requesterPill = document.getElementById('requester-pill');
+    const requesterIcon = document.getElementById('requester-icon');
     const requesterName = document.getElementById('requester-name');
+    const specBars = Array.from(document.querySelectorAll('#spectrum .spec-bar'));
+    const targetBands = new Array(specBars.length).fill(0);
+    const displayBands = new Array(specBars.length).fill(0);
     const progressContainer = document.getElementById('progress-container');
     const progressFill = document.getElementById('progress-fill');
     const timeElapsed = document.getElementById('time-elapsed');
@@ -430,8 +432,20 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
         titleEl.textContent = track.title || 'Untitled Track';
         artistEl.textContent = track.artist || 'Unknown Artist';
 
-        if (track.requester) {
+        if (track.is_backup) {
+          if (track.discovered_by) {
+            const discClean = track.discovered_by.startsWith('@') ? track.discovered_by : '@' + track.discovered_by;
+            if (requesterIcon) requesterIcon.textContent = '✨';
+            requesterName.textContent = 'Discovered by ' + discClean;
+            requesterPill.style.display = currentStyle.overlay_show_requester ? 'inline-flex' : 'none';
+          } else {
+            if (requesterIcon) requesterIcon.textContent = '🎧';
+            requesterName.textContent = 'Backup Playlist';
+            requesterPill.style.display = currentStyle.overlay_show_requester ? 'inline-flex' : 'none';
+          }
+        } else if (track.requester) {
           const reqClean = track.requester.startsWith('@') ? track.requester : '@' + track.requester;
+          if (requesterIcon) requesterIcon.textContent = '🎧';
           requesterName.textContent = 'Requested by ' + reqClean;
           requesterPill.style.display = currentStyle.overlay_show_requester ? 'inline-flex' : 'none';
         } else {
@@ -473,8 +487,42 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
         updateProgressUI();
       }
 
+      if (!isPlaying) {
+        clearSpectrum();
+      }
+
       evaluateVisibility();
     }
+
+    function updateSpectrum(bands) {
+      if (!Array.isArray(bands) || specBars.length === 0) return;
+      for (let i = 0; i < specBars.length; i++) {
+        const raw = i < bands.length ? Number(bands[i]) : 0;
+        targetBands[i] = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+      }
+    }
+
+    function clearSpectrum() {
+      for (let i = 0; i < targetBands.length; i++) {
+        targetBands[i] = 0;
+      }
+    }
+
+    function renderSpectrumLoop() {
+      const minH = 2;
+      const maxH = 16;
+      for (let i = 0; i < specBars.length; i++) {
+        const target = isPlaying ? targetBands[i] : 0;
+        const curr = displayBands[i];
+        // Fast attack, smooth decay driven strictly by real FFT samples
+        const next = target > curr ? curr + (target - curr) * 0.55 : curr + (target - curr) * 0.22;
+        displayBands[i] = next < 0.005 ? 0 : next;
+        const h = minH + displayBands[i] * (maxH - minH);
+        specBars[i].style.height = h.toFixed(1) + 'px';
+      }
+      requestAnimationFrame(renderSpectrumLoop);
+    }
+    requestAnimationFrame(renderSpectrumLoop);
 
     function handleTrackChange() {
       const mode = (currentStyle.overlay_display_mode || '').toLowerCase();
@@ -580,6 +628,8 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
           const msg = JSON.parse(event.data);
           if (msg.type === 'state') {
             updateUI(msg.state);
+          } else if (msg.type === 'spectrum') {
+            updateSpectrum(msg.bands);
           } else if (msg.type === 'test_alert') {
             triggerTestAlert(msg.state, msg.duration_s);
           } else if (msg.type === 'reload_style') {
@@ -592,6 +642,7 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
 
       ws.onclose = () => {
         ws = null;
+        clearSpectrum();
         setTimeout(connectWS, reconnectDelay);
         reconnectDelay = Math.min(reconnectDelay * 1.5, 10000);
       };
@@ -1043,7 +1094,7 @@ const overlayDesignerHTML = `<!DOCTYPE html>
           </label>
         </div>
         <div class="switch-row">
-          <span class="switch-label">Show Requester Badge (@username)</span>
+          <span class="switch-label">Show Requester / Discovered By Badge</span>
           <label class="toggle-switch">
             <input type="checkbox" id="chk-requester" checked onchange="previewStyle()">
             <span class="slider"></span>

@@ -3,6 +3,7 @@ package streamdeck
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"testing"
 )
 
 // PluginUUID is the Elgato Stream Deck plugin unique identifier.
@@ -137,9 +139,33 @@ func DefaultPluginsDir() (string, error) {
 	return filepath.Join(appData, "Elgato", "StreamDeck", "Plugins"), nil
 }
 
+// IsElgatoInstalled reports whether Elgato Stream Deck appears to be installed or configured on this host.
+func IsElgatoInstalled(targetBaseDir string) bool {
+	if testing.Testing() && strings.TrimSpace(targetBaseDir) == "" {
+		return false
+	}
+	if strings.TrimSpace(targetBaseDir) == "" {
+		dir, err := DefaultPluginsDir()
+		if err != nil {
+			return false
+		}
+		targetBaseDir = dir
+	}
+	if info, err := os.Stat(targetBaseDir); err == nil && info.IsDir() {
+		return true
+	}
+	if info, err := os.Stat(filepath.Dir(targetBaseDir)); err == nil && info.IsDir() {
+		return true
+	}
+	return false
+}
+
 // IsPluginInstalled reports whether the CrowdDJ Stream Deck plugin manifest and runtime bundle
 // are present in targetBaseDir (or DefaultPluginsDir if targetBaseDir is empty).
 func IsPluginInstalled(targetBaseDir string) bool {
+	if testing.Testing() && strings.TrimSpace(targetBaseDir) == "" {
+		return false
+	}
 	if strings.TrimSpace(targetBaseDir) == "" {
 		dir, err := DefaultPluginsDir()
 		if err != nil {
@@ -161,6 +187,9 @@ func IsPluginInstalled(targetBaseDir string) bool {
 // InstallPlugin extracts the embedded com.github.mrpoundsign.crowddj.sdPlugin bundle into targetBaseDir
 // (or DefaultPluginsDir if targetBaseDir is empty) and returns the installed .sdPlugin directory path.
 func InstallPlugin(targetBaseDir string) (string, error) {
+	if testing.Testing() && strings.TrimSpace(targetBaseDir) == "" {
+		return "", errors.New("streamdeck: refusing to write default user directory during unit tests")
+	}
 	if strings.TrimSpace(targetBaseDir) == "" {
 		dir, err := DefaultPluginsDir()
 		if err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/mrpoundsign/CrowdDJ/internal/audio"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/platform"
+	"github.com/mrpoundsign/CrowdDJ/internal/ytauth"
 )
 
 // ConnectionsTabView configures Audio Output Device routing and Twitch chat integration.
@@ -26,7 +27,7 @@ type ConnectionsTabView struct {
 
 	// Audio Device
 	deviceSelect     *widget.Select
-	deviceRefreshBtn *widget.Button
+	deviceRefreshBtn *TooltipButton
 	testDeviceBtn    *widget.Button
 	deviceMap        map[string]string
 
@@ -41,6 +42,13 @@ type ConnectionsTabView struct {
 	chatReplyHint    *widget.Label
 	rewardTitleEntry *ScrollFriendlyEntry
 	rewardHint       *widget.Label
+
+	// YouTube Music (Premium)
+	ytProvider   ytauth.SessionProvider
+	ytStatusLbl  *widget.Label
+	ytSignInBtn  *widget.Button
+	ytRefreshBtn *widget.Button
+	ytSignOutBtn *widget.Button
 
 	onSave func()
 }
@@ -57,6 +65,14 @@ func NewConnectionsTabView(w fyne.Window, cfg *config.Config, p *audio.StreamPla
 	}
 }
 
+// SetYouTubeSessionProvider attaches the platform YouTube Music session provider to the Connections tab.
+func (v *ConnectionsTabView) SetYouTubeSessionProvider(p ytauth.SessionProvider) {
+	v.ytProvider = p
+	if v.ytStatusLbl != nil {
+		v.syncYouTubeAuthState()
+	}
+}
+
 // Build creates the Fyne canvas object for Connections.
 func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	// 1. Audio Output Device Card
@@ -68,7 +84,7 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 		_ = v.cfg.Save()
 	})
 
-	v.deviceRefreshBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
+	v.deviceRefreshBtn = NewTooltipIconButton(theme.ViewRefreshIcon(), "Refresh audio devices", func() {
 		v.refreshDevices()
 	})
 
@@ -91,6 +107,10 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	v.channelEntry = NewScrollEntry()
 	v.channelEntry.SetPlaceHolder("Enter Twitch channel name (e.g. mrpoundsign)...")
 	v.channelEntry.SetText(v.cfg.Twitch.Channel)
+	v.channelEntry.OnChanged = func(s string) {
+		v.cfg.Twitch.Channel = strings.TrimSpace(strings.TrimPrefix(s, "#"))
+		_ = v.cfg.Save()
+	}
 
 	v.quickConnectBtn = widget.NewButtonWithIcon("Quick Connect (Anonymous IRC)", theme.LoginIcon(), func() {
 		v.handleQuickConnect()
@@ -142,11 +162,24 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 			if connected {
 				v.twitchStatusLbl.SetText("🟢 " + status)
 				v.quickConnectBtn.SetText("Disconnect Chat")
-			} else {
-				v.twitchStatusLbl.SetText("⚪ " + status)
-				v.quickConnectBtn.SetText("Quick Connect (Anonymous IRC)")
+				v.syncOAuthStatePreserveStatus(true)
+				return
 			}
-			v.syncOAuthState()
+
+			if status == "" || status == "Disconnected" {
+				v.syncOAuthState()
+				return
+			}
+
+			prefix := "🔴 "
+			if strings.Contains(strings.ToLower(status), "connecting") {
+				prefix = "🟡 "
+			}
+			v.twitchStatusLbl.SetText(prefix + status)
+			v.syncOAuthStatePreserveStatus(true)
+			if v.twitchClient.IsRunning() {
+				v.quickConnectBtn.SetText("Disconnect Chat")
+			}
 		})
 	})
 
@@ -173,8 +206,25 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	)
 	twitchCard := widget.NewCard("Twitch Integration", "Read chat commands (!sr) and accept Channel Points song redemptions", twitchBox)
 
+	// 3. YouTube Music (Premium) Card
+	v.ytStatusLbl = widget.NewLabel("⚪ YouTube Music: Not signed in (using free ~160 kbps Opus)")
+	v.ytSignInBtn = widget.NewButtonWithIcon("Sign In to YouTube", theme.LoginIcon(), v.runYouTubeSignIn)
+	v.ytSignInBtn.Importance = widget.HighImportance
+	v.ytRefreshBtn = widget.NewButtonWithIcon("Refresh Session", theme.ViewRefreshIcon(), v.runYouTubeRefresh)
+	v.ytSignOutBtn = widget.NewButtonWithIcon("Sign Out", theme.LogoutIcon(), v.runYouTubeSignOut)
+	v.syncYouTubeAuthState()
+
+	ytControls := container.NewHBox(v.ytSignInBtn, v.ytRefreshBtn, v.ytSignOutBtn)
+	ytBox := container.NewVBox(
+		v.ytStatusLbl,
+		widget.NewLabelWithStyle("Sign in to unlock 256 kbps Premium streams, age-restricted tracks, and private or personalized YouTube Music playlists (e.g. My Supermix, Liked Music) while keeping cookies fresh via hidden background refresh.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}),
+		ytControls,
+	)
+	ytCard := widget.NewCard("YouTube Music (Premium)", "Optional account login for higher-bitrate streams, private playlists & age-restricted tracks", ytBox)
+
 	content := container.NewVBox(
 		audioCard,
+		ytCard,
 		twitchCard,
 	)
 
@@ -215,8 +265,96 @@ func (v *ConnectionsTabView) refreshDevices() {
 	}
 }
 
+func (v *ConnectionsTabView) syncYouTubeAuthState() {
+	if v.ytStatusLbl == nil {
+		return
+	}
+	if v.ytProvider == nil {
+		v.ytStatusLbl.SetText("⚪ YouTube Music: Session provider unavailable")
+		v.ytSignInBtn.Disable()
+		v.ytRefreshBtn.Disable()
+		v.ytSignOutBtn.Disable()
+		return
+	}
+	st := v.ytProvider.Status()
+	if !st.Supported {
+		if st.SignedIn {
+			v.ytStatusLbl.SetText("🟢 YouTube Music: Signed in (keyring cookies)")
+			v.ytSignOutBtn.Enable()
+		} else {
+			v.ytStatusLbl.SetText("⚪ YouTube Music: " + st.PlatformNote)
+			v.ytSignOutBtn.Disable()
+		}
+		v.ytSignInBtn.Disable()
+		v.ytRefreshBtn.Disable()
+		return
+	}
+	v.ytSignInBtn.Enable()
+	if st.SignedIn {
+		ref := "just now"
+		if !st.LastRefreshed.IsZero() {
+			ref = st.LastRefreshed.Local().Format("Jan 2 15:04")
+		}
+		v.ytStatusLbl.SetText(fmt.Sprintf("🟢 YouTube Music: Signed in (refreshed %s)", ref))
+		v.ytRefreshBtn.Enable()
+		v.ytSignOutBtn.Enable()
+	} else {
+		v.ytStatusLbl.SetText("⚪ YouTube Music: Not signed in (using free ~160 kbps Opus)")
+		v.ytRefreshBtn.Disable()
+		v.ytSignOutBtn.Disable()
+	}
+}
+
+func (v *ConnectionsTabView) runYouTubeSignIn() {
+	if v.ytProvider == nil {
+		return
+	}
+	v.ytSignInBtn.Disable()
+	v.ytStatusLbl.SetText("🟡 Opening YouTube sign-in window...")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		err := v.ytProvider.SignIn(ctx)
+		fyne.Do(func() {
+			v.syncYouTubeAuthState()
+			if err != nil {
+				dialog.ShowError(err, v.window)
+			}
+		})
+	}()
+}
+
+func (v *ConnectionsTabView) runYouTubeRefresh() {
+	if v.ytProvider == nil {
+		return
+	}
+	v.ytRefreshBtn.Disable()
+	v.ytStatusLbl.SetText("🟡 Refreshing YouTube session in background...")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := v.ytProvider.Refresh(ctx)
+		fyne.Do(func() {
+			v.syncYouTubeAuthState()
+			if err != nil {
+				dialog.ShowError(err, v.window)
+			}
+		})
+	}()
+}
+
+func (v *ConnectionsTabView) runYouTubeSignOut() {
+	if v.ytProvider == nil {
+		return
+	}
+	if err := v.ytProvider.SignOut(context.Background()); err != nil {
+		dialog.ShowError(err, v.window)
+	}
+	v.syncYouTubeAuthState()
+}
+
 func (v *ConnectionsTabView) handleQuickConnect() {
-	if v.twitchClient.IsConnected() {
+	if v.twitchClient.IsConnected() || v.twitchClient.IsRunning() {
 		v.twitchClient.Disconnect()
 		return
 	}
@@ -325,9 +463,18 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 
 					_, login, _ := oauthMgr.StoredUser()
 					v.cfg.Twitch.BotUser = login
+					if v.channelEntry != nil {
+						if typed := strings.TrimSpace(strings.TrimPrefix(v.channelEntry.Text, "#")); typed != "" {
+							v.cfg.Twitch.Channel = typed
+						}
+					}
 					if v.cfg.Twitch.Channel == "" && login != "" {
 						v.cfg.Twitch.Channel = login
 						v.channelEntry.SetText(login)
+					}
+					v.cfg.Twitch.ReplyInChat = true
+					if v.chatReplyCheck != nil {
+						v.chatReplyCheck.SetChecked(true)
 					}
 					_ = v.cfg.Save()
 
@@ -342,6 +489,10 @@ func (v *ConnectionsTabView) handleDeviceCodeAuth() {
 }
 
 func (v *ConnectionsTabView) syncOAuthState() {
+	v.syncOAuthStatePreserveStatus(false)
+}
+
+func (v *ConnectionsTabView) syncOAuthStatePreserveStatus(preserveStatus bool) {
 	hasOAuth := v.twitchClient.HasOAuth()
 	_, login, displayName := v.twitchClient.OAuth().StoredUser()
 	if login == "" && v.cfg.Twitch.BotUser != "" {
@@ -371,13 +522,21 @@ func (v *ConnectionsTabView) syncOAuthState() {
 		v.deviceAuthBtn.Refresh()
 	}
 
-	if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" && login != "" {
+	if v.quickConnectBtn != nil && !v.twitchClient.IsConnected() && !v.twitchClient.IsRunning() {
+		if hasOAuth {
+			v.quickConnectBtn.SetText("Connect Chat")
+		} else {
+			v.quickConnectBtn.SetText("Quick Connect (Anonymous IRC)")
+		}
+	}
+
+	if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" && strings.TrimSpace(v.cfg.Twitch.Channel) == "" && login != "" {
 		v.channelEntry.SetText(login)
 		v.cfg.Twitch.Channel = login
 		_ = v.cfg.Save()
 	}
 
-	if v.twitchStatusLbl != nil && !v.twitchClient.IsConnected() {
+	if v.twitchStatusLbl != nil && !preserveStatus && !v.twitchClient.IsConnected() {
 		if hasOAuth && login != "" {
 			v.twitchStatusLbl.SetText(fmt.Sprintf("⚪ Twitch: Disconnected (Authorized as @%s)", login))
 		} else {

@@ -24,7 +24,7 @@ func SynthesizeTestChime() []float32 {
 	buf := make([]float32, totalFrames*Channels)
 
 	attackFrames := int(0.004 * SampleRate)
-	for i := 0; i < totalFrames; i++ {
+	for i := range totalFrames {
 		var freq float64
 		var localIdx int
 		var noteLen int

@@ -1,0 +1,489 @@
+package plugin
+
+import (
+	"context"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/CrowdDJ/internal/config"
+	"github.com/mrpoundsign/CrowdDJ/internal/media"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type stubResolver struct{}
+
+func (stubResolver) Resolve(_ context.Context, query string) (*media.Track, error) {
+	return &media.Track{
+		ID:         "vid-1234567",
+		Title:      "Resolved: " + query,
+		Artist:     "Test Artist",
+		Duration:   3 * time.Minute,
+		WebpageURL: "https://youtube.com/watch?v=vid-1234567",
+	}, nil
+}
+func (stubResolver) GetAudioStreamURL(context.Context, string) (string, error) { return "", nil }
+func (stubResolver) OpenAudioStream(context.Context, string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
+func (stubResolver) FetchPlaylist(context.Context, string) ([]*media.Track, error) {
+	return nil, nil
+}
+
+func TestCrowdDJPluginManifestUIAndDucking(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.Volume = 0.8
+	p := NewCrowdDJPlugin(cfg, nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	man := p.Manifest()
+	require.Equal(t, PluginUUID, man.GetUuid())
+	require.Contains(t, man.GetRequiredCapabilities(), "ui.v1")
+	require.Contains(t, man.GetRequiredCapabilities(), "overlay.routes.v1")
+	require.True(t, man.GetPermissions().GetUiViews())
+	require.True(t, man.GetPermissions().GetReadEvents())
+	require.True(t, man.GetPermissions().GetOverlayBroadcast())
+	require.Len(t, man.GetViews(), 1)
+	require.Equal(t, pluginv1.ViewPlacement_VIEW_PLACEMENT_MAIN_TAB, man.GetViews()[0].GetPlacement())
+	require.Contains(t, man.GetRequiredCapabilities(), "bot.actions.v1")
+	require.GreaterOrEqual(t, len(man.GetActions()), 10)
+	byID := make(map[string]*pluginv1.ActionDescriptor, len(man.GetActions()))
+	for _, act := range man.GetActions() {
+		byID[act.GetId()] = act
+	}
+	require.Contains(t, byID, "play_pause")
+	require.True(t, byID["play_pause"].GetHideTitle())
+	require.True(t, strings.HasPrefix(byID["play_pause"].GetDefaultImage(), "data:image/svg+xml;utf8,"))
+	require.Contains(t, byID, "volume")
+	require.ElementsMatch(t, []string{"Keypad", "Encoder"}, byID["volume"].GetControllers())
+
+	// RenderView puts now-meta (thumbnail + title/requester) in Center of tr-controls-row so titles don't crush to '...'
+	snap, err := p.RenderView("player")
+	require.NoError(t, err)
+	require.Equal(t, "player", snap.GetViewId())
+	rootBorder := snap.GetRoot().GetBorder()
+	require.NotNil(t, rootBorder)
+	trPad := rootBorder.GetBottom().GetPadded()
+	trBox := trPad.GetContent().GetVbox()
+	trControls := trBox.GetChildren()[2].GetBorder()
+	require.Equal(t, "now-meta", trControls.GetCenter().GetId())
+	require.Equal(t, "tr-right", trControls.GetRight().GetId())
+
+	// v1.0.0 RunAction controls toggle requests and volume cleanly
+	initialReq := p.cfg.AcceptingRequests
+	resp, err := p.RunAction(&pluginv1.RunActionRequest{ActionId: "toggle_requests"})
+	require.NoError(t, err)
+	require.True(t, resp.GetContinueChain())
+	require.Equal(t, !initialReq, p.cfg.AcceptingRequests)
+	_, err = p.RunAction(&pluginv1.RunActionRequest{ActionId: "toggle_requests"})
+	require.NoError(t, err)
+
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "volume_set",
+		Args: &pluginv1.ActionArgs{Args: map[string]*pluginv1.ActionValue{
+			"volume": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "40"}},
+		}},
+	})
+	require.NoError(t, err)
+	require.InDelta(t, float64(0.4), float64(p.player.Volume()), 0.02)
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "volume_set",
+		Args: &pluginv1.ActionArgs{Args: map[string]*pluginv1.ActionValue{
+			"volume": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "80"}},
+		}},
+	})
+	require.NoError(t, err)
+
+	// Unified "volume" action supports Encoder deltas & mute_toggle
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "volume",
+		Args: &pluginv1.ActionArgs{Args: map[string]*pluginv1.ActionValue{
+			"delta": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "-0.15"}},
+		}},
+	})
+	require.NoError(t, err)
+	require.InDelta(t, float64(0.65), float64(p.player.Volume()), 0.02)
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "volume",
+		Args: &pluginv1.ActionArgs{Args: map[string]*pluginv1.ActionValue{
+			"mute_toggle": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "true"}},
+		}},
+	})
+	require.NoError(t, err)
+	require.InDelta(t, float64(0.0), float64(p.player.Volume()), 0.01)
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "volume",
+		Args: &pluginv1.ActionArgs{Args: map[string]*pluginv1.ActionValue{
+			"mute_toggle": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "true"}},
+		}},
+	})
+	require.NoError(t, err)
+	require.InDelta(t, float64(0.65), float64(p.player.Volume()), 0.02)
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "volume_set",
+		Args: &pluginv1.ActionArgs{Args: map[string]*pluginv1.ActionValue{
+			"volume": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "80"}},
+		}},
+	})
+	require.NoError(t, err)
+
+	// Chat !sr command adds requested track cleanly
+	require.NoError(t, p.OnEvent(&pluginv1.StreamEvent{
+		Platform: "twitch",
+		Kind:     "message",
+		UserName: "viewer1",
+		Text:     "!sr synthwave mix",
+	}))
+	qSnap := p.queueMgr.Snapshot()
+	require.Len(t, qSnap.RequestQueue, 1)
+	require.Equal(t, "viewer1", qSnap.RequestQueue[0].Requester)
+
+	// TTS Lifecycle ducks volume down to 25% of 0.8 (0.2) and restores cleanly
+	require.InDelta(t, float64(0.8), float64(p.player.Volume()), 0.01)
+	require.NoError(t, p.OnTTSLifecycle(&pluginv1.TTSSpeechLifecycleEvent{Id: "utt-1", Finished: false}))
+	require.InDelta(t, float64(0.2), float64(p.player.Volume()), 0.01)
+	require.NoError(t, p.OnTTSLifecycle(&pluginv1.TTSSpeechLifecycleEvent{Id: "utt-1", Finished: true}))
+	require.InDelta(t, float64(0.8), float64(p.player.Volume()), 0.01)
+
+	// Slider UIEvent updates volume
+	batch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "vol-slider",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		NumberValue: 50,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+	require.InDelta(t, float64(0.5), float64(p.player.Volume()), 0.01)
+
+	// GetOverlayAsset serves HTML for index.html
+	ct, body, found, err := p.GetOverlayAsset("index.html")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Contains(t, ct, "text/html")
+	require.Contains(t, string(body), "now_playing")
+}
+
+func TestCrowdDJPlayModeVisualConsistency(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	p := NewCrowdDJPlugin(cfg, nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	track := &media.Track{
+		ID:       "track-abc",
+		Title:    "Between Songs Mix",
+		Artist:   "DJ Test",
+		Duration: 3 * time.Minute,
+	}
+	p.queueMgr.SetCurrentTrack(track)
+	p.playMode.Store(true)
+
+	findPlayPause := func() *pluginv1.ActionVisualState {
+		for _, st := range p.computeActionVisuals() {
+			if st.GetActionId() == "play_pause" {
+				return st
+			}
+		}
+		return nil
+	}
+
+	// During track transition (pl.IsPlaying() == false, playMode == true), play_pause stays PLAYING with song title.
+	stPlaying := findPlayPause()
+	require.NotNil(t, stPlaying)
+	require.Equal(t, "Playing", stPlaying.GetTitle())
+	require.Equal(t, "Between Songs M…", stPlaying.GetSubtitle())
+	require.Equal(t, "#22C55E", stPlaying.GetColor())
+
+	// Pausing mid-transition switches play_pause to Paused.
+	p.togglePlayPause()
+	require.False(t, p.playMode.Load())
+	stPaused := findPlayPause()
+	require.NotNil(t, stPaused)
+	require.Equal(t, "Paused", stPaused.GetTitle())
+	require.Equal(t, "Between Songs M…", stPaused.GetSubtitle())
+	require.Equal(t, "#F59E0B", stPaused.GetColor())
+
+	// Stopping clears playMode and returns play_pause to Play / Idle.
+	p.stopPlayback()
+	stStopped := findPlayPause()
+	require.NotNil(t, stStopped)
+	require.Equal(t, "Play", stStopped.GetTitle())
+	require.Equal(t, "Idle", stStopped.GetSubtitle())
+	require.Equal(t, "#64748B", stStopped.GetColor())
+}
+
+func findUINode(root *pluginv1.UINode, id string) *pluginv1.UINode {
+	if root == nil {
+		return nil
+	}
+	if root.GetId() == id {
+		return root
+	}
+	switch k := root.Kind.(type) {
+	case *pluginv1.UINode_Vbox:
+		for _, ch := range k.Vbox.GetChildren() {
+			if found := findUINode(ch, id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Hbox:
+		for _, ch := range k.Hbox.GetChildren() {
+			if found := findUINode(ch, id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Border:
+		for _, ch := range []*pluginv1.UINode{k.Border.GetTop(), k.Border.GetBottom(), k.Border.GetLeft(), k.Border.GetRight(), k.Border.GetCenter()} {
+			if found := findUINode(ch, id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Scroll:
+		return findUINode(k.Scroll.GetContent(), id)
+	case *pluginv1.UINode_Tabs:
+		for _, tab := range k.Tabs.GetTabs() {
+			if found := findUINode(tab.GetContent(), id); found != nil {
+				return found
+			}
+		}
+	case *pluginv1.UINode_Card:
+		return findUINode(k.Card.GetContent(), id)
+	case *pluginv1.UINode_Padded:
+		return findUINode(k.Padded.GetContent(), id)
+	case *pluginv1.UINode_VirtualList:
+		for _, row := range k.VirtualList.GetRows() {
+			if found := findUINode(row.GetContent(), id); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+func TestCrowdDJPluginBackupSearchPatchAndDiscoveredByDisplay(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = false
+	p := NewCrowdDJPlugin(cfg, nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	backup := []*media.Track{
+		{
+			ID:           "trk-1",
+			Title:        "Ava of Death",
+			Artist:       "Eleine - Topic",
+			Duration:     4 * time.Minute,
+			IsBackup:     true,
+			Requester:    "Backup Playlist",
+			DiscoveredBy: "@dark_3rd_dimension",
+		},
+		{
+			ID:           "trk-2",
+			Title:        "No Discoverer Track",
+			Artist:       "Other Artist",
+			Duration:     3 * time.Minute,
+			IsBackup:     true,
+			Requester:    "Backup Playlist",
+		},
+	}
+	p.queueMgr.SetBackupPlaylist(backup, false)
+
+	// Literal "discovered by" must NOT match tracks whose title/artist/username don't contain those words.
+	require.Empty(t, filterBackupTracks(backup, 0, "discovered by"))
+
+	// Searching by discoverer username returns an incremental ReplaceSubtree patch on "backup-results".
+	batch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "backup-search",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		StringValue: "dark_3rd",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+	require.Len(t, batch.GetOps(), 1)
+	rep := batch.GetOps()[0].GetReplaceSubtree()
+	require.NotNil(t, rep)
+	require.Equal(t, "backup-results", rep.GetTargetId())
+
+	listNode := findUINode(rep.GetNode(), "backup-list")
+	require.NotNil(t, listNode)
+	vl := listNode.GetVirtualList()
+	require.NotNil(t, vl)
+	require.Len(t, vl.GetRows(), 1)
+	require.GreaterOrEqual(t, vl.GetMinHeight(), float32(84))
+
+	subNode := findUINode(vl.GetRows()[0].GetContent(), "bk-s-trk-1")
+	require.NotNil(t, subNode)
+	require.True(t, subNode.GetText().GetTruncate())
+	require.Equal(t, "Eleine - Topic • Discovered by @dark_3rd_dimension", subNode.GetText().GetText())
+
+	// Clearing search resets backup-search with ForceValue and replaces backup-results with all tracks.
+	clearBatch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "backup-clear",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, clearBatch)
+	require.Len(t, clearBatch.GetOps(), 2)
+	sp := clearBatch.GetOps()[0].GetSetProps()
+	require.NotNil(t, sp)
+	require.Equal(t, "backup-search", sp.GetTargetId())
+	require.True(t, sp.GetForceValue())
+	require.Equal(t, "", sp.GetValue())
+	clearRep := clearBatch.GetOps()[1].GetReplaceSubtree()
+	require.NotNil(t, clearRep)
+	require.Equal(t, "backup-results", clearRep.GetTargetId())
+	require.Len(t, findUINode(clearRep.GetNode(), "backup-list").GetVirtualList().GetRows(), 2)
+
+	// Up Next and History rows also display DiscoveredBy from backup playlist cross-reference.
+	p.queueMgr.AddStreamerRequest(&media.Track{
+		ID:        "trk-1",
+		Title:     "Ava of Death",
+		Artist:    "Eleine - Topic",
+		Duration:  4 * time.Minute,
+		Requester: "viewer2",
+	})
+	p.queueMgr.SetCurrentTrack(&media.Track{
+		ID:        "trk-1",
+		Title:     "Ava of Death",
+		Artist:    "Eleine - Topic",
+		Duration:  4 * time.Minute,
+		Requester: "Backup Playlist",
+		IsBackup:  true,
+	})
+	p.queueMgr.SetCurrentTrack(nil)
+
+	snap, err := p.RenderView("player")
+	require.NoError(t, err)
+	upNextSub := findUINode(snap.GetRoot(), "rq-s-trk-1")
+	require.NotNil(t, upNextSub)
+	require.Contains(t, upNextSub.GetText().GetText(), "Requested by @viewer2")
+	require.Contains(t, upNextSub.GetText().GetText(), "Discovered by @dark_3rd_dimension")
+
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{ViewId: "player", NodeId: "mode-history", Kind: pluginv1.UIEventKind_UI_EVENT_KIND_CLICK})
+	require.NoError(t, err)
+	histSnap, err := p.RenderView("player")
+	require.NoError(t, err)
+	histSub := findUINode(histSnap.GetRoot(), "h-s-0")
+	require.NotNil(t, histSub)
+	require.Contains(t, histSub.GetText().GetText(), "Discovered by @dark_3rd_dimension")
+}
+
+type trackingPlaylistResolver struct {
+	stubResolver
+	fetches int
+	tracks  []*media.Track
+}
+
+func (r *trackingPlaylistResolver) FetchPlaylist(_ context.Context, _ string) ([]*media.Track, error) {
+	r.fetches++
+	out := make([]*media.Track, 0, len(r.tracks))
+	for _, tr := range r.tracks {
+		cp := *tr
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+func TestCrowdDJPluginNoStartupFetchAndOneTimeImport(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = false
+	res := &trackingPlaylistResolver{
+		tracks: []*media.Track{
+			{
+				ID:         "yt_one",
+				Title:      "First Imported Song",
+				Artist:     "Artist One",
+				Duration:   3 * time.Minute,
+				WebpageURL: "https://www.youtube.com/watch?v=yt_one",
+			},
+			{
+				ID:         "yt_two",
+				Title:      "Second Imported Song",
+				Artist:     "Artist Two",
+				Duration:   4 * time.Minute,
+				WebpageURL: "https://www.youtube.com/watch?v=yt_two",
+			},
+		},
+	}
+
+	p := NewCrowdDJPlugin(cfg, nil, res)
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	// 1. Init must never fetch playlists on startup, and player view has no reload-backup button.
+	require.Equal(t, 0, res.fetches)
+	snap, err := p.RenderView("player")
+	require.NoError(t, err)
+	require.Nil(t, findUINode(snap.GetRoot(), "reload-backup"))
+	require.NotNil(t, findUINode(snap.GetRoot(), "set-bkp-import"))
+	require.NotNil(t, findUINode(snap.GetRoot(), "set-bkp-clear"))
+
+	// 2. Typing URL + clicking Import Playlist fetches once, populates DB + queue, and clears input.
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "set-bkp-url",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		StringValue: "https://music.youtube.com/playlist?list=PLTEST",
+	})
+	require.NoError(t, err)
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-bkp-import",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.queueMgr.Snapshot().TotalBackupCount == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	require.Equal(t, 2, p.queueMgr.Snapshot().TotalBackupCount)
+	require.Equal(t, 1, res.fetches)
+
+	p.mu.RLock()
+	require.Empty(t, p.importPlaylistURL)
+	p.mu.RUnlock()
+
+	// 3. Two-step Clear Backup Playlist: first click arms confirmation, second click clears DB + queue.
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-bkp-clear",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, p.queueMgr.Snapshot().TotalBackupCount)
+	armedSnap, err := p.RenderView("player")
+	require.NoError(t, err)
+	clearBtn := findUINode(armedSnap.GetRoot(), "set-bkp-clear")
+	require.NotNil(t, clearBtn)
+	require.Contains(t, clearBtn.GetButton().GetLabel(), "Confirm")
+
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-bkp-clear",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, p.queueMgr.Snapshot().TotalBackupCount)
+	dbCount, err := p.playlistDB.CountActive()
+	require.NoError(t, err)
+	require.Zero(t, dbCount)
+}

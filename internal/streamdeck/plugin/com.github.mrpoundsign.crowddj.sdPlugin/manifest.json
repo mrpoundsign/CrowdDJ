@@ -3,7 +3,7 @@
   "Author": "CrowdDJ",
   "Name": "CrowdDJ Control",
   "Description": "Control CrowdDJ playback, skip tracks, toggle song requests, and adjust volume via Stream Deck keypad and rotary dial.",
-  "Version": "1.0.0.0",
+  "Version": "1.0.1.0",
   "Category": "CrowdDJ",
   "CategoryIcon": "imgs/plugin",
   "Icon": "imgs/plugin",

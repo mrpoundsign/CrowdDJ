@@ -37,10 +37,30 @@ const (
 // PCMCallback receives interleaved 48kHz stereo float32 PCM samples.
 type PCMCallback func(samples []float32) error
 
-// DecodeAudioStream auto-detects the container format (WebM/Matroska Opus, Ogg Opus, or WAV)
+// IsSupportedContainerHeader reports whether header begins with a supported
+// audio container magic sequence (WebM/Matroska, Ogg, WAV, or MP4/M4A).
+func IsSupportedContainerHeader(header []byte) bool {
+	if len(header) < 8 {
+		return false
+	}
+	switch {
+	case header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3:
+		return true
+	case string(header[:4]) == "OggS":
+		return true
+	case string(header[:4]) == "RIFF":
+		return true
+	case string(header[4:8]) == "ftyp" || string(header[4:8]) == "moov" || string(header[4:8]) == "moof" || string(header[4:8]) == "sidx":
+		return true
+	default:
+		return false
+	}
+}
+
+// DecodeAudioStream auto-detects the container format (WebM/Matroska Opus, Ogg Opus, WAV, or MP4/M4A AAC)
 // from r and streams decoded 48kHz stereo float32 PCM frames to onSamples.
 func DecodeAudioStream(ctx context.Context, r io.Reader, onSamples PCMCallback) error {
-	var header [4]byte
+	var header [8]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return fmt.Errorf("read stream header: %w", err)
 	}
@@ -50,10 +70,12 @@ func DecodeAudioStream(ctx context.Context, r io.Reader, onSamples PCMCallback) 
 	switch {
 	case header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3:
 		return decodeWebMOpus(ctx, combined, onSamples)
-	case string(header[:]) == "OggS":
+	case string(header[:4]) == "OggS":
 		return decodeOggOpus(ctx, combined, onSamples)
-	case string(header[:]) == "RIFF":
+	case string(header[:4]) == "RIFF":
 		return decodeWAV(ctx, combined, onSamples)
+	case string(header[4:8]) == "ftyp" || string(header[4:8]) == "moov" || string(header[4:8]) == "moof" || string(header[4:8]) == "sidx":
+		return decodeMP4AAC(ctx, combined, onSamples)
 	default:
 		return fmt.Errorf("unsupported audio container header: %x", header[:])
 	}
@@ -66,7 +88,7 @@ func decodeOggOpus(ctx context.Context, r io.Reader, onSamples PCMCallback) erro
 		return fmt.Errorf("init oggopus decoder: %w", err)
 	}
 
-	channels := int(dec.Info().Channels)
+	channels := dec.Info().Channels
 	if channels < 1 {
 		channels = 2
 	}
@@ -84,7 +106,9 @@ func decodeOggOpus(ctx context.Context, r io.Reader, onSamples PCMCallback) erro
 
 		n, readErr := dec.Read(buf)
 		if n > 0 {
-			chunk := append(leftover, buf[:n]...)
+			chunk := make([]byte, len(leftover)+n)
+			copy(chunk, leftover)
+			copy(chunk[len(leftover):], buf[:n])
 			frameBytes := 2 * channels
 			usable := (len(chunk) / frameBytes) * frameBytes
 			leftover = append([]byte(nil), chunk[usable:]...)
@@ -151,10 +175,7 @@ func decodeWAV(ctx context.Context, r io.Reader, onSamples PCMCallback) error {
 					return ctx.Err()
 				default:
 				}
-				toRead := int64(len(buf))
-				if remaining < toRead {
-					toRead = remaining
-				}
+				toRead := min(remaining, int64(len(buf)))
 				n, err := io.ReadFull(r, buf[:toRead])
 				remaining -= int64(n)
 				if n > 0 {
@@ -453,7 +474,7 @@ func (st *webmDemuxState) handleBlock(block []byte, onSamples PCMCallback) error
 		scale := st.gainScale / 32768.0
 
 		if st.channels == 1 {
-			for i := 0; i < validPerCh; i++ {
+			for i := range validPerCh {
 				s := float32(st.pcmBuf[startSample+i]) * scale
 				out[i*2] = s
 				out[i*2+1] = s
@@ -516,7 +537,7 @@ func extractLacedFrames(payload []byte, lacing byte) ([][]byte, error) {
 		}
 		fSize := len(data) / numFrames
 		frames := make([][]byte, numFrames)
-		for i := 0; i < numFrames; i++ {
+		for i := range numFrames {
 			frames[i] = data[i*fSize : (i+1)*fSize]
 		}
 		return frames, nil
@@ -684,7 +705,7 @@ func pcm16ToStereoFloat32(pcmBytes []byte, channels int) []float32 {
 	totalSamples := len(pcmBytes) / 2
 	frames := totalSamples / channels
 	out := make([]float32, frames*2)
-	for f := 0; f < frames; f++ {
+	for f := range frames {
 		if channels == 1 {
 			s := int16(binary.LittleEndian.Uint16(pcmBytes[f*2 : f*2+2]))
 			v := float32(s) / 32768.0
@@ -708,7 +729,7 @@ func pcmF32ToStereoFloat32(pcmBytes []byte, channels int) []float32 {
 	totalSamples := len(pcmBytes) / 4
 	frames := totalSamples / channels
 	out := make([]float32, frames*2)
-	for f := 0; f < frames; f++ {
+	for f := range frames {
 		if channels == 1 {
 			bits := binary.LittleEndian.Uint32(pcmBytes[f*4 : f*4+4])
 			v := math.Float32frombits(bits)

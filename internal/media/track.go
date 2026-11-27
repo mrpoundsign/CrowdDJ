@@ -16,6 +16,7 @@ type Track struct {
 	StreamURL     string        `json:"stream_url,omitempty"`
 	Requester     string        `json:"requester"`
 	RequesterRole string        `json:"requester_role"`
+	DiscoveredBy  string        `json:"discovered_by,omitempty"`
 	IsBackup      bool          `json:"is_backup"`
 	Paid          bool          `json:"paid"`
 	Category      string        `json:"category"`
@@ -30,10 +31,7 @@ func (t *Track) DurationString() string {
 	if t == nil {
 		return "00:00"
 	}
-	s := int(t.Duration.Seconds())
-	if s < 0 {
-		s = 0
-	}
+	s := max(int(t.Duration.Seconds()), 0)
 	hrs := s / 3600
 	mins := (s % 3600) / 60
 	secs := s % 60
@@ -45,10 +43,7 @@ func (t *Track) DurationString() string {
 
 // FormatTime formats a duration in seconds into MM:SS.
 func FormatTime(d time.Duration) string {
-	s := int(d.Seconds())
-	if s < 0 {
-		s = 0
-	}
+	s := max(int(d.Seconds()), 0)
 	hrs := s / 3600
 	mins := (s % 3600) / 60
 	secs := s % 60

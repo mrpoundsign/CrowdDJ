@@ -30,7 +30,7 @@ func TestGenerateIco(t *testing.T) {
 	}
 
 	sizes := []int{256, 128, 64, 48, 32, 24, 16}
-	var pngBuffers [][]byte
+	pngBuffers := make([][]byte, 0, len(sizes))
 
 	for _, size := range sizes {
 		dst := image.NewRGBA(image.Rect(0, 0, size, size))
@@ -46,9 +46,9 @@ func TestGenerateIco(t *testing.T) {
 	var ico bytes.Buffer
 
 	// ICONDIR header
-	binary.Write(&ico, binary.LittleEndian, uint16(0))           // Reserved
-	binary.Write(&ico, binary.LittleEndian, uint16(1))           // Type: 1 = ICO
-	binary.Write(&ico, binary.LittleEndian, uint16(len(sizes))) // Count
+	_ = binary.Write(&ico, binary.LittleEndian, uint16(0))           // Reserved
+	_ = binary.Write(&ico, binary.LittleEndian, uint16(1))           // Type: 1 = ICO
+	_ = binary.Write(&ico, binary.LittleEndian, uint16(len(sizes))) // Count
 
 	offset := uint32(6 + 16*len(sizes))
 
@@ -66,10 +66,10 @@ func TestGenerateIco(t *testing.T) {
 		ico.WriteByte(h)                                                         // Height
 		ico.WriteByte(0)                                                         // Color count
 		ico.WriteByte(0)                                                         // Reserved
-		binary.Write(&ico, binary.LittleEndian, uint16(1))                       // Planes
-		binary.Write(&ico, binary.LittleEndian, uint16(32))                      // BitCount
-		binary.Write(&ico, binary.LittleEndian, uint32(len(pngBuffers[i])))      // BytesInRes
-		binary.Write(&ico, binary.LittleEndian, offset)                          // ImageOffset
+		_ = binary.Write(&ico, binary.LittleEndian, uint16(1))                       // Planes
+		_ = binary.Write(&ico, binary.LittleEndian, uint16(32))                      // BitCount
+		_ = binary.Write(&ico, binary.LittleEndian, uint32(len(pngBuffers[i])))      // BytesInRes
+		_ = binary.Write(&ico, binary.LittleEndian, offset)                          // ImageOffset
 		offset += uint32(len(pngBuffers[i]))
 	}
 

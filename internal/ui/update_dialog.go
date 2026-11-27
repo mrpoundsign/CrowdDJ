@@ -15,7 +15,7 @@ import (
 )
 
 // AppVersion is the current version of CrowdDJ, overridable at build time via -ldflags.
-var AppVersion = "0.0.1"
+var AppVersion = "0.1.0"
 
 // NewCrowdDJUpdater returns a GitHub Releases Checker configured for mrpoundsign/CrowdDJ.
 func NewCrowdDJUpdater() *updater.Checker {

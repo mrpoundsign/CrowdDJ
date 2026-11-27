@@ -3,6 +3,8 @@ package ui
 import (
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -12,11 +14,12 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/streamdeck"
+	"github.com/mrpoundsign/CrowdDJ/internal/towncrierlink"
 	"github.com/mrpoundsign/CrowdDJ/internal/ws"
 )
 
 // OverlaysTabView provides the settings and control interface for OBS overlays,
-// the local WebSocket/HTTP control server, and the Elgato Stream Deck plugin.
+// the local WebSocket/HTTP control server, the Elgato Stream Deck plugin, and TownCrier integration.
 type OverlaysTabView struct {
 	window   fyne.Window
 	cfg      *config.Config
@@ -24,6 +27,8 @@ type OverlaysTabView struct {
 	onChange func()
 
 	sdPluginsDir string // custom plugins directory (empty defaults to %APPDATA%\Elgato\StreamDeck\Plugins)
+	tcNativeDir  string // custom TownCrier plugins/native directory (empty defaults to %APPDATA%\com.github.mrpoundsign.towncrier\plugins\native)
+	tcPluginDir  string // custom CrowdDJ directory containing CrowdDJ.exe + plugin.json
 
 	// Card 1: Server & Stream Deck
 	serverEnabledCheck *widget.Check
@@ -35,20 +40,25 @@ type OverlaysTabView struct {
 	tokenEntry         *ScrollFriendlyEntry
 	applyNetBtn        *widget.Button
 
-	// Card 2: OBS Now Playing Overlay
-	nowPlayingCheck    *widget.Check
-	statusFeedbackLbl  *widget.Label
-	copyOverlayBtn     *widget.Button
-	designerBtn        *widget.Button
-	testAlertBtn       *widget.Button
-	posSelect          *widget.Select
-	displayModeSelect  *widget.Select
-	scaleEntry         *ScrollFriendlyEntry
-	opacityEntry       *ScrollFriendlyEntry
-	accentEntry        *ScrollFriendlyEntry
-	thumbCheck         *widget.Check
-	requesterCheck     *widget.Check
-	progressCheck      *widget.Check
+	// Card 2: TownCrier Integration
+	tcStatusLbl  *widget.Label
+	tcInstallBtn *widget.Button
+	tcRemoveBtn  *widget.Button
+
+	// Card 3: OBS Now Playing Overlay
+	nowPlayingCheck   *widget.Check
+	statusFeedbackLbl *widget.Label
+	copyOverlayBtn    *widget.Button
+	designerBtn       *widget.Button
+	testAlertBtn      *widget.Button
+	posSelect         *widget.Select
+	displayModeSelect *widget.Select
+	scaleEntry        *ScrollFriendlyEntry
+	opacityEntry      *ScrollFriendlyEntry
+	accentEntry       *ScrollFriendlyEntry
+	thumbCheck        *widget.Check
+	requesterCheck    *widget.Check
+	progressCheck     *widget.Check
 }
 
 // NewOverlaysTabView initializes a new OverlaysTabView.
@@ -66,22 +76,95 @@ func (v *OverlaysTabView) SetStreamDeckPluginsDir(dir string) {
 	v.sdPluginsDir = dir
 }
 
+// SetTownCrierDirs overrides TownCrier's plugins/native directory and CrowdDJ's plugin directory (useful for testing).
+func (v *OverlaysTabView) SetTownCrierDirs(nativeDir, pluginDir string) {
+	v.tcNativeDir = nativeDir
+	v.tcPluginDir = pluginDir
+}
+
 // Build creates the Fyne canvas object for the OBS Overlays and Stream Deck tab.
 func (v *OverlaysTabView) Build() fyne.CanvasObject {
 	v.statusFeedbackLbl = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 
 	card1 := v.buildServerCard()
+	tcCard := v.buildTownCrierCard()
 	card2 := v.buildNowPlayingCard()
 
 	v.Refresh()
 
 	content := container.NewVBox(
 		card1,
+		tcCard,
 		card2,
 		v.statusFeedbackLbl,
 	)
 
 	return container.NewVScroll(container.NewPadded(content))
+}
+
+func (v *OverlaysTabView) buildTownCrierCard() *widget.Card {
+	v.tcStatusLbl = widget.NewLabel("")
+	v.tcStatusLbl.Wrapping = fyne.TextWrapWord
+
+	v.tcInstallBtn = widget.NewButtonWithIcon("Register in TownCrier", theme.DownloadIcon(), func() {
+		pluginDir, exeBase := v.resolveCrowdDJPluginDir()
+		if err := towncrierlink.EnsurePluginManifest(pluginDir, exeBase); err != nil {
+			errMsg := fmt.Sprintf("⚠️ Failed preparing CrowdDJ plugin manifest: %v", err)
+			v.tcStatusLbl.SetText(errMsg)
+			v.setFeedback(errMsg)
+			return
+		}
+		if _, err := towncrierlink.InstallLink(pluginDir, v.tcNativeDir); err != nil {
+			errMsg := fmt.Sprintf("⚠️ TownCrier registration failed: %v", err)
+			v.tcStatusLbl.SetText(errMsg)
+			v.setFeedback(errMsg)
+			return
+		}
+		v.refreshTownCrierUI()
+		v.setFeedback("✓ Registered CrowdDJ in TownCrier. Open TownCrier -> Settings -> Plugins to approve & enable.")
+	})
+	v.tcInstallBtn.Importance = widget.HighImportance
+
+	v.tcRemoveBtn = widget.NewButtonWithIcon("Remove Link", theme.DeleteIcon(), func() {
+		if err := towncrierlink.RemoveLink(v.tcNativeDir); err != nil {
+			errMsg := fmt.Sprintf("⚠️ Failed removing TownCrier link: %v", err)
+			v.tcStatusLbl.SetText(errMsg)
+			v.setFeedback(errMsg)
+			return
+		}
+		v.refreshTownCrierUI()
+		v.setFeedback("Removed CrowdDJ plugin link from TownCrier.")
+	})
+
+	info := widget.NewLabelWithStyle(
+		"Writes a .link.json drop-in pointing TownCrier to this CrowdDJ installation. TownCrier keeps SHA-256 trust approval in Settings -> Plugins.",
+		fyne.TextAlignLeading,
+		fyne.TextStyle{Italic: true},
+	)
+	info.Wrapping = fyne.TextWrapWord
+
+	actions := container.NewHBox(v.tcInstallBtn, v.tcRemoveBtn)
+	cardContent := container.NewVBox(
+		v.tcStatusLbl,
+		actions,
+		info,
+	)
+	return widget.NewCard(
+		"TownCrier Integration",
+		"Run CrowdDJ inside TownCrier with native TTS audio ducking, unified chat/redemptions, and PoundControl/Stream Deck actions",
+		cardContent,
+	)
+}
+
+func (v *OverlaysTabView) resolveCrowdDJPluginDir() (pluginDir, exeBase string) {
+	if strings.TrimSpace(v.tcPluginDir) != "" {
+		return filepath.Clean(v.tcPluginDir), ""
+	}
+	exePath, err := os.Executable()
+	if err == nil && exePath != "" {
+		return filepath.Dir(exePath), filepath.Base(exePath)
+	}
+	return ".", ""
 }
 
 func (v *OverlaysTabView) buildServerCard() *widget.Card {
@@ -91,14 +174,11 @@ func (v *OverlaysTabView) buildServerCard() *widget.Card {
 		_ = v.cfg.Save()
 
 		if v.wsServer != nil {
-			if checked {
-				if !v.wsServer.IsRunning() {
-					_ = v.wsServer.Start()
-				}
-			} else {
-				if v.wsServer.IsRunning() {
-					_ = v.wsServer.Stop()
-				}
+			shouldRun := v.cfg.WebServer.Enabled || v.cfg.WebServer.NowPlayingEnabled
+			if shouldRun && !v.wsServer.IsRunning() {
+				_ = v.wsServer.Start()
+			} else if !shouldRun && v.wsServer.IsRunning() {
+				_ = v.wsServer.Stop()
 			}
 		}
 
@@ -249,8 +329,15 @@ func (v *OverlaysTabView) buildNowPlayingCard() *widget.Card {
 		v.cfg.WebServer.NowPlayingEnabled = checked
 		_ = v.cfg.Save()
 		if v.wsServer != nil {
+			shouldRun := v.cfg.WebServer.Enabled || v.cfg.WebServer.NowPlayingEnabled
+			if shouldRun && !v.wsServer.IsRunning() {
+				_ = v.wsServer.Start()
+			} else if !shouldRun && v.wsServer.IsRunning() {
+				_ = v.wsServer.Stop()
+			}
 			v.wsServer.BroadcastStyleReload()
 		}
+		v.Refresh()
 		if v.onChange != nil {
 			v.onChange()
 		}
@@ -468,7 +555,7 @@ func (v *OverlaysTabView) setFeedback(msg string) {
 	}
 }
 
-// Refresh updates the server status and Elgato Stream Deck installation status labels.
+// Refresh updates the server status, TownCrier link state, and Elgato Stream Deck installation status labels.
 func (v *OverlaysTabView) Refresh() {
 	// 1. Server status
 	if v.serverStatusLbl != nil {
@@ -483,8 +570,50 @@ func (v *OverlaysTabView) Refresh() {
 		}
 	}
 
-	// 2. Stream Deck plugin status
+	// 2. TownCrier link status
+	v.refreshTownCrierUI()
+
+	// 3. Stream Deck plugin status
 	v.refreshStreamDeckUI("")
+}
+
+func (v *OverlaysTabView) refreshTownCrierUI() {
+	if v.tcStatusLbl == nil {
+		return
+	}
+	st := towncrierlink.CheckStatus(v.tcNativeDir)
+	switch {
+	case st.Linked:
+		v.tcStatusLbl.SetText(fmt.Sprintf("✓ Linked to TownCrier (%s) — approve once in TownCrier -> Settings -> Plugins if updated", st.PluginDir))
+		if v.tcInstallBtn != nil {
+			v.tcInstallBtn.SetText("Update TownCrier Link")
+			v.tcInstallBtn.Importance = widget.MediumImportance
+			v.tcInstallBtn.Refresh()
+		}
+		if v.tcRemoveBtn != nil {
+			v.tcRemoveBtn.Enable()
+		}
+	case st.TownCrierDetected:
+		v.tcStatusLbl.SetText("TownCrier detected on this system, but CrowdDJ is not linked yet.")
+		if v.tcInstallBtn != nil {
+			v.tcInstallBtn.SetText("Register in TownCrier")
+			v.tcInstallBtn.Importance = widget.HighImportance
+			v.tcInstallBtn.Refresh()
+		}
+		if v.tcRemoveBtn != nil {
+			v.tcRemoveBtn.Disable()
+		}
+	default:
+		v.tcStatusLbl.SetText("TownCrier not detected yet (click Register in TownCrier to pre-create the plugin link).")
+		if v.tcInstallBtn != nil {
+			v.tcInstallBtn.SetText("Register in TownCrier")
+			v.tcInstallBtn.Importance = widget.MediumImportance
+			v.tcInstallBtn.Refresh()
+		}
+		if v.tcRemoveBtn != nil {
+			v.tcRemoveBtn.Disable()
+		}
+	}
 }
 
 func (v *OverlaysTabView) refreshStreamDeckUI(justInstalledPath string) {
