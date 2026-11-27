@@ -11,6 +11,7 @@ import (
 
 	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/media"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
@@ -44,8 +45,24 @@ func TestCrowdDJPluginManifestUIAndDucking(t *testing.T) {
 
 	man := p.Manifest()
 	require.Equal(t, PluginUUID, man.GetUuid())
+	require.Equal(t, uint32(1), man.GetApiVersion().GetMinor())
+	require.Equal(t, uint32(1), man.GetApiVersion().GetMinHostMinor())
 	require.Contains(t, man.GetRequiredCapabilities(), "ui.v1")
 	require.Contains(t, man.GetRequiredCapabilities(), "overlay.routes.v1")
+	require.Contains(t, man.GetRequiredCapabilities(), "overlay.widgets.v1")
+	require.Len(t, man.GetOverlayWidgets(), 1)
+	ow := man.GetOverlayWidgets()[0]
+	require.Equal(t, "now_playing", ow.GetId())
+	require.Equal(t, "now_playing.html", ow.GetEntryAsset())
+	require.True(t, ow.GetSupportsHostTheme())
+	styleFields := make(map[string]*pluginv1.SettingField, len(ow.GetStyleSchema()))
+	for _, f := range ow.GetStyleSchema() {
+		styleFields[f.GetKey()] = f
+	}
+	require.Contains(t, styleFields, "accent_color")
+	require.Contains(t, styleFields, "bg_opacity")
+	require.Equal(t, float64(100), styleFields["bg_opacity"].GetMaxValue())
+	require.Contains(t, styleFields, "show_spectrum")
 	require.True(t, man.GetPermissions().GetUiViews())
 	require.True(t, man.GetPermissions().GetReadEvents())
 	require.True(t, man.GetPermissions().GetOverlayBroadcast())
@@ -162,12 +179,41 @@ func TestCrowdDJPluginManifestUIAndDucking(t *testing.T) {
 	require.NotNil(t, batch)
 	require.InDelta(t, float64(0.5), float64(p.player.Volume()), 0.01)
 
-	// GetOverlayAsset serves HTML for index.html
-	ct, body, found, err := p.GetOverlayAsset("index.html")
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Contains(t, ct, "text/html")
-	require.Contains(t, string(body), "now_playing")
+	// GetOverlayAsset serves rich embedded HTML for both index.html and now_playing.html,
+	// and OnOverlayStyleChanged persists Designer updates.
+	for _, assetName := range []string{"index.html", "now_playing.html"} {
+		ct, body, found, err := p.GetOverlayAsset(assetName)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Contains(t, ct, "text/html")
+		require.Contains(t, string(body), "/overlay/assets/sdk.js")
+		require.Contains(t, string(body), "TownCrierOverlay.connect")
+		require.Contains(t, string(body), "data-tc-host-theme")
+	}
+
+	styleVals := pluginsdk.SetSettingString(nil, "accent_color", "#22D3EE")
+	styleVals = pluginsdk.SetSettingNumber(styleVals, "bg_opacity", 75)
+	styleVals = pluginsdk.SetSettingNumber(styleVals, "scale", 125)
+	styleVals = pluginsdk.SetSettingString(styleVals, "display_mode", "Always Visible")
+	styleVals = pluginsdk.SetSettingString(styleVals, "position", "Top-Right")
+	styleVals = pluginsdk.SetSettingBool(styleVals, "show_thumbnail", false)
+	styleVals = pluginsdk.SetSettingBool(styleVals, "show_requester", false)
+	styleVals = pluginsdk.SetSettingBool(styleVals, "show_progress", false)
+	require.NoError(t, p.OnOverlayStyleChanged(&pluginv1.OnOverlayStyleChangedRequest{
+		WidgetId:     "now_playing",
+		Values:       styleVals,
+		CustomCss:    ".card { opacity: 0.88; }",
+		UseHostTheme: true,
+	}))
+	require.Equal(t, "#22D3EE", p.cfg.WebServer.OverlayAccentColor)
+	require.Equal(t, 75, p.cfg.WebServer.OverlayBgOpacity)
+	require.Equal(t, 125, p.cfg.WebServer.OverlayScale)
+	require.Equal(t, "Always Visible", p.cfg.WebServer.OverlayDisplayMode)
+	require.Equal(t, "Top-Right", p.cfg.WebServer.OverlayPosition)
+	require.False(t, p.cfg.WebServer.OverlayShowThumbnail)
+	require.False(t, p.cfg.WebServer.OverlayShowRequester)
+	require.False(t, p.cfg.WebServer.OverlayShowProgress)
+	require.Equal(t, ".card { opacity: 0.88; }", p.cfg.WebServer.OverlayCustomCSS)
 }
 
 func TestCrowdDJPlayModeVisualConsistency(t *testing.T) {

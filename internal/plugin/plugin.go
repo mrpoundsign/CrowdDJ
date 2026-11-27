@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -153,8 +154,8 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 		Version:              "1.0.0",
 		Author:               "mrpoundsign",
 		Description:          "Stream song requests, backup playlists, YouTube Music playback, TTS audio ducking, and OBS Now Playing overlay.",
-		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 0, Patch: 0, MinHostMinor: 0},
-		RequiredCapabilities: []string{"core.v1", "events.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "bot.actions.v1"},
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 1, Patch: 0, MinHostMinor: 1},
+		RequiredCapabilities: []string{"core.v1", "events.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1", "bot.actions.v1"},
 		SubscribedEvents:     []string{"message", "redemption", "tts_lifecycle"},
 		Permissions: &pluginv1.Permissions{
 			ReadEvents:       true,
@@ -239,6 +240,124 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 				Title:     "CrowdDJ",
 				IconName:  "music",
 				Placement: pluginv1.ViewPlacement_VIEW_PLACEMENT_MAIN_TAB,
+			},
+		},
+		OverlayWidgets: []*pluginv1.OverlayWidgetDescriptor{
+			{
+				Id:                "now_playing",
+				Name:              "CrowdDJ — Now Playing",
+				Description:       "Glassmorphic song request card with live audio spectrum, progress bar, and vinyl fallback.",
+				IconName:          "music",
+				EntryAsset:        "now_playing.html",
+				DefaultX:          2,
+				DefaultY:          82,
+				DefaultW:          28,
+				DefaultH:          15,
+				MinW:              16,
+				MinH:              8,
+				SupportsHostTheme: true,
+				StyleSchema: []*pluginv1.SettingField{
+					{
+						Key:     "display_mode",
+						Label:   "Visibility Mode",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
+						Section: "Appearance",
+						Options: []*pluginv1.SelectOption{
+							{Label: "While Playing", Value: "While Playing"},
+							{Label: "Always Visible", Value: "Always Visible"},
+							{Label: "On Track Change (10s)", Value: "On Track Change (10s)"},
+						},
+						DefaultValue: pluginsdk.SetSettingString(nil, "v", "While Playing").GetValues()["v"],
+					},
+					{
+						Key:     "position",
+						Label:   "Standalone Position",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
+						Section: "Appearance",
+						Help:    "Used when adding CrowdDJ's standalone URL in OBS. Unified Canvas (/overlay) controls placement directly.",
+						Options: []*pluginv1.SelectOption{
+							{Label: "Bottom-Left", Value: "Bottom-Left"},
+							{Label: "Bottom-Center", Value: "Bottom-Center"},
+							{Label: "Bottom-Right", Value: "Bottom-Right"},
+							{Label: "Top-Left", Value: "Top-Left"},
+							{Label: "Top-Center", Value: "Top-Center"},
+							{Label: "Top-Right", Value: "Top-Right"},
+						},
+						DefaultValue: pluginsdk.SetSettingString(nil, "v", "Bottom-Left").GetValues()["v"],
+					},
+					{
+						Key:          "accent_color",
+						Label:        "Accent Color",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_COLOR,
+						Section:      "Colors & Glass",
+						DefaultValue: pluginsdk.SetSettingString(nil, "v", "#6C5CE7").GetValues()["v"],
+					},
+					{
+						Key:          "bg_color",
+						Label:        "Card Background Color",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_COLOR,
+						Section:      "Colors & Glass",
+						DefaultValue: pluginsdk.SetSettingString(nil, "v", "#121218").GetValues()["v"],
+					},
+					{
+						Key:          "bg_opacity",
+						Label:        "Background Opacity (%)",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+						Section:      "Colors & Glass",
+						MinValue:     0,
+						MaxValue:     100,
+						Step:         5,
+						DefaultValue: pluginsdk.SetSettingNumber(nil, "v", 90).GetValues()["v"],
+					},
+					{
+						Key:          "card_radius",
+						Label:        "Corner Radius (px)",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+						Section:      "Colors & Glass",
+						MinValue:     0,
+						MaxValue:     28,
+						Step:         1,
+						DefaultValue: pluginsdk.SetSettingNumber(nil, "v", 18).GetValues()["v"],
+					},
+					{
+						Key:          "scale",
+						Label:        "Widget Scale (%)",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+						Section:      "Colors & Glass",
+						MinValue:     50,
+						MaxValue:     200,
+						Step:         5,
+						DefaultValue: pluginsdk.SetSettingNumber(nil, "v", 100).GetValues()["v"],
+					},
+					{
+						Key:          "show_thumbnail",
+						Label:        "Show Album Art / Spinning Vinyl",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+						Section:      "Elements",
+						DefaultValue: pluginsdk.SetSettingBool(nil, "v", true).GetValues()["v"],
+					},
+					{
+						Key:          "show_requester",
+						Label:        "Show Requester / Discovery Pill",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+						Section:      "Elements",
+						DefaultValue: pluginsdk.SetSettingBool(nil, "v", true).GetValues()["v"],
+					},
+					{
+						Key:          "show_progress",
+						Label:        "Show Progress Bar & Timestamps",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+						Section:      "Elements",
+						DefaultValue: pluginsdk.SetSettingBool(nil, "v", true).GetValues()["v"],
+					},
+					{
+						Key:          "show_spectrum",
+						Label:        "Show Live Audio Spectrum Bars",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+						Section:      "Elements",
+						DefaultValue: pluginsdk.SetSettingBool(nil, "v", true).GetValues()["v"],
+					},
+				},
 			},
 		},
 		GlobalSettingsSchema: []*pluginv1.SettingField{
@@ -347,6 +466,7 @@ func (p *CrowdDJPlugin) Init(h *pluginsdk.Host) error {
 
 	p.initBackupPlaylist()
 	p.startProgressTicker()
+	p.startSpectrumTicker()
 	p.pushActionVisuals()
 	return nil
 }
@@ -1295,6 +1415,39 @@ func (p *CrowdDJPlugin) startProgressTicker() {
 				return
 			case <-ticker.C:
 				p.tickProgressAndOverlay()
+			}
+		}
+	}()
+}
+
+func (p *CrowdDJPlugin) startSpectrumTicker() {
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		wasPlaying := false
+		for {
+			select {
+			case <-p.stopCh:
+				return
+			case <-ticker.C:
+				p.mu.RLock()
+				h := p.host
+				pl := p.player
+				p.mu.RUnlock()
+				if h == nil {
+					continue
+				}
+				playing := pl != nil && pl.IsPlaying() && !p.cuedPaused.Load()
+				if playing {
+					wasPlaying = true
+					raw, _ := json.Marshal(struct {
+						Bands []float32 `json:"bands"`
+					}{Bands: pl.SpectrumBands()})
+					_ = h.OverlayBroadcast("spectrum", string(raw))
+				} else if wasPlaying {
+					wasPlaying = false
+					_ = h.OverlayBroadcast("spectrum", `{"bands":[]}`)
+				}
 			}
 		}
 	}()

@@ -73,6 +73,7 @@ type MainWindow struct {
 	tickerDone        chan struct{}
 	consecutiveErrors atomic.Int32
 	transportMu       sync.Mutex
+	cfgMu             sync.RWMutex
 	unplayableStore   *media.UnplayableStore
 	cuedPaused        atomic.Bool
 }
@@ -1113,7 +1114,10 @@ func (mw *MainWindow) SnapshotState() ws.StateSnapshot {
 	}
 
 	var isPlaying, isPaused bool
+	mw.cfgMu.RLock()
 	vol := mw.cfg.Volume
+	accepting := mw.cfg.AcceptingRequests
+	mw.cfgMu.RUnlock()
 	if mw.player != nil {
 		isPlaying = mw.player.IsPlaying()
 		vol = mw.player.Volume()
@@ -1125,7 +1129,7 @@ func (mw *MainWindow) SnapshotState() ws.StateSnapshot {
 		Paused:            isPaused,
 		Volume:            vol,
 		Muted:             isMuted,
-		AcceptingRequests: mw.cfg.AcceptingRequests,
+		AcceptingRequests: accepting,
 		QueueLength:       len(snap.RequestQueue),
 		BackupLength:      len(snap.BackupQueue),
 		ElapsedSec:        elapsedSec,
@@ -1181,7 +1185,9 @@ func (mw *MainWindow) AdjustVolume(volume *float32, delta *float32, muteToggle b
 			if curVol > 0 {
 				mw.lastVol = curVol
 				mw.player.SetVolume(0)
+				mw.cfgMu.Lock()
 				mw.cfg.Volume = 0
+				mw.cfgMu.Unlock()
 				if mw.volumeSlide != nil {
 					mw.volumeSlide.SetValue(0)
 				}
@@ -1195,7 +1201,9 @@ func (mw *MainWindow) AdjustVolume(volume *float32, delta *float32, muteToggle b
 					target = 0.8
 				}
 				mw.player.SetVolume(target)
+				mw.cfgMu.Lock()
 				mw.cfg.Volume = target
+				mw.cfgMu.Unlock()
 				if mw.volumeSlide != nil {
 					mw.volumeSlide.SetValue(float64(target * 100))
 				}
@@ -1222,7 +1230,9 @@ func (mw *MainWindow) AdjustVolume(volume *float32, delta *float32, muteToggle b
 		}
 
 		mw.player.SetVolume(targetVol)
+		mw.cfgMu.Lock()
 		mw.cfg.Volume = targetVol
+		mw.cfgMu.Unlock()
 		if targetVol > 0 {
 			mw.lastVol = targetVol
 		}
@@ -1245,11 +1255,13 @@ func (mw *MainWindow) AdjustVolume(volume *float32, delta *float32, muteToggle b
 // SetAcceptingRequests updates whether new viewer song requests are accepted.
 func (mw *MainWindow) SetAcceptingRequests(enabled *bool, toggle bool) {
 	fyne.DoAndWait(func() {
+		mw.cfgMu.Lock()
 		if toggle {
 			mw.cfg.AcceptingRequests = !mw.cfg.AcceptingRequests
 		} else if enabled != nil {
 			mw.cfg.AcceptingRequests = *enabled
 		}
+		mw.cfgMu.Unlock()
 		_ = mw.cfg.Save()
 		mw.updateHeader()
 		if mw.settingsView != nil {

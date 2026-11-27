@@ -300,8 +300,8 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 
 	// 5. OBS Overlay inner tab
 	overlayContent := ui.Scroll("overlay-scroll", ui.VBox("overlay-body",
-		ui.Card("ov-card", "OBS Browser Source Overlay", "Served directly by TownCrier via overlay.routes.v1.", ui.VBox("ov-box",
-			ui.Markdown("ov-md", "**OBS Browser Source Path (append to your TownCrier WebServer host/port, default `127.0.0.1:8765`):**\n\n`http://127.0.0.1:8765/plugins/"+PluginUUID+"/overlay`"),
+		ui.Card("ov-card", "OBS Browser Source Overlays", "Integrated with TownCrier Unified Canvas (/overlay) and Style Designer (/overlay/designer) via overlay.widgets.v1.", ui.VBox("ov-box",
+			ui.Markdown("ov-md", "**Unified Canvas & Live Style Designer (Recommended):**\nOpen TownCrier → **Settings** → **OBS Overlays & External Control** → **Customize Overlay Style** (or **Plugin OBS Overlays**) to drag/resize **CrowdDJ — Now Playing** on `/overlay` and customize colors, opacity, radius, spectrum bars, and Custom CSS live.\n\n**Standalone Browser Source URL (default `127.0.0.1:8765`):**\n\n`http://127.0.0.1:8765/plugins/"+PluginUUID+"/overlay/now_playing.html?widget=now_playing`"),
 			ui.HBox("ov-btns",
 				ui.Button("test-overlay", "Send Test Now-Playing Alert", ui.WithIcon("overlay"), ui.WithImportance(pluginv1.ButtonImportance_BUTTON_IMPORTANCE_HIGH)),
 			),
@@ -781,6 +781,7 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		p.mu.RUnlock()
 		if h != nil {
 			testTrack := &media.Track{
+				ID:        fmt.Sprintf("test-%d", time.Now().UnixMilli()),
 				Title:     "CrowdDJ Test Track - Synthwave Mix",
 				Artist:    "Mr. Poundsign",
 				Duration:  3*time.Minute + 45*time.Second,

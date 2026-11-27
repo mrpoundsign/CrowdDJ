@@ -7,7 +7,7 @@ require (
 	github.com/gempir/go-twitch-irc/v4 v4.4.1
 	github.com/gen2brain/malgo v0.11.26
 	github.com/kkdai/youtube/v2 v2.10.8
-	github.com/mrpoundsign/TownCrier v0.1.0
+	github.com/mrpoundsign/TownCrier v0.1.2-0.20261127185217-6b40d45d87a0
 	github.com/mrpoundsign/appinstaller v0.2.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tphakala/go-opus v1.4.0

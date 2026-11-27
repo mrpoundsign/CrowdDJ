@@ -1,19 +1,28 @@
 package plugin
 
 import (
+	_ "embed"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/mrpoundsign/CrowdDJ/internal/media"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
+
+//go:embed overlays/now_playing.html
+var nowPlayingOverlayHTML []byte
 
 // nowPlayingOverlayState is serialized into Host.OverlayBroadcast("now_playing", ...).
 type nowPlayingOverlayState struct {
 	Playing       bool    `json:"playing"`
 	Paused        bool    `json:"paused"`
+	TrackID       string  `json:"track_id,omitempty"`
 	Title         string  `json:"title"`
 	Artist        string  `json:"artist"`
 	Requester     string  `json:"requester"`
+	IsBackup      bool    `json:"is_backup,omitempty"`
 	DiscoveredBy  string  `json:"discovered_by,omitempty"`
 	ThumbnailURL  string  `json:"thumbnail_url,omitempty"`
 	ElapsedSec    float64 `json:"elapsed_sec"`
@@ -58,9 +67,11 @@ func (p *CrowdDJPlugin) marshalOverlayState(playing, paused bool, cur *media.Tra
 		ShowProgress:  p.cfg.WebServer.OverlayShowProgress,
 	}
 	if cur != nil {
+		st.TrackID = cur.ID
 		st.Title = cur.Title
 		st.Artist = cur.Artist
 		st.Requester = formatTrackCredit(cur)
+		st.IsBackup = cur.IsBackup
 		st.DiscoveredBy = cur.DiscoveredBy
 		st.ThumbnailURL = cur.ThumbnailURL
 		st.DurationSec = cur.Duration.Seconds()
@@ -72,106 +83,51 @@ func (p *CrowdDJPlugin) marshalOverlayState(playing, paused bool, cur *media.Tra
 // GetOverlayAsset serves CrowdDJ's plugin-scoped OBS browser source overlay via TownCrier.
 func (p *CrowdDJPlugin) GetOverlayAsset(assetPath string) (string, []byte, bool, error) {
 	clean := strings.TrimSpace(strings.TrimPrefix(assetPath, "/"))
-	if clean == "" || clean == "index.html" {
-		return "text/html; charset=utf-8", []byte(crowdDJPluginOverlayHTML), true, nil
+	if clean == "" || clean == "index.html" || clean == "now_playing.html" {
+		return "text/html; charset=utf-8", nowPlayingOverlayHTML, true, nil
 	}
 	return "", nil, false, nil
 }
 
-const crowdDJPluginOverlayHTML = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>CrowdDJ Now Playing (TownCrier Plugin)</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  :root { --accent: #38BDF8; --bg: rgba(15, 23, 42, 0.92); }
-  html, body {
-    width: 100%; height: 100%;
-    background: transparent; overflow: hidden;
-    font-family: 'Segoe UI', Inter, system-ui, -apple-system, sans-serif;
-    color: #F8FAFC;
-  }
-  .wrap {
-    position: fixed; bottom: 24px; left: 24px;
-    transition: opacity 300ms ease, transform 300ms ease;
-    opacity: 0; transform: translateY(14px);
-  }
-  .wrap.visible { opacity: 1; transform: translateY(0); }
-  .card {
-    display: flex; align-items: center; gap: 14px;
-    min-width: 340px; max-width: 480px;
-    padding: 12px 16px; border-radius: 14px;
-    background: var(--bg);
-    border: 1.5px solid rgba(56, 189, 248, 0.45);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
-  }
-  .thumb {
-    width: 58px; height: 58px; border-radius: 10px;
-    object-fit: cover; background: #0B1120; flex-shrink: 0;
-  }
-  .meta { flex: 1; min-width: 0; }
-  .badge { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); text-transform: uppercase; }
-  .title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
-  .artist { font-size: 12px; color: #94A3B8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .req { font-size: 11px; color: var(--accent); margin-top: 3px; }
-  .bar { height: 4px; border-radius: 2px; background: rgba(255,255,255,0.14); margin-top: 7px; overflow: hidden; }
-  .fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s linear; }
-</style>
-</head>
-<body>
-  <div id="wrap" class="wrap">
-    <div class="card">
-      <img id="thumb" class="thumb" src="" alt="" style="display:none;" />
-      <div class="meta">
-        <div id="badge" class="badge">Now Playing</div>
-        <div id="title" class="title">Waiting for track...</div>
-        <div id="artist" class="artist"></div>
-        <div id="req" class="req"></div>
-        <div class="bar"><div id="fill" class="fill"></div></div>
-      </div>
-    </div>
-  </div>
-<script>
-  const wrap = document.getElementById('wrap');
-  const thumb = document.getElementById('thumb');
-  const badge = document.getElementById('badge');
-  const titleEl = document.getElementById('title');
-  const artistEl = document.getElementById('artist');
-  const reqEl = document.getElementById('req');
-  const fillEl = document.getElementById('fill');
+// OnOverlayStyleChanged persists TownCrier Designer overlay style updates for CrowdDJ.
+func (p *CrowdDJPlugin) OnOverlayStyleChanged(req *pluginv1.OnOverlayStyleChangedRequest) error {
+	if req == nil || p.cfg == nil {
+		return nil
+	}
+	vals := req.GetValues()
 
-  function applyState(st) {
-    if (!st) return;
-    if (st.accent_color) document.documentElement.style.setProperty('--accent', st.accent_color);
-    const hasTrack = !!st.title;
-    if (!hasTrack && !st.playing) {
-      wrap.classList.remove('visible');
-      return;
-    }
-    wrap.classList.add('visible');
-    badge.textContent = st.paused ? 'Paused' : (st.playing ? 'Now Playing' : 'Queued');
-    titleEl.textContent = st.title || 'No track';
-    artistEl.textContent = st.artist || '';
-    reqEl.textContent = (st.show_requester !== false) ? (st.requester || '') : '';
-    if (st.show_thumbnail !== false && st.thumbnail_url) {
-      thumb.src = st.thumbnail_url;
-      thumb.style.display = 'block';
-    } else {
-      thumb.style.display = 'none';
-    }
-    const pct = (st.duration_sec > 0 && st.show_progress !== false) ? Math.min(100, Math.max(0, (st.elapsed_sec / st.duration_sec) * 100)) : 0;
-    fillEl.style.width = pct.toFixed(1) + '%';
-  }
-
-  const eventsUrl = window.location.pathname.replace(/\/overlay.*$/, '/events') + window.location.search;
-  const es = new EventSource(eventsUrl);
-  es.addEventListener('now_playing', (ev) => {
-    try {
-      const outer = JSON.parse(ev.data);
-      applyState(outer.payload || outer);
-    } catch (_) {}
-  });
-</script>
-</body>
-</html>`
+	p.mu.Lock()
+	if v := strings.TrimSpace(pluginsdk.GetSettingString(vals, "accent_color", "")); v != "" {
+		p.cfg.WebServer.OverlayAccentColor = v
+	}
+	if _, ok := vals.GetValues()["bg_opacity"]; ok {
+		op := int(pluginsdk.GetSettingNumber(vals, "bg_opacity", float64(p.cfg.WebServer.OverlayBgOpacity)))
+		p.cfg.WebServer.OverlayBgOpacity = max(0, min(100, op))
+	}
+	if _, ok := vals.GetValues()["scale"]; ok {
+		sc := int(pluginsdk.GetSettingNumber(vals, "scale", float64(p.cfg.WebServer.OverlayScale)))
+		p.cfg.WebServer.OverlayScale = max(50, min(200, sc))
+	}
+	if mode := strings.TrimSpace(pluginsdk.GetSettingString(vals, "display_mode", "")); mode != "" {
+		p.cfg.WebServer.OverlayDisplayMode = mode
+	}
+	if pos := strings.TrimSpace(pluginsdk.GetSettingString(vals, "position", "")); pos != "" {
+		p.cfg.WebServer.OverlayPosition = pos
+	}
+	if _, ok := vals.GetValues()["show_thumbnail"]; ok {
+		p.cfg.WebServer.OverlayShowThumbnail = pluginsdk.GetSettingBool(vals, "show_thumbnail", p.cfg.WebServer.OverlayShowThumbnail)
+	}
+	if _, ok := vals.GetValues()["show_requester"]; ok {
+		p.cfg.WebServer.OverlayShowRequester = pluginsdk.GetSettingBool(vals, "show_requester", p.cfg.WebServer.OverlayShowRequester)
+	}
+	if _, ok := vals.GetValues()["show_progress"]; ok {
+		p.cfg.WebServer.OverlayShowProgress = pluginsdk.GetSettingBool(vals, "show_progress", p.cfg.WebServer.OverlayShowProgress)
+	}
+	p.cfg.WebServer.OverlayCustomCSS = req.GetCustomCss()
+	err := p.cfg.Save()
+	p.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("save overlay style config: %w", err)
+	}
+	return nil
+}
