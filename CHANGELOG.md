@@ -1,0 +1,30 @@
+# Changelog
+
+## v0.1.0 — 2026-11-26
+
+### Added
+- **TownCrier Native Plugin Integration**:
+  - Added full integration with **TownCrier** (`proto/plugin/v1`) featuring a Declarative Native Fyne UI tab (`Queue`, `Now Playing`, `Search`, `Settings`), OBS **Now Playing** web overlay route, automatic TTS audio ducking coordination, and dynamic SVG tile actions exposed to **Elgato Stream Deck** and **PoundControl**.
+  - Added drop-in `.link.json` plugin registration in `CrowdDJ-Setup.exe` (and clean uninstallation hooks) alongside an in-app **OBS & Stream Deck → TownCrier Integration** card.
+- **YouTube Music (`WEB_REMIX`), Premium Streaming & Authenticated Playlists**:
+  - Added YouTube Music `WEB_REMIX` search, embedded WebView2 YouTube Premium authentication/streaming, Media Foundation AAC playback, and authenticated InnerTube API support for private and YouTube Music playlists.
+- **Backup Playlist Management, Attribution & Audio Visualizer**:
+  - Added SQLite-backed backup playlist storage with `DiscoveredBy` viewer attribution, multi-playlist backlog queuing, type-ahead backup search without focus loss, **Unplayable** song tracking with **Re-queue All**, **Clear Backup Playlist** confirmation action, and a real-time FFT audio spectrum visualizer.
+
+### Changed
+- **One-Time Playlist Import & Unique Track Enforcement**:
+  - Replaced startup background playlist auto-sync with explicit one-time YouTube / YouTube Music playlist imports (avoiding repeated background growth and stale playlist URLs) and enforced URL uniqueness via a SQLite partial unique index (`idx_backup_tracks_webpage_url`).
+- **Licensing, Guided Installer & CI Pipeline**:
+  - Adopted GNU Affero General Public License v3.0 (AGPL-3.0), upgraded `CrowdDJ-Setup.exe` to `appinstaller@v0.1.0` (remembering Elgato Stream Deck & TownCrier integration components across updates), and unified GitHub Actions CI & release builds across Windows, Linux, and macOS.
+
+### Fixed
+- **Twitch, Playback & Controller Reliability**:
+  - Hardened Twitch OAuth token refresh and chat reconnection loops, fixed COM thread mode conflicts between WebView2 and Media Foundation, handled ALR redirects and music-category YouTube search filtering, prevented Stream Deck double-send actions, synchronized WebSocket controller state, and greyed out offline hardware deck buttons.
+
+---
+
+## v0.0.1 — 2026-10-15
+
+### Added
+- **Initial Release of CrowdDJ**:
+  - Desktop Twitch song-request DJ player with audio playback queue, OBS Browser Source overlay, and Elgato Stream Deck integration.
