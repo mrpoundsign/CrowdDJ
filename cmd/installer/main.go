@@ -21,7 +21,7 @@ import (
 var payloadFS embed.FS
 
 var (
-	AppVersion = "0.0.1"
+	AppVersion = "0.1.0"
 
 	// Overridable in unit tests to guarantee strict test isolation inside t.TempDir().
 	streamDeckPluginsDirOverride string

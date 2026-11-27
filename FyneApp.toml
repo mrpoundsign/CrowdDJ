@@ -4,8 +4,8 @@ Website = "https://github.com/mrpoundsign/CrowdDJ"
   Icon = "assets/icon.png"
   Name = "CrowdDJ"
   ID = "com.github.mrpoundsign.crowddj"
-  Version = "0.0.1"
-  Build = 1
+  Version = "0.1.0"
+  Build = 2
 
 [Migrations]
   fyneDo = true
