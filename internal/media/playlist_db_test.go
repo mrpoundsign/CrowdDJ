@@ -1,6 +1,7 @@
 package media
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -416,5 +417,126 @@ func TestPlaylistDB_DiscoveredByAndMultiPlaylistMerge(t *testing.T) {
 	}
 	if byID["pl_b1"] == nil {
 		t.Errorf("expected pl_b1 to be present after merge")
+	}
+}
+
+func TestPlaylistDB_UniqueWebpageURLConstraint(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	db, err := OpenPlaylistDB()
+	if err != nil {
+		t.Fatalf("failed to open playlist db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// 1. Verify idx_backup_tracks_webpage_url partial unique index exists.
+	var indexName string
+	if err := db.db.QueryRow("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_backup_tracks_webpage_url'").Scan(&indexName); err != nil {
+		t.Fatalf("expected idx_backup_tracks_webpage_url index to exist: %v", err)
+	}
+
+	const sharedURL = "https://www.youtube.com/watch?v=vid_1"
+	if err := db.AddTrack(&Track{
+		ID:         "vid_1",
+		Title:      "Original Song",
+		Artist:     "Artist",
+		WebpageURL: sharedURL,
+	}); err != nil {
+		t.Fatalf("AddTrack initial failed: %v", err)
+	}
+
+	// 2. Direct SQL INSERT with duplicate non-empty webpage_url must fail with UNIQUE constraint.
+	if _, err := db.db.Exec("INSERT INTO backup_tracks (id, webpage_url) VALUES ('vid_dup', ?)", sharedURL); err == nil {
+		t.Fatalf("expected raw SQL INSERT with duplicate webpage_url to fail")
+	} else if !strings.Contains(err.Error(), "UNIQUE") {
+		t.Errorf("expected UNIQUE constraint error, got: %v", err)
+	}
+
+	// 3. AddTrack with a different ID but identical WebpageURL updates cleanly without error.
+	if err := db.AddTrack(&Track{
+		ID:         "vid_alt",
+		Title:      "Updated Song Title",
+		Artist:     "Artist",
+		WebpageURL: "  " + sharedURL + "  ",
+	}); err != nil {
+		t.Fatalf("AddTrack with duplicate WebpageURL failed: %v", err)
+	}
+	count, err := db.CountActive()
+	if err != nil {
+		t.Fatalf("CountActive: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("expected 1 active track after same-URL AddTrack upsert, got %d", count)
+	}
+
+	// 4. ImportTracks skips a duplicate WebpageURL even if ID differs.
+	added, _, err := db.ImportTracks([]*Track{
+		{ID: "vid_different_id", Title: "Duplicate URL Song", WebpageURL: sharedURL},
+	}, false)
+	if err != nil {
+		t.Fatalf("ImportTracks failed: %v", err)
+	}
+	if added != 0 {
+		t.Errorf("expected 0 tracks added for duplicate WebpageURL, got %d", added)
+	}
+
+	// 5. Multiple rows with empty webpage_url == "" are allowed by partial unique index.
+	if err := db.AddTrack(&Track{ID: "empty_url_1", Title: "No URL 1"}); err != nil {
+		t.Fatalf("AddTrack empty_url_1 failed: %v", err)
+	}
+	if err := db.AddTrack(&Track{ID: "empty_url_2", Title: "No URL 2"}); err != nil {
+		t.Fatalf("AddTrack empty_url_2 failed: %v", err)
+	}
+	count, err = db.CountActive()
+	if err != nil {
+		t.Fatalf("CountActive: %v", err)
+	}
+	if count != 3 {
+		t.Errorf("expected 3 active tracks (1 URL + 2 empty URL), got %d", count)
+	}
+
+	// 6. Verify OpenPlaylistDB deduplicates legacy DBs containing duplicate webpage_url rows.
+	legacyDir := t.TempDir()
+	rawDB, err := sql.Open("sqlite", filepath.Join(legacyDir, "crowddj.db"))
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+CREATE TABLE backup_tracks (
+	id TEXT PRIMARY KEY,
+	title TEXT NOT NULL DEFAULT '',
+	artist TEXT NOT NULL DEFAULT '',
+	duration_ns INTEGER NOT NULL DEFAULT 0,
+	thumbnail_url TEXT NOT NULL DEFAULT '',
+	webpage_url TEXT NOT NULL DEFAULT '',
+	stream_url TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT 'youtube',
+	requester TEXT NOT NULL DEFAULT 'Backup Playlist',
+	discovered_by TEXT NOT NULL DEFAULT '',
+	added_at INTEGER NOT NULL DEFAULT 0,
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	removed INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO backup_tracks (id, title, webpage_url, sort_order, removed) VALUES ('dup_keep', 'Keep', 'https://www.youtube.com/watch?v=dup', 1, 0);
+INSERT INTO backup_tracks (id, title, webpage_url, sort_order, removed) VALUES ('dup_drop', 'Drop', 'https://www.youtube.com/watch?v=dup', 2, 0);
+`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy duplicate db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	t.Setenv("CROWDDJ_CONFIG_DIR", legacyDir)
+	migratedDB, err := OpenPlaylistDB()
+	if err != nil {
+		t.Fatalf("OpenPlaylistDB on legacy duplicate db failed: %v", err)
+	}
+	defer func() { _ = migratedDB.Close() }()
+
+	active, err := migratedDB.LoadActiveBackupTracks()
+	if err != nil {
+		t.Fatalf("LoadActiveBackupTracks on migrated DB: %v", err)
+	}
+	if len(active) != 1 || active[0].ID != "dup_keep" {
+		t.Errorf("expected deduplicated legacy DB to keep only 'dup_keep', got %+v", active)
 	}
 }

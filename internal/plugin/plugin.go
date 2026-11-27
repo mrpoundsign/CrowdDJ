@@ -54,13 +54,15 @@ type CrowdDJPlugin struct {
 	consecutiveErrors atomic.Int32
 	curCancel         context.CancelFunc
 
-	viewMode       string // "queue" | "history" | "unplayable"
-	activeTab      string // "tab-player" | "tab-settings" | "tab-overlay"
-	addStatus      string
-	quickAddText   string
-	backupFilter   string
-	showMoreBackup bool
-	lastOverlayKey string
+	viewMode           string // "queue" | "history" | "unplayable"
+	activeTab          string // "tab-player" | "tab-settings" | "tab-overlay"
+	addStatus          string
+	quickAddText       string
+	importPlaylistURL  string
+	confirmClearBackup bool
+	backupFilter       string
+	showMoreBackup     bool
+	lastOverlayKey     string
 
 	uiMu          sync.Mutex
 	revision      uint64
@@ -858,7 +860,6 @@ func (p *CrowdDJPlugin) applyBackupTracks(rawTracks []*media.Track, saveCache bo
 }
 
 func (p *CrowdDJPlugin) initBackupPlaylist() {
-	var loaded bool
 	p.mu.RLock()
 	db := p.playlistDB
 	p.mu.RUnlock()
@@ -866,49 +867,127 @@ func (p *CrowdDJPlugin) initBackupPlaylist() {
 	if db != nil {
 		if dbTracks, err := db.LoadActiveBackupTracks(); err == nil && len(dbTracks) > 0 {
 			p.applyBackupTracks(dbTracks, false)
-			loaded = true
+			return
 		}
 	}
-	if !loaded {
-		if cached, err := media.LoadBackupPlaylistCache(); err == nil && len(cached) > 0 {
-			p.applyBackupTracks(cached, false)
-		}
+	if cached, err := media.LoadBackupPlaylistCache(); err == nil && len(cached) > 0 {
+		p.applyBackupTracks(cached, false)
 	}
+}
 
-	urls := p.cfg.AllBackupPlaylistURLs()
-	if len(urls) == 0 || p.resolver == nil {
+func (p *CrowdDJPlugin) importBackupPlaylistAsync(rawURL string) {
+	plURL := strings.TrimSpace(rawURL)
+	if plURL == "" {
+		p.setStatus("Enter a YouTube or YouTube Music playlist URL to import.")
+		_ = p.pushFullSnapshot()
 		return
 	}
 
+	p.mu.RLock()
+	res := p.resolver
+	db := p.playlistDB
+	us := p.unplayableStore
+	p.mu.RUnlock()
+	if res == nil {
+		p.setStatus("Playlist resolver unavailable")
+		_ = p.pushFullSnapshot()
+		return
+	}
+
+	p.setStatus("Importing playlist...")
+	_ = p.pushFullSnapshot()
+
 	go func() {
-		var fetched []*media.Track
-		for _, plURL := range urls {
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-			tracks, err := p.resolver.FetchPlaylist(ctx, plURL)
-			cancel()
-			if err == nil && len(tracks) > 0 {
-				fetched = append(fetched, tracks...)
-			}
-		}
-		if len(fetched) == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		tracks, err := res.FetchPlaylist(ctx, plURL)
+		cancel()
+		if err != nil {
+			p.setStatus("Playlist import failed: " + err.Error())
+			_ = p.pushFullSnapshot()
 			return
 		}
-		playable, bad := media.PartitionPlaylistTracks(fetched)
-		p.mu.RLock()
-		us := p.unplayableStore
-		p.mu.RUnlock()
+
+		playable, bad := media.PartitionPlaylistTracks(tracks)
 		if len(bad) > 0 && us != nil {
 			us.RecordBatch(bad)
 		}
-		active := playable
+
+		hadExisting := p.queueMgr.Snapshot().TotalBackupCount > 0
+		var added int
+		var active []*media.Track
+
 		if db != nil {
-			_, _, _ = db.ImportTracks(playable, false)
-			if dbActive, err := db.LoadActiveBackupTracks(); err == nil {
-				active = dbActive
+			var dbErr error
+			added, _, dbErr = db.ImportTracks(playable, false)
+			if dbErr == nil {
+				if dbActive, loadErr := db.LoadActiveBackupTracks(); loadErr == nil {
+					active = dbActive
+				}
+			}
+			if active == nil {
+				active = playable
+			}
+		} else {
+			active = playable
+			for _, t := range playable {
+				if t != nil && !p.queueMgr.HasBackupTrack(t.ID) {
+					added++
+				}
 			}
 		}
-		p.applyBackupTracks(active, true)
+
+		p.mu.Lock()
+		p.importPlaylistURL = ""
+		p.mu.Unlock()
+
+		var total int
+		if hadExisting {
+			for _, t := range active {
+				if t == nil || (p.cfg != nil && p.cfg.IsVideoBlacklisted(t.ID, t.WebpageURL)) {
+					continue
+				}
+				if !p.queueMgr.HasBackupTrack(t.ID) {
+					cp := *t
+					p.queueMgr.AddBackupTrack(&cp)
+				}
+			}
+			_ = media.SaveBackupPlaylistCache(p.queueMgr.Snapshot().BackupQueue)
+			total = p.queueMgr.Snapshot().TotalBackupCount
+		} else {
+			total = p.applyBackupTracks(active, true)
+		}
+
+		if added > 0 {
+			p.setStatus(fmt.Sprintf("Imported %d new song(s) (%d total in Backup Playlist)", added, total))
+		} else {
+			p.setStatus(fmt.Sprintf("All songs already in Backup Playlist (%d total)", total))
+		}
+		p.broadcastOverlayIfNeeded(true)
+		_ = p.pushFullSnapshot()
 	}()
+}
+
+func (p *CrowdDJPlugin) clearBackupPlaylist() {
+	p.mu.Lock()
+	db := p.playlistDB
+	p.confirmClearBackup = false
+	p.mu.Unlock()
+
+	if db != nil {
+		if err := db.ClearAll(); err != nil {
+			p.setStatus("Failed to clear Backup Playlist: " + err.Error())
+			_ = p.pushFullSnapshot()
+			return
+		}
+	}
+	_ = media.SaveBackupPlaylistCache(nil)
+	p.queueMgr.SetBackupPlaylist(nil, false)
+	if curr := p.queueMgr.CurrentTrack(); curr != nil && curr.IsBackup && p.cuedPaused.Swap(false) {
+		p.queueMgr.DiscardCurrentTrack()
+	}
+	p.setStatus("Backup Playlist cleared.")
+	p.broadcastOverlayIfNeeded(true)
+	_ = p.pushFullSnapshot()
 }
 
 func (p *CrowdDJPlugin) togglePlayPause() {

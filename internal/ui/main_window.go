@@ -334,9 +334,6 @@ func (mw *MainWindow) buildUI() {
 			mw.playNext(false)
 		}
 	})
-	mw.playerView.SetOnReloadBackup(func(onDone func(int, error)) {
-		mw.ReloadBackupPlaylist("", onDone)
-	})
 	mw.playerView.SetOnSaveToBackup(mw.SaveTrackToBackup)
 	mw.playerView.SetOnRemoveBackupTrack(mw.RemoveTrackFromBackup)
 	mw.playerView.SetOnBlacklistChanged(func() {
@@ -352,9 +349,8 @@ func (mw *MainWindow) buildUI() {
 			mw.wsServer.BroadcastState()
 		}
 	})
-	mw.settingsView.SetOnReloadBackup(func(url string, onDone func(int, error)) {
-		mw.ReloadBackupPlaylist(url, onDone)
-	})
+	mw.settingsView.SetOnImportBackup(mw.ImportBackupPlaylist)
+	mw.settingsView.SetOnClearBackup(mw.ClearBackupPlaylist)
 	mw.connectionsView = NewConnectionsTabView(mw.Window, mw.cfg, mw.player, mw.twitchClient, func() {
 		mw.updateHeader()
 	})
@@ -439,98 +435,17 @@ func (mw *MainWindow) applyBackupTracks(rawTracks []*media.Track, saveCache bool
 }
 
 func (mw *MainWindow) initBackupPlaylist() {
-	// 1. Synchronously load backup tracks immediately from DB or disk cache
-	var loaded bool
 	if mw.playlistDB != nil {
 		dbTracks, err := mw.playlistDB.LoadActiveBackupTracks()
 		if err == nil && len(dbTracks) > 0 {
 			mw.applyBackupTracks(dbTracks, false)
-			loaded = true
+			return
 		}
 	}
-	if !loaded {
-		cached, err := media.LoadBackupPlaylistCache()
-		if err == nil && len(cached) > 0 {
-			mw.applyBackupTracks(cached, false)
-			loaded = true
-		}
+	cached, err := media.LoadBackupPlaylistCache()
+	if err == nil && len(cached) > 0 {
+		mw.applyBackupTracks(cached, false)
 	}
-
-	playlistURLs := mw.cfg.AllBackupPlaylistURLs()
-	if len(playlistURLs) == 0 {
-		return
-	}
-
-	// 2. Fetch fresh tracks from all configured YouTube playlists in background and merge into DB
-	go func() {
-		var fetched []*media.Track
-		for _, plURL := range playlistURLs {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			tracks, fetchErr := mw.resolver.FetchPlaylist(ctx, plURL)
-			cancel()
-			if fetchErr == nil && len(tracks) > 0 {
-				fetched = append(fetched, tracks...)
-			}
-		}
-		if len(fetched) > 0 {
-			fyne.Do(func() {
-				playable, bad := media.PartitionPlaylistTracks(fetched)
-				if len(bad) > 0 && mw.unplayableStore != nil {
-					mw.unplayableStore.RecordBatch(bad)
-				}
-				if loaded {
-					// Already loaded and shuffled on startup: merge any new tracks without re-shuffling.
-					var candidates []*media.Track
-					if mw.playlistDB != nil {
-						added, _, _ := mw.playlistDB.ImportTracks(playable, false)
-						if added == 0 {
-							return
-						}
-						if dbActive, err := mw.playlistDB.LoadActiveBackupTracks(); err == nil {
-							candidates = dbActive
-							_ = media.SaveBackupPlaylistCache(dbActive)
-						}
-					} else {
-						candidates = playable
-					}
-					appended := 0
-					for _, t := range candidates {
-						if t == nil || (mw.cfg != nil && mw.cfg.IsVideoBlacklisted(t.ID, t.WebpageURL)) {
-							continue
-						}
-						if !mw.queueMgr.HasBackupTrack(t.ID) {
-							cp := *t
-							mw.queueMgr.AddBackupTrack(&cp)
-							appended++
-						}
-					}
-					if appended > 0 {
-						if mw.playlistDB == nil {
-							_ = media.SaveBackupPlaylistCache(mw.queueMgr.Snapshot().BackupQueue)
-						}
-						mw.updateTransportUI()
-						mw.refreshViews()
-						if mw.wsServer != nil {
-							mw.wsServer.BroadcastState()
-						}
-					}
-					return
-				}
-
-				active := playable
-				if mw.playlistDB != nil {
-					_, _, _ = mw.playlistDB.ImportTracks(playable, false)
-					dbActive, err := mw.playlistDB.LoadActiveBackupTracks()
-					if err == nil {
-						active = dbActive
-					}
-				} else {
-					active = mergeBackupTrackSlices(mw.queueMgr.Snapshot().BackupQueue, playable)
-				}
-				mw.applyBackupTracks(active, true)
-			})
-		}
-	}()
 }
 
 // mergeBackupTrackSlices appends tracks from incoming that do not already exist in existing.
@@ -570,94 +485,107 @@ func mergeBackupTrackSlices(existing, incoming []*media.Track) []*media.Track {
 	return out
 }
 
-// ReloadBackupPlaylist adds/merges a playlist URL (or syncs all configured playlist URLs when overrideURL is empty)
-// into the persistent backup playlist DB without replacing existing tracks.
-func (mw *MainWindow) ReloadBackupPlaylist(overrideURL string, onDone func(count int, err error)) {
-	url := strings.TrimSpace(overrideURL)
-	var targetURLs []string
-	if url != "" {
-		targetURLs = []string{url}
-	} else {
-		targetURLs = mw.cfg.AllBackupPlaylistURLs()
-	}
-
-	if len(targetURLs) == 0 {
-		var active []*media.Track
-		if mw.playlistDB != nil {
-			dbTracks, err := mw.playlistDB.LoadActiveBackupTracks()
-			if err == nil && len(dbTracks) > 0 {
-				active = dbTracks
-			}
-		}
-		if len(active) == 0 {
-			cached, err := media.LoadBackupPlaylistCache()
-			if err == nil && len(cached) > 0 {
-				active = cached
-			}
-		}
-		if len(active) > 0 {
-			count := mw.applyBackupTracks(active, false)
-			if onDone != nil {
-				onDone(count, nil)
-			}
-			return
-		}
+// ImportBackupPlaylist performs a one-time import of tracks from rawURL into the persistent
+// backup playlist DB without storing the URL or re-fetching on startup.
+func (mw *MainWindow) ImportBackupPlaylist(rawURL string, onDone func(added int, total int, err error)) {
+	plURL := strings.TrimSpace(rawURL)
+	if plURL == "" {
 		if onDone != nil {
-			onDone(0, errors.New("no backup playlist URL configured — set a YouTube or YouTube Music playlist in Settings"))
+			onDone(0, 0, errors.New("enter a YouTube or YouTube Music playlist URL to import"))
 		}
 		return
 	}
 
 	go func() {
-		var allTracks []*media.Track
-		var lastErr error
-		anySuccess := false
-		for _, plURL := range targetURLs {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			tracks, err := mw.resolver.FetchPlaylist(ctx, plURL)
-			cancel()
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			anySuccess = true
-			allTracks = append(allTracks, tracks...)
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		tracks, fetchErr := mw.resolver.FetchPlaylist(ctx, plURL)
+		cancel()
 
 		fyne.Do(func() {
-			if !anySuccess && lastErr != nil {
+			if fetchErr != nil {
 				if onDone != nil {
-					onDone(0, lastErr)
+					onDone(0, 0, fetchErr)
 				}
 				return
 			}
-			if url != "" {
-				mw.cfg.AddBackupPlaylistURL(url)
-				_ = mw.cfg.Save()
-			}
-			playable, bad := media.PartitionPlaylistTracks(allTracks)
+			playable, bad := media.PartitionPlaylistTracks(tracks)
 			if len(bad) > 0 && mw.unplayableStore != nil {
 				mw.unplayableStore.RecordBatch(bad)
 			}
-			active := playable
+
+			hadExisting := mw.queueMgr.Snapshot().TotalBackupCount > 0
+			var added int
+			var active []*media.Track
+
 			if mw.playlistDB != nil {
-				_, _, _ = mw.playlistDB.ImportTracks(playable, false)
-				dbActive, dbErr := mw.playlistDB.LoadActiveBackupTracks()
+				var dbErr error
+				added, _, dbErr = mw.playlistDB.ImportTracks(playable, false)
 				if dbErr == nil {
-					active = dbActive
+					if dbActive, err := mw.playlistDB.LoadActiveBackupTracks(); err == nil {
+						active = dbActive
+					}
+				}
+				if active == nil {
+					active = playable
 				}
 			} else {
-				active = mergeBackupTrackSlices(mw.queueMgr.Snapshot().BackupQueue, playable)
+				existing := mw.queueMgr.Snapshot().BackupQueue
+				active = mergeBackupTrackSlices(existing, playable)
+				added = len(active) - len(existing)
 			}
+
+			if hadExisting {
+				_ = media.SaveBackupPlaylistCache(active)
+				appended := 0
+				for _, t := range active {
+					if t == nil || (mw.cfg != nil && mw.cfg.IsVideoBlacklisted(t.ID, t.WebpageURL)) {
+						continue
+					}
+					if !mw.queueMgr.HasBackupTrack(t.ID) {
+						cp := *t
+						mw.queueMgr.AddBackupTrack(&cp)
+						appended++
+					}
+				}
+				if appended > 0 {
+					mw.updateTransportUI()
+					mw.refreshViews()
+					if mw.wsServer != nil {
+						mw.wsServer.BroadcastState()
+					}
+				}
+				if onDone != nil {
+					onDone(added, mw.queueMgr.Snapshot().TotalBackupCount, nil)
+				}
+				return
+			}
+
 			count := mw.applyBackupTracks(active, true)
-			if mw.settingsView != nil {
-				mw.settingsView.Refresh()
-			}
 			if onDone != nil {
-				onDone(count, nil)
+				onDone(added, count, nil)
 			}
 		})
 	}()
+}
+
+// ClearBackupPlaylist removes all tracks from the backup playlist DB, cache, and active queue.
+func (mw *MainWindow) ClearBackupPlaylist() error {
+	if mw.playlistDB != nil {
+		if err := mw.playlistDB.ClearAll(); err != nil {
+			return err
+		}
+	}
+	_ = media.SaveBackupPlaylistCache(nil)
+	mw.queueMgr.SetBackupPlaylist(nil, false)
+	if curr := mw.queueMgr.CurrentTrack(); curr != nil && curr.IsBackup && mw.cuedPaused.Swap(false) {
+		mw.queueMgr.DiscardCurrentTrack()
+	}
+	mw.updateTransportUI()
+	mw.refreshViews()
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+	return nil
 }
 
 func (mw *MainWindow) resumeOrPlay() {

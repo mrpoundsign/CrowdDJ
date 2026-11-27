@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -322,11 +323,10 @@ func TestBackupPlaylistLoadsOnStartupPaused(t *testing.T) {
 	}
 }
 
-func TestBackupPlaylistReloadButton(t *testing.T) {
+func TestSettingsImportBackupPlaylistOneTime(t *testing.T) {
 	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
 
 	cfg := config.DefaultConfig()
-	cfg.BackupPlaylistURL = "https://www.youtube.com/playlist?list=PLTEST"
 	res := media.NewMockResolver()
 	testApp := test.NewApp()
 	mw, err := NewMainWindowWithApp(testApp, cfg, res)
@@ -335,11 +335,12 @@ func TestBackupPlaylistReloadButton(t *testing.T) {
 	}
 	defer mw.Close()
 
-	if mw.playerView.reloadBackupBtn == nil {
-		t.Fatalf("reloadBackupBtn is nil")
+	if mw.settingsView.backupUrlEntry == nil || mw.settingsView.backupLoadBtn == nil || mw.settingsView.backupClearBtn == nil {
+		t.Fatalf("settings backup import/clear controls not initialized")
 	}
 
-	test.Tap(mw.playerView.reloadBackupBtn)
+	mw.settingsView.backupUrlEntry.SetText("https://www.youtube.com/playlist?list=PLTEST")
+	test.Tap(mw.settingsView.backupLoadBtn)
 
 	deadline := time.Now().Add(2 * time.Second)
 	loaded := false
@@ -352,17 +353,30 @@ func TestBackupPlaylistReloadButton(t *testing.T) {
 	}
 
 	if !loaded {
-		t.Fatalf("timed out waiting for reload; count=%d, expected=%d",
+		t.Fatalf("timed out waiting for import; count=%d, expected=%d",
 			mw.queueMgr.Snapshot().TotalBackupCount, len(res.Tracks))
 	}
 
 	time.Sleep(50 * time.Millisecond)
 
 	if mw.player.IsPlaying() {
-		t.Errorf("expected player not to be playing after reload")
+		t.Errorf("expected player not to be playing after import")
 	}
 	if !mw.SnapshotState().Paused {
-		t.Errorf("expected SnapshotState().Paused == true after reload")
+		t.Errorf("expected SnapshotState().Paused == true after import")
+	}
+	if got := mw.settingsView.backupUrlEntry.Text; got != "" {
+		t.Errorf("expected backupUrlEntry to be cleared after import, got %q", got)
+	}
+
+	if err := mw.ClearBackupPlaylist(); err != nil {
+		t.Fatalf("ClearBackupPlaylist failed: %v", err)
+	}
+	if got := mw.queueMgr.Snapshot().TotalBackupCount; got != 0 {
+		t.Errorf("expected 0 backup tracks after ClearBackupPlaylist, got %d", got)
+	}
+	if dbCount, err := mw.playlistDB.CountActive(); err != nil || dbCount != 0 {
+		t.Errorf("expected 0 active tracks in DB after clear, got count=%d err=%v", dbCount, err)
 	}
 }
 
@@ -489,7 +503,6 @@ func TestSQLiteBackupPlaylistPersistenceAndTombstone(t *testing.T) {
 	}
 
 	cfg := config.DefaultConfig()
-	cfg.BackupPlaylistURL = "https://www.youtube.com/playlist?list=PLTEST"
 	res := media.NewMockResolver()
 	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
 	if err != nil {
@@ -497,19 +510,25 @@ func TestSQLiteBackupPlaylistPersistenceAndTombstone(t *testing.T) {
 	}
 	defer mw.Close()
 
-	// Wait briefly for initial background sync so mw.queueMgr.Snapshot().TotalBackupCount == len(res.Tracks)
-	deadline := time.Now().Add(2 * time.Second)
-	loaded := false
-	for time.Now().Before(deadline) {
-		if mw.queueMgr.Snapshot().TotalBackupCount == len(res.Tracks) {
-			loaded = true
-			break
+	importOnce := func() {
+		t.Helper()
+		doneCh := make(chan error, 1)
+		mw.ImportBackupPlaylist("https://www.youtube.com/playlist?list=PLTEST", func(_ int, _ int, err error) {
+			doneCh <- err
+		})
+		select {
+		case importErr := <-doneCh:
+			if importErr != nil {
+				t.Fatalf("ImportBackupPlaylist returned error: %v", importErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for ImportBackupPlaylist")
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	if !loaded {
-		t.Fatalf("timed out waiting for initial background sync; count=%d, expected=%d",
-			mw.queueMgr.Snapshot().TotalBackupCount, len(res.Tracks))
+
+	importOnce()
+	if got := mw.queueMgr.Snapshot().TotalBackupCount; got != len(res.Tracks) {
+		t.Fatalf("expected %d imported backup tracks, got %d", len(res.Tracks), got)
 	}
 
 	localTrack, err := media.NewLocalTrack(wavPath)
@@ -530,25 +549,13 @@ func TestSQLiteBackupPlaylistPersistenceAndTombstone(t *testing.T) {
 		t.Errorf("expected dQw4w9WgXcQ to be removed from backup playlist")
 	}
 
-	doneCh := make(chan struct{})
-	mw.ReloadBackupPlaylist("", func(count int, err error) {
-		if err != nil {
-			t.Errorf("ReloadBackupPlaylist returned error: %v", err)
-		}
-		close(doneCh)
-	})
-
-	select {
-	case <-doneCh:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for ReloadBackupPlaylist")
-	}
+	importOnce()
 
 	if !mw.queueMgr.HasBackupTrack(localTrack.ID) {
-		t.Errorf("expected localTrack.ID to still be in backup playlist after reload")
+		t.Errorf("expected localTrack.ID to still be in backup playlist after re-import")
 	}
 	if mw.queueMgr.HasBackupTrack("dQw4w9WgXcQ") {
-		t.Errorf("expected dQw4w9WgXcQ NOT to be re-added after reload (it should be tombstoned)")
+		t.Errorf("expected dQw4w9WgXcQ NOT to be re-added after re-import (it should be tombstoned)")
 	}
 }
 
@@ -851,34 +858,30 @@ func TestSaveTrackToBackup_DiscoveredByAndMultiplePlaylists(t *testing.T) {
 		t.Fatalf("second SaveTrackToBackup failed: %v", err)
 	}
 
-	// 3. Add playlist 1, then add playlist 2 — both must merge into the backlog DB without replacing.
-	reloadAndWait := func(plURL string) int {
+	// 3. Import playlist 1, then import playlist 2 — both must merge into the backlog DB without replacing.
+	importAndWait := func(plURL string) int {
 		t.Helper()
 		doneCh := make(chan int, 1)
-		mw.ReloadBackupPlaylist(plURL, func(count int, err error) {
+		mw.ImportBackupPlaylist(plURL, func(_ int, total int, err error) {
 			if err != nil {
-				t.Errorf("ReloadBackupPlaylist(%q) error: %v", plURL, err)
+				t.Errorf("ImportBackupPlaylist(%q) error: %v", plURL, err)
 			}
-			doneCh <- count
+			doneCh <- total
 		})
 		select {
 		case c := <-doneCh:
 			return c
 		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for ReloadBackupPlaylist(%q)", plURL)
+			t.Fatalf("timed out waiting for ImportBackupPlaylist(%q)", plURL)
 			return 0
 		}
 	}
 
-	if c := reloadAndWait("https://youtube.com/playlist?list=PL1"); c != 2 {
-		t.Fatalf("expected 2 tracks after adding PL1 (vid_alice + pl1_a), got %d", c)
+	if c := importAndWait("https://youtube.com/playlist?list=PL1"); c != 2 {
+		t.Fatalf("expected 2 tracks after importing PL1 (vid_alice + pl1_a), got %d", c)
 	}
-	if c := reloadAndWait("https://youtube.com/playlist?list=PL2"); c != 3 {
-		t.Fatalf("expected 3 tracks after adding PL2 (vid_alice + pl1_a + pl2_a), got %d", c)
-	}
-
-	if urls := cfg.AllBackupPlaylistURLs(); len(urls) != 2 {
-		t.Errorf("expected 2 stored playlist URLs, got %v", urls)
+	if c := importAndWait("https://youtube.com/playlist?list=PL2"); c != 3 {
+		t.Fatalf("expected 3 tracks after importing PL2 (vid_alice + pl1_a + pl2_a), got %d", c)
 	}
 
 	// 4. Verify DiscoveredBy persisted in SQLite and displays in transport UI when playing from backup.
@@ -906,7 +909,7 @@ func TestSaveTrackToBackup_DiscoveredByAndMultiplePlaylists(t *testing.T) {
 	}
 }
 
-func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
+func TestInitBackupPlaylistDoesNotFetchOnStartupAndImportPreservesOrder(t *testing.T) {
 	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
 
 	// Seed SQLite DB with 10 tracks before startup
@@ -929,8 +932,6 @@ func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
 	}
 	_ = db.Close()
 
-	// Background sync returns the same 10 tracks + 1 new track after a brief delay
-	syncDone := make(chan struct{})
 	remoteTracks := append([]*media.Track(nil), existing...)
 	remoteTracks = append(remoteTracks, &media.Track{
 		ID:       "track_new",
@@ -943,19 +944,23 @@ func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
 	res := &delayedPlaylistResolver{
 		MockResolver: media.NewMockResolver(),
 		tracks:       remoteTracks,
-		delay:        40 * time.Millisecond,
-		done:         syncDone,
+		delay:        20 * time.Millisecond,
 	}
 
 	cfg := config.DefaultConfig()
 	cfg.ShuffleBackup = true
-	cfg.AddBackupPlaylistURL(plURL)
 
 	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, res)
 	if err != nil {
 		t.Fatalf("NewMainWindowWithApp: %v", err)
 	}
 	defer mw.Close()
+
+	// Wait briefly and assert zero playlist fetches happen automatically on startup
+	time.Sleep(60 * time.Millisecond)
+	if got := res.fetches.Load(); got != 0 {
+		t.Fatalf("expected 0 automatic FetchPlaylist calls on startup, got %d", got)
+	}
 
 	// Capture initial shuffled order immediately after synchronous load
 	initialSnap := mw.queueMgr.Snapshot()
@@ -967,24 +972,31 @@ func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
 		initialOrder[i] = tr.ID
 	}
 
-	// Wait for background sync to finish and apply
-	select {
-	case <-syncDone:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for background playlist sync")
+	type importRes struct {
+		added int
+		total int
+		err   error
 	}
+	doneCh := make(chan importRes, 1)
+	mw.ImportBackupPlaylist(plURL, func(added int, total int, importErr error) {
+		doneCh <- importRes{added: added, total: total, err: importErr}
+	})
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if mw.queueMgr.Snapshot().TotalBackupCount == 11 {
-			break
+	select {
+	case out := <-doneCh:
+		if out.err != nil {
+			t.Fatalf("ImportBackupPlaylist failed: %v", out.err)
 		}
-		time.Sleep(15 * time.Millisecond)
+		if out.added != 1 || out.total != 11 {
+			t.Fatalf("expected added=1 total=11, got added=%d total=%d", out.added, out.total)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ImportBackupPlaylist")
 	}
 
 	afterSnap := mw.queueMgr.Snapshot()
 	if len(afterSnap.BackupQueue) != 11 {
-		t.Fatalf("expected 11 backup tracks after sync, got %d", len(afterSnap.BackupQueue))
+		t.Fatalf("expected 11 backup tracks after import, got %d", len(afterSnap.BackupQueue))
 	}
 
 	// Verify the first 10 tracks kept their exact initial shuffled order (no second shuffle!)
@@ -995,20 +1007,20 @@ func TestInitBackupPlaylistDoesNotReshuffleOnBackgroundSync(t *testing.T) {
 		}
 	}
 	if afterSnap.BackupQueue[10].ID != "track_new" {
-		t.Errorf("expected newly synced track at index 10, got %q", afterSnap.BackupQueue[10].ID)
+		t.Errorf("expected newly imported track at index 10, got %q", afterSnap.BackupQueue[10].ID)
 	}
 }
 
 type delayedPlaylistResolver struct {
 	*media.MockResolver
-	tracks []*media.Track
-	delay  time.Duration
-	done   chan struct{}
+	tracks  []*media.Track
+	delay   time.Duration
+	fetches atomic.Int32
 }
 
 func (d *delayedPlaylistResolver) FetchPlaylist(_ context.Context, _ string) ([]*media.Track, error) {
+	d.fetches.Add(1)
 	time.Sleep(d.delay)
-	defer close(d.done)
 	out := make([]*media.Track, 0, len(d.tracks))
 	for _, tr := range d.tracks {
 		cp := *tr
@@ -1050,7 +1062,7 @@ func TestFilterBackupTracks_TypeAhead(t *testing.T) {
 	}
 }
 
-func TestReloadBackupPlaylist_DoesNotSaveFailedURL(t *testing.T) {
+func TestImportBackupPlaylist_ErrorLeavesBacklogIntact(t *testing.T) {
 	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
 
 	cfg := config.DefaultConfig()
@@ -1067,22 +1079,20 @@ func TestReloadBackupPlaylist_DoesNotSaveFailedURL(t *testing.T) {
 
 	failURL := "https://music.youtube.com/playlist?list=RDTMAK5uy_fail"
 	doneCh := make(chan error, 1)
-	mw.ReloadBackupPlaylist(failURL, func(_ int, fetchErr error) {
+	mw.ImportBackupPlaylist(failURL, func(_ int, _ int, fetchErr error) {
 		doneCh <- fetchErr
 	})
 
 	select {
 	case fetchErr := <-doneCh:
 		if fetchErr == nil {
-			t.Fatalf("expected ReloadBackupPlaylist to fail for unknown playlist")
+			t.Fatalf("expected ImportBackupPlaylist to fail for unknown playlist")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for ReloadBackupPlaylist failure")
+		t.Fatalf("timed out waiting for ImportBackupPlaylist failure")
 	}
 
-	for _, saved := range cfg.AllBackupPlaylistURLs() {
-		if saved == failURL {
-			t.Errorf("expected failed playlist URL %q not to be saved into config, got %v", failURL, cfg.AllBackupPlaylistURLs())
-		}
+	if got := mw.queueMgr.Snapshot().TotalBackupCount; got != 0 {
+		t.Errorf("expected 0 backup tracks after failed import, got %d", got)
 	}
 }

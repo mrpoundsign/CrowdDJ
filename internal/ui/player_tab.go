@@ -37,7 +37,6 @@ type PlayerTabView struct {
 	queueModeBtn      *widget.Button
 	historyModeBtn    *widget.Button
 	unplayableModeBtn *widget.Button
-	reloadBackupBtn   *widget.Button
 	addLocalBackupBtn *widget.Button
 	approveCheck      *widget.Check
 	helpBtn           *TooltipButton
@@ -60,7 +59,6 @@ type PlayerTabView struct {
 
 	onTrackChanged      func()
 	unplayableStore     *media.UnplayableStore
-	onReloadBackup      func(onDone func(count int, err error))
 	onPlayTrack         func(*media.Track)
 	onBlacklistChanged  func()
 	onSaveToBackup      func(*media.Track) error
@@ -72,11 +70,6 @@ type PlayerTabView struct {
 // SetUnplayableStore sets the unplayable tracks store reference.
 func (v *PlayerTabView) SetUnplayableStore(s *media.UnplayableStore) {
 	v.unplayableStore = s
-}
-
-// SetOnReloadBackup sets the callback to reload the backup playlist.
-func (v *PlayerTabView) SetOnReloadBackup(fn func(onDone func(count int, err error))) {
-	v.onReloadBackup = fn
 }
 
 // SetOnPlayTrack sets the callback to play a specific track immediately.
@@ -147,9 +140,6 @@ func (v *PlayerTabView) Build() fyne.CanvasObject {
 
 	modeBox := container.NewHBox(v.queueModeBtn, v.historyModeBtn, v.unplayableModeBtn)
 
-	v.reloadBackupBtn = widget.NewButtonWithIcon("Reload", theme.ViewRefreshIcon(), func() {
-		v.triggerReloadBackup()
-	})
 	v.addLocalBackupBtn = widget.NewButtonWithIcon("+ Local File", theme.FolderOpenIcon(), func() {
 		v.openLocalFileDialog()
 	})
@@ -557,11 +547,11 @@ func (v *PlayerTabView) renderQueueView(snap queue.QueueSnapshot) {
 	if len(snap.BackupQueue) > 0 {
 		backupTitle = fmt.Sprintf("THEN FROM YOUR BACKUP PLAYLIST (%d)", len(snap.BackupQueue))
 	}
-	backupHeader := container.NewBorder(nil, nil, widget.NewLabelWithStyle(backupTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), container.NewHBox(v.addLocalBackupBtn, v.reloadBackupBtn))
+	backupHeader := container.NewBorder(nil, nil, widget.NewLabelWithStyle(backupTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), v.addLocalBackupBtn)
 	v.contentBox.Add(backupHeader)
 
 	if len(snap.BackupQueue) == 0 {
-		emptyBackupLbl := widget.NewLabelWithStyle("No backup playlist loaded. Set a YouTube or YouTube Music playlist in Settings.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+		emptyBackupLbl := widget.NewLabelWithStyle("No backup songs yet. Import a YouTube playlist in Settings or add a local audio file.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 		v.contentBox.Add(emptyBackupLbl)
 		return
 	}
@@ -788,7 +778,7 @@ func (v *PlayerTabView) renderHistoryView(snap queue.QueueSnapshot) {
 			}
 			credit = "Requested by @" + strings.TrimPrefix(requester, "@")
 			if disc != "" {
-				credit += fmt.Sprintf(" • Discovered by @%s", disc)
+				credit += " • Discovered by @" + disc
 			}
 		}
 		subLbl := widget.NewLabel(fmt.Sprintf("%s • %s • %s", track.Artist, track.DurationString(), credit))
@@ -825,84 +815,6 @@ func (v *PlayerTabView) showQueueOptionsMenu() {
 			v.Refresh()
 		}
 	}, v.window)
-}
-
-func (v *PlayerTabView) triggerReloadBackup() {
-	if v.reloadBackupBtn != nil {
-		v.reloadBackupBtn.Disable()
-	}
-	v.addStatusLbl.SetText("Reloading backup playlist...")
-
-	if v.onReloadBackup != nil {
-		v.onReloadBackup(func(count int, err error) {
-			fyne.Do(func() {
-				if v.reloadBackupBtn != nil {
-					v.reloadBackupBtn.Enable()
-				}
-				if err != nil {
-					v.addStatusLbl.SetText(fmt.Sprintf("Failed to reload backup playlist: %v", err))
-				} else {
-					v.addStatusLbl.SetText(fmt.Sprintf("✓ Reloaded backup playlist (%d songs).", count))
-				}
-				v.Refresh()
-			})
-		})
-		return
-	}
-
-	// Standalone fallback
-	urls := v.cfg.AllBackupPlaylistURLs()
-	if len(urls) == 0 {
-		cached, err := media.LoadBackupPlaylistCache()
-		if err == nil && len(cached) > 0 {
-			merged := mergeBackupTrackSlices(v.queueMgr.Snapshot().BackupQueue, cached)
-			v.queueMgr.SetBackupPlaylist(merged, v.cfg.ShuffleBackup)
-			v.addStatusLbl.SetText(fmt.Sprintf("✓ Loaded %d cached backup songs.", len(merged)))
-		} else {
-			v.addStatusLbl.SetText("No backup playlist URL configured — set a YouTube or YouTube Music playlist in Settings.")
-		}
-		if v.reloadBackupBtn != nil {
-			v.reloadBackupBtn.Enable()
-		}
-		v.Refresh()
-		return
-	}
-
-	go func() {
-		var allTracks []*media.Track
-		var lastErr error
-		anySuccess := false
-		for _, url := range urls {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			tracks, err := v.resolver.FetchPlaylist(ctx, url)
-			cancel()
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			anySuccess = true
-			allTracks = append(allTracks, tracks...)
-		}
-		fyne.Do(func() {
-			if v.reloadBackupBtn != nil {
-				v.reloadBackupBtn.Enable()
-			}
-			if !anySuccess && lastErr != nil {
-				v.addStatusLbl.SetText(fmt.Sprintf("Failed to reload backup playlist: %v", lastErr))
-				v.Refresh()
-				return
-			}
-			playable, bad := media.PartitionPlaylistTracks(allTracks)
-			if len(bad) > 0 {
-				v.getUnplayableStore().RecordBatch(bad)
-			}
-			merged := mergeBackupTrackSlices(v.queueMgr.Snapshot().BackupQueue, playable)
-			_ = media.SaveBackupPlaylistCache(merged)
-			v.queueMgr.SetBackupPlaylist(merged, v.cfg.ShuffleBackup)
-			v.addStatusLbl.SetText(fmt.Sprintf("✓ Reloaded backup playlist (%d songs).", len(merged)))
-			v.Refresh()
-		})
-	}()
 }
 
 func (v *PlayerTabView) renderUnplayableView() {
@@ -991,7 +903,7 @@ func (v *PlayerTabView) renderUnplayableView() {
 		}
 		metaLbl := widget.NewLabel(strings.Join(metaParts, " • "))
 
-		reasonText := fmt.Sprintf("Reason: %s", it.Reason)
+		reasonText := "Reason: " + it.Reason
 		if it.FailCount > 1 {
 			reasonText += fmt.Sprintf(" (Failed x%d)", it.FailCount)
 		}

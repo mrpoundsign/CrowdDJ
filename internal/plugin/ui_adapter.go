@@ -253,9 +253,21 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 	)
 
 	// 4. Settings inner tab
+	p.mu.RLock()
+	importURL := p.importPlaylistURL
+	confirmClear := p.confirmClearBackup
+	p.mu.RUnlock()
+
 	ytStatusText := "Not signed in (zero-auth YouTube playback)"
 	if p.ytProvider != nil && p.ytProvider.Status().SignedIn {
 		ytStatusText = "Signed in to YouTube Music"
+	}
+
+	clearLabel := "Clear Backup Playlist"
+	clearImp := pluginv1.ButtonImportance_BUTTON_IMPORTANCE_MEDIUM
+	if confirmClear {
+		clearLabel = "Click Again to Confirm Clear"
+		clearImp = pluginv1.ButtonImportance_BUTTON_IMPORTANCE_DANGER
 	}
 
 	settingsContent := ui.Scroll("settings-scroll", ui.VBox("settings-body",
@@ -271,10 +283,13 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 			ui.Text("set-duck-lbl", fmt.Sprintf("Ducked Music Volume: %.0f%%", duckPct)),
 			ui.Slider("set-duck-slider", 0, 100, 5, duckPct),
 		)),
-		ui.Card("set-card-backup", "Backup Playlist", "YouTube or YouTube Music playlist URL.", ui.VBox("set-bkp-box",
+		ui.Card("set-card-backup", "Backup Playlist", "One-time import from YouTube or YouTube Music into your local backlog (URLs are not saved or re-synced).", ui.VBox("set-bkp-box",
 			ui.Border("set-bkp-row", nil, nil, nil,
-				ui.Button("set-bkp-load", "Add & Reload", ui.WithIcon("refresh"), ui.WithImportance(pluginv1.ButtonImportance_BUTTON_IMPORTANCE_HIGH)),
-				ui.TextInput("set-bkp-url", ui.WithPlaceholder("https://music.youtube.com/playlist?list=..."), ui.WithValue(p.cfg.BackupPlaylistURL)),
+				ui.Button("set-bkp-import", "Import Playlist", ui.WithIcon("add"), ui.WithImportance(pluginv1.ButtonImportance_BUTTON_IMPORTANCE_HIGH)),
+				ui.TextInput("set-bkp-url", ui.WithPlaceholder("https://music.youtube.com/playlist?list=..."), ui.WithValue(importURL)),
+			),
+			ui.HBox("set-bkp-actions",
+				ui.Button("set-bkp-clear", clearLabel, ui.WithIcon("delete"), ui.WithImportance(clearImp)),
 			),
 		)),
 		ui.Card("set-card-yt", "YouTube Music Account", ytStatusText, ui.HBox("set-yt-btns",
@@ -416,14 +431,10 @@ func (p *CrowdDJPlugin) buildQueueSection(snap queue.QueueSnapshot, backupFilter
 	// Backup Playlist section
 	out = append(out,
 		ui.Separator("bkp-sep"),
-		ui.Border("bkp-hdr", nil, nil,
-			ui.Text("bkp-lbl", fmt.Sprintf("BACKUP PLAYLIST (%d)", len(snap.BackupQueue)), ui.WithBold()),
-			ui.Button("reload-backup", "Reload", ui.WithIcon("refresh")),
-			nil,
-		),
+		ui.Text("bkp-lbl", fmt.Sprintf("BACKUP PLAYLIST (%d)", len(snap.BackupQueue)), ui.WithBold()),
 	)
 	if len(snap.BackupQueue) == 0 {
-		out = append(out, ui.Text("bkp-empty", "No backup playlist loaded. Add a playlist URL in Settings.", ui.WithItalic(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)))
+		out = append(out, ui.Text("bkp-empty", "No backup songs yet. Import a YouTube playlist in Settings.", ui.WithItalic(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)))
 		return out
 	}
 
@@ -553,6 +564,11 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		return nil, nil
 	}
 	nodeID := ev.GetNodeId()
+	if nodeID != "set-bkp-clear" {
+		p.mu.Lock()
+		p.confirmClearBackup = false
+		p.mu.Unlock()
+	}
 
 	// Per-row dynamic actions
 	if rest, ok := strings.CutPrefix(nodeID, "act:"); ok {
@@ -647,18 +663,35 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		return p.pushOrReturnPatch(ui.SetText("set-duck-lbl", fmt.Sprintf("Ducked Music Volume: %.0f%%", pct))), nil
 
 	case "set-bkp-url":
-		if ev.GetKind() == pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE {
-			p.cfg.BackupPlaylistURL = strings.TrimSpace(ev.GetStringValue())
+		p.mu.Lock()
+		p.confirmClearBackup = false
+		if ev.GetKind() == pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE || ev.GetKind() == pluginv1.UIEventKind_UI_EVENT_KIND_SUBMIT {
+			p.importPlaylistURL = strings.TrimSpace(ev.GetStringValue())
+		}
+		url := p.importPlaylistURL
+		p.mu.Unlock()
+		if ev.GetKind() == pluginv1.UIEventKind_UI_EVENT_KIND_SUBMIT {
+			p.importBackupPlaylistAsync(url)
 		}
 
-	case "set-bkp-load", "reload-backup":
-		if p.cfg.BackupPlaylistURL != "" {
-			p.cfg.AddBackupPlaylistURL(p.cfg.BackupPlaylistURL)
-			_ = p.cfg.Save()
+	case "set-bkp-import":
+		p.mu.Lock()
+		p.confirmClearBackup = false
+		url := p.importPlaylistURL
+		p.mu.Unlock()
+		p.importBackupPlaylistAsync(url)
+
+	case "set-bkp-clear":
+		p.mu.Lock()
+		armed := p.confirmClearBackup
+		if !armed {
+			p.confirmClearBackup = true
+			p.mu.Unlock()
+			_ = p.pushFullSnapshot()
+			return nil, nil
 		}
-		p.setStatus("Reloading backup playlist...")
-		_ = p.pushFullSnapshot()
-		go p.initBackupPlaylist()
+		p.mu.Unlock()
+		p.clearBackupPlaylist()
 
 	case "yt-signin-btn":
 		go func() {

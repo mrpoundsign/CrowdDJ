@@ -207,7 +207,7 @@ func (s *Server) Start() error {
 	port := s.cfg.WebServer.Port
 	var bindAddr string
 	if port < 0 {
-		bindAddr = fmt.Sprintf("%s:0", host)
+		bindAddr = host + ":0"
 	} else {
 		if port == 0 {
 			port = config.DefaultWebSocketPort
@@ -221,7 +221,7 @@ func (s *Server) Start() error {
 	}
 
 	s.listener = ln
-	s.addr = fmt.Sprintf("http://%s", ln.Addr().String())
+	s.addr = "http://" + ln.Addr().String()
 	s.running = true
 	s.stopCh = make(chan struct{})
 

@@ -218,3 +218,43 @@ func TestSaveUnitTestSafetyGuard(t *testing.T) {
 		t.Errorf("unexpected error message: %v", err)
 	}
 }
+
+func TestLegacyBackupPlaylistURLFieldsIgnoredAndDropped(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("CROWDDJ_CONFIG_DIR", tmpDir)
+
+	cfgPath, err := ConfigFilePath()
+	if err != nil {
+		t.Fatalf("ConfigFilePath: %v", err)
+	}
+	legacyJSON := `{
+  "queue_limit": 25,
+  "backup_playlist_url": "https://music.youtube.com/playlist?list=RDTMAK5uy_legacy",
+  "backup_playlist_urls": [
+    "https://music.youtube.com/playlist?list=PLOLD",
+    "https://music.youtube.com/playlist?list=RDTMAK5uy_legacy"
+  ]
+}`
+	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0644); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+
+	loaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load failed with legacy playlist URL fields: %v", err)
+	}
+	if loaded.QueueLimit != 25 {
+		t.Errorf("expected QueueLimit 25, got %d", loaded.QueueLimit)
+	}
+
+	if err := loaded.Save(); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read saved config: %v", err)
+	}
+	if strings.Contains(string(raw), "backup_playlist_url") {
+		t.Errorf("expected legacy backup_playlist_url fields to be dropped on Save, got:\n%s", string(raw))
+	}
+}

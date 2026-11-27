@@ -92,10 +92,37 @@ CREATE TABLE IF NOT EXISTS backup_tracks (
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate backup_tracks schema: %w", err)
 	}
+	if err := ensureBackupTracksIndexes(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create backup_tracks indexes: %w", err)
+	}
 
 	p := &PlaylistDB{db: db}
 	_, _ = p.MigrateFromJSONIfEmpty()
 	return p, nil
+}
+
+// ensureBackupTracksIndexes deduplicates legacy rows with identical non-empty webpage_url values
+// and enforces uniqueness via a partial SQLite unique index.
+func ensureBackupTracksIndexes(db *sql.DB) error {
+	dedupeQuery := `
+DELETE FROM backup_tracks
+WHERE webpage_url != ''
+  AND rowid NOT IN (
+      SELECT rowid FROM (
+          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY webpage_url ORDER BY removed ASC, sort_order ASC, rowid ASC) AS rn
+          FROM backup_tracks
+          WHERE webpage_url != ''
+      ) WHERE rn = 1
+  );`
+	if _, err := db.Exec(dedupeQuery); err != nil {
+		return err
+	}
+	_, err := db.Exec(`
+CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_tracks_webpage_url
+ON backup_tracks(webpage_url)
+WHERE webpage_url != '';`)
+	return err
 }
 
 // ensureBackupTracksColumns adds newer schema columns to existing SQLite databases.
@@ -189,24 +216,38 @@ INSERT OR REPLACE INTO backup_tracks (
 	}
 	defer func() { _ = stmt.Close() }()
 
+	seenIDs := make(map[string]struct{})
+	seenWebpage := make(map[string]struct{})
 	inserted := 0
 	for _, t := range cached {
 		if t == nil {
 			continue
 		}
+		webpageURL := strings.TrimSpace(t.WebpageURL)
+		streamURL := strings.TrimSpace(t.StreamURL)
 		id := strings.TrimSpace(t.ID)
 		if id == "" {
-			id = strings.TrimSpace(t.StreamURL)
+			id = streamURL
 			if id == "" {
-				id = strings.TrimSpace(t.WebpageURL)
+				id = webpageURL
 			}
 		}
 		if id == "" {
 			continue
 		}
+		if _, dup := seenIDs[id]; dup {
+			continue
+		}
+		if webpageURL != "" {
+			if _, dup := seenWebpage[webpageURL]; dup {
+				continue
+			}
+			seenWebpage[webpageURL] = struct{}{}
+		}
+		seenIDs[id] = struct{}{}
 
 		source := "youtube"
-		if t.StreamURL != "" && !strings.HasPrefix(strings.ToLower(t.StreamURL), "http") {
+		if streamURL != "" && !strings.HasPrefix(strings.ToLower(streamURL), "http") {
 			source = "local"
 		}
 		requester := strings.TrimSpace(t.Requester)
@@ -227,8 +268,8 @@ INSERT OR REPLACE INTO backup_tracks (
 			t.Artist,
 			t.Duration.Nanoseconds(),
 			t.ThumbnailURL,
-			t.WebpageURL,
-			t.StreamURL,
+			webpageURL,
+			streamURL,
 			source,
 			requester,
 			discoveredBy,
@@ -304,11 +345,13 @@ func (p *PlaylistDB) AddTrack(track *Track) error {
 		return errors.New("track cannot be nil")
 	}
 
+	webpageURL := strings.TrimSpace(track.WebpageURL)
+	streamURL := strings.TrimSpace(track.StreamURL)
 	id := strings.TrimSpace(track.ID)
 	if id == "" {
-		id = strings.TrimSpace(track.StreamURL)
+		id = streamURL
 		if id == "" {
-			id = strings.TrimSpace(track.WebpageURL)
+			id = webpageURL
 		}
 	}
 	if id == "" {
@@ -316,12 +359,19 @@ func (p *PlaylistDB) AddTrack(track *Track) error {
 	}
 
 	source := "youtube"
-	if track.StreamURL != "" && !strings.HasPrefix(strings.ToLower(track.StreamURL), "http") {
+	if streamURL != "" && !strings.HasPrefix(strings.ToLower(streamURL), "http") {
 		source = "local"
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if webpageURL != "" {
+		var existingID string
+		if err := p.db.QueryRow("SELECT id FROM backup_tracks WHERE webpage_url = ? LIMIT 1", webpageURL).Scan(&existingID); err == nil && existingID != "" {
+			id = existingID
+		}
+	}
 
 	var nextOrder int
 	if err := p.db.QueryRow("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM backup_tracks").Scan(&nextOrder); err != nil {
@@ -360,8 +410,8 @@ ON CONFLICT(id) DO UPDATE SET
 		track.Artist,
 		track.Duration.Nanoseconds(),
 		track.ThumbnailURL,
-		track.WebpageURL,
-		track.StreamURL,
+		webpageURL,
+		streamURL,
 		source,
 		requester,
 		discoveredBy,
@@ -407,11 +457,11 @@ func (p *PlaylistDB) ImportTracks(tracks []*Track, replace bool) (int, int, erro
 		if id != "" {
 			existingMap[id] = removed
 		}
-		if webpage != "" {
-			existingMap[webpage] = removed
+		if w := strings.TrimSpace(webpage); w != "" {
+			existingMap[w] = removed
 		}
-		if stream != "" {
-			existingMap[stream] = removed
+		if s := strings.TrimSpace(stream); s != "" {
+			existingMap[s] = removed
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -438,11 +488,13 @@ INSERT INTO backup_tracks (
 		if t == nil {
 			continue
 		}
+		webpageURL := strings.TrimSpace(t.WebpageURL)
+		streamURL := strings.TrimSpace(t.StreamURL)
 		id := strings.TrimSpace(t.ID)
 		if id == "" {
-			id = strings.TrimSpace(t.StreamURL)
+			id = streamURL
 			if id == "" {
-				id = strings.TrimSpace(t.WebpageURL)
+				id = webpageURL
 			}
 		}
 		if id == "" {
@@ -451,11 +503,11 @@ INSERT INTO backup_tracks (
 
 		// Check if existing
 		rem, exists := existingMap[id]
-		if !exists && t.WebpageURL != "" {
-			rem, exists = existingMap[strings.TrimSpace(t.WebpageURL)]
+		if !exists && webpageURL != "" {
+			rem, exists = existingMap[webpageURL]
 		}
-		if !exists && t.StreamURL != "" {
-			rem, exists = existingMap[strings.TrimSpace(t.StreamURL)]
+		if !exists && streamURL != "" {
+			rem, exists = existingMap[streamURL]
 		}
 
 		if exists {
@@ -466,7 +518,7 @@ INSERT INTO backup_tracks (
 		}
 
 		source := "youtube"
-		if t.StreamURL != "" && !strings.HasPrefix(strings.ToLower(t.StreamURL), "http") {
+		if streamURL != "" && !strings.HasPrefix(strings.ToLower(streamURL), "http") {
 			source = "local"
 		}
 		requester := strings.TrimSpace(t.Requester)
@@ -487,8 +539,8 @@ INSERT INTO backup_tracks (
 			t.Artist,
 			t.Duration.Nanoseconds(),
 			t.ThumbnailURL,
-			t.WebpageURL,
-			t.StreamURL,
+			webpageURL,
+			streamURL,
 			source,
 			requester,
 			discoveredBy,
@@ -500,11 +552,11 @@ INSERT INTO backup_tracks (
 		}
 
 		existingMap[id] = 0
-		if t.WebpageURL != "" {
-			existingMap[strings.TrimSpace(t.WebpageURL)] = 0
+		if webpageURL != "" {
+			existingMap[webpageURL] = 0
 		}
-		if t.StreamURL != "" {
-			existingMap[strings.TrimSpace(t.StreamURL)] = 0
+		if streamURL != "" {
+			existingMap[streamURL] = 0
 		}
 		added++
 	}

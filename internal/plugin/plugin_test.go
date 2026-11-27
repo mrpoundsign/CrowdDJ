@@ -380,3 +380,110 @@ func TestCrowdDJPluginBackupSearchPatchAndDiscoveredByDisplay(t *testing.T) {
 	require.NotNil(t, histSub)
 	require.Contains(t, histSub.GetText().GetText(), "Discovered by @dark_3rd_dimension")
 }
+
+type trackingPlaylistResolver struct {
+	stubResolver
+	fetches int
+	tracks  []*media.Track
+}
+
+func (r *trackingPlaylistResolver) FetchPlaylist(_ context.Context, _ string) ([]*media.Track, error) {
+	r.fetches++
+	out := make([]*media.Track, 0, len(r.tracks))
+	for _, tr := range r.tracks {
+		cp := *tr
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+func TestCrowdDJPluginNoStartupFetchAndOneTimeImport(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.ShuffleBackup = false
+	res := &trackingPlaylistResolver{
+		tracks: []*media.Track{
+			{
+				ID:         "yt_one",
+				Title:      "First Imported Song",
+				Artist:     "Artist One",
+				Duration:   3 * time.Minute,
+				WebpageURL: "https://www.youtube.com/watch?v=yt_one",
+			},
+			{
+				ID:         "yt_two",
+				Title:      "Second Imported Song",
+				Artist:     "Artist Two",
+				Duration:   4 * time.Minute,
+				WebpageURL: "https://www.youtube.com/watch?v=yt_two",
+			},
+		},
+	}
+
+	p := NewCrowdDJPlugin(cfg, nil, res)
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	// 1. Init must never fetch playlists on startup, and player view has no reload-backup button.
+	require.Equal(t, 0, res.fetches)
+	snap, err := p.RenderView("player")
+	require.NoError(t, err)
+	require.Nil(t, findUINode(snap.GetRoot(), "reload-backup"))
+	require.NotNil(t, findUINode(snap.GetRoot(), "set-bkp-import"))
+	require.NotNil(t, findUINode(snap.GetRoot(), "set-bkp-clear"))
+
+	// 2. Typing URL + clicking Import Playlist fetches once, populates DB + queue, and clears input.
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "set-bkp-url",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		StringValue: "https://music.youtube.com/playlist?list=PLTEST",
+	})
+	require.NoError(t, err)
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-bkp-import",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.queueMgr.Snapshot().TotalBackupCount == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	require.Equal(t, 2, p.queueMgr.Snapshot().TotalBackupCount)
+	require.Equal(t, 1, res.fetches)
+
+	p.mu.RLock()
+	require.Empty(t, p.importPlaylistURL)
+	p.mu.RUnlock()
+
+	// 3. Two-step Clear Backup Playlist: first click arms confirmation, second click clears DB + queue.
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-bkp-clear",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, p.queueMgr.Snapshot().TotalBackupCount)
+	armedSnap, err := p.RenderView("player")
+	require.NoError(t, err)
+	clearBtn := findUINode(armedSnap.GetRoot(), "set-bkp-clear")
+	require.NotNil(t, clearBtn)
+	require.Contains(t, clearBtn.GetButton().GetLabel(), "Confirm")
+
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-bkp-clear",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, p.queueMgr.Snapshot().TotalBackupCount)
+	dbCount, err := p.playlistDB.CountActive()
+	require.NoError(t, err)
+	require.Zero(t, dbCount)
+}
