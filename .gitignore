@@ -1,5 +1,6 @@
 # Binaries
 bin/
+build/
 !internal/streamdeck/plugin/**/bin/
 !internal/streamdeck/plugin/**/bin/**
 dist/
