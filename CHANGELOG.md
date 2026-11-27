@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.0 — 2026-11-27
+
+### Added
+- **Unified Canvas & Style Designer Integration (`overlay.widgets.v1`)**:
+  - Migrated CrowdDJ's Now Playing OBS overlay to TownCrier's `overlay.widgets.v1` ABI (`TownCrier v0.2.0`) for native widget placement and styling inside TownCrier's Unified OBS Canvas (`/overlay`) and Visual Style Designer (`/overlay/designer`).
+
+### Changed
+- **Compressed Windows Setup Installer (`appinstaller@v0.2.0`) & Tooling**:
+  - Switched `CrowdDJ-Setup.exe` to build-time zstd-compressed embedded payloads via `appinstaller@v0.2.0` (reducing installer size from ~65.0 MB to ~39.7 MB).
+  - Migrated Windows executables to `go-winres` (icon, GUI DPI manifest, and version metadata) and added `.githooks/pre-commit` quality gates.
+
+---
+
 ## v0.1.0 — 2026-11-26
 
 ### Added
