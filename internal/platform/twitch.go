@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/gempir/go-twitch-irc/v4"
@@ -41,7 +42,12 @@ type TwitchClient struct {
 
 // NewTwitchClient creates a Twitch chat client with system keyring OAuth persistence.
 func NewTwitchClient(cfg *config.Config, proc *CommandProcessor, onAction func(result CommandResult)) *TwitchClient {
-	store := secrets.NewKeyringStore(secrets.ServiceName)
+	var store secrets.Store
+	if testing.Testing() {
+		store = secrets.NewMemoryStore()
+	} else {
+		store = secrets.NewKeyringStore(secrets.ServiceName)
+	}
 	oauthMgr := NewOAuthManager(cfg.Twitch.ClientID, store)
 	return &TwitchClient{
 		cfg:       cfg,

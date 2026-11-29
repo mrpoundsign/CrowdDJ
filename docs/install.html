@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="google-site-verification" content="RJ-0Jr9dzDzeXes7Bo1_Vgc5GKHw8R2ADLe-tBge_tU">
+  <title>Download &amp; Install — CrowdDJ Documentation</title>
+  <meta name="description" content="Download and install CrowdDJ on Windows, macOS, and Linux, register CrowdDJ with TownCrier, verify SHA-256 and SLSA provenance checksums, and build from source.">
+  <link rel="canonical" href="https://mrpoundsign.com/CrowdDJ/install.html">
+  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <div class="app-shell">
+    <header class="site-header">
+      <div class="header-inner">
+        <a href="index.html" class="brand-link">
+          <img src="icon.png" alt="" class="brand-icon" width="32" height="32">
+          <span>CrowdDJ</span>
+          <span class="brand-badge">Docs</span>
+        </a>
+        <nav class="header-actions" aria-label="Primary actions">
+          <a href="install.html" class="header-btn">Download &amp; Install</a>
+          <a href="https://github.com/mrpoundsign/CrowdDJ/releases/latest" class="header-btn header-btn-primary">Latest Release</a>
+          <a href="https://github.com/mrpoundsign/CrowdDJ" class="header-btn">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <div class="docs-layout">
+      <aside class="sidebar" aria-label="Documentation navigation">
+        <div class="sidebar-group">
+          <p class="sidebar-heading">Documentation</p>
+          <ul class="sidebar-nav">
+            <li><a href="index.html">Overview &amp; Features</a></li>
+            <li>
+              <a href="install.html" aria-current="page">Download &amp; Install</a>
+              <ul class="sidebar-subnav" aria-label="On this page">
+                <li><a href="#downloads">Release Downloads</a></li>
+                <li><a href="#windows">Windows</a></li>
+                <li><a href="#macos">macOS</a></li>
+                <li><a href="#linux">Linux</a></li>
+                <li><a href="#towncrier">TownCrier &amp; Stream Deck</a></li>
+                <li><a href="#verify">Verifying Downloads</a></li>
+                <li><a href="#source">Building from Source</a></li>
+              </ul>
+            </li>
+          </ul>
+        </div>
+
+        <div class="sidebar-group">
+          <p class="sidebar-heading">Ecosystem &amp; Source</p>
+          <ul class="sidebar-nav">
+            <li><a href="https://github.com/mrpoundsign/CrowdDJ/releases/latest">GitHub Releases</a></li>
+            <li><a href="https://github.com/mrpoundsign/CrowdDJ">Source Code (AGPL-3.0)</a></li>
+            <li><a href="https://mrpoundsign.com/">mrpoundsign.com</a></li>
+            <li><a href="https://mrpoundsign.com/TownCrier/">TownCrier</a></li>
+            <li><a href="https://mrpoundsign.com/PoundControl/">PoundControl</a></li>
+            <li><a href="https://mrpoundsign.com/Hearsay/">Hearsay</a></li>
+            <li><a href="https://mrpoundsign.com/SVGTuber/">SVGTuber</a></li>
+            <li><a href="https://mrpoundsign.com/InkAnim/">InkAnim</a></li>
+          </ul>
+        </div>
+      </aside>
+
+      <main id="main-content" class="doc-content">
+        <section class="hero">
+          <span class="hero-eyebrow">Getting Started</span>
+          <h1>Download &amp; Install CrowdDJ</h1>
+          <p class="hero-lead">
+            Grab the package for your operating system from the <a href="https://github.com/mrpoundsign/CrowdDJ/releases/latest">Latest GitHub Release</a>, or build directly from source.
+          </p>
+          <div class="hero-actions">
+            <a href="https://github.com/mrpoundsign/CrowdDJ/releases/latest" class="header-btn header-btn-primary">Open Latest Release on GitHub</a>
+            <a href="index.html" class="header-btn">Back to Feature Overview</a>
+          </div>
+        </section>
+
+        <section id="downloads" class="doc-section" tabindex="-1">
+          <h2>Release Downloads Overview</h2>
+          <p>
+            Every tagged release publishes prebuilt binaries for Windows, macOS, and Linux alongside consolidated SHA-256 checksums and SLSA Build Provenance attestations.
+          </p>
+
+          <div tabindex="0" role="region" aria-labelledby="tbl-downloads-caption" class="table-wrapper">
+            <table class="api-table table-downloads">
+              <caption id="tbl-downloads-caption">Official CrowdDJ release artifacts by platform</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Platform</th>
+                  <th scope="col">Recommended Download</th>
+                  <th scope="col">Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Windows (64-bit)</th>
+                  <td><code>CrowdDJ-v*-windows-amd64-setup.exe</code></td>
+                  <td>Guided zstd-compressed installer with Start Menu shortcuts, optional TownCrier &amp; Stream Deck registration, clean uninstall, and SHA-256 self-updates.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Windows (Portable)</th>
+                  <td><code>CrowdDJ-v*-windows-amd64.zip</code></td>
+                  <td>Self-contained zip archive containing <code>CrowdDJ.exe</code> and <code>plugin.json</code>.</td>
+                </tr>
+                <tr>
+                  <th scope="row">macOS (Apple Silicon)</th>
+                  <td><code>CrowdDJ-v*-darwin-arm64.tar.gz</code></td>
+                  <td>Extracts <code>CrowdDJ.app</code> bundle with <code>plugin.json</code> for macOS 12+.</td>
+                </tr>
+                <tr>
+                  <th scope="row">Linux (x86_64)</th>
+                  <td><code>CrowdDJ-v*-linux-amd64.tar.gz</code></td>
+                  <td>Standalone <code>crowddj</code> binary archive with <code>plugin.json</code> and icon assets.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="windows" class="doc-section" tabindex="-1">
+          <h2>Windows (64-bit)</h2>
+          <ul>
+            <li><strong>Guided Installer (Recommended):</strong> Download <code>CrowdDJ-v*-windows-amd64-setup.exe</code> and run it to install CrowdDJ with optional <strong>Elgato Stream Deck</strong> and <strong>Register in TownCrier</strong> components, clean uninstall support, and automatic SHA-256 self-updates.</li>
+            <li><strong>Portable Archive:</strong> Extract <code>CrowdDJ-v*-windows-amd64.zip</code> into any folder and launch <code>CrowdDJ.exe</code> directly.</li>
+          </ul>
+          <div class="callout">
+            <strong>SmartScreen first-launch note:</strong> Because open-source release binaries are not signed with a commercial EV certificate, Windows SmartScreen may show <em>&ldquo;Windows protected your PC&rdquo;</em>. Click <strong>More info &rarr; Run anyway</strong>, or verify your download using <a href="#verify">SHA-256 checksums / SLSA provenance</a> below.
+          </div>
+        </section>
+
+        <section id="macos" class="doc-section" tabindex="-1">
+          <h2>macOS (Apple Silicon)</h2>
+          <ol>
+            <li>Download <code>CrowdDJ-v*-darwin-arm64.tar.gz</code> from the <a href="https://github.com/mrpoundsign/CrowdDJ/releases/latest">Latest Release</a>.</li>
+            <li>Extract the archive and drag <code>CrowdDJ.app</code> into your <strong>Applications</strong> folder.</li>
+            <li>On first launch, if Gatekeeper warns about an unidentified developer, <strong>Control-click <code>CrowdDJ.app</code> &rarr; Open &rarr; Open</strong>, or approve it in <strong>System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway</strong>.</li>
+          </ol>
+        </section>
+
+        <section id="linux" class="doc-section" tabindex="-1">
+          <h2>Linux (x86_64)</h2>
+          <p>Download <code>CrowdDJ-v*-linux-amd64.tar.gz</code> and extract it:</p>
+          <figure class="code-figure">
+            <figcaption>Extract and launch CrowdDJ on Linux</figcaption>
+            <div class="copyable">
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="code-linux-install" aria-label="Copy Linux install commands">
+                  <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+              <pre tabindex="0"><code id="code-linux-install">mkdir -p crowddj &amp;&amp; tar -xzf CrowdDJ-v*-linux-amd64.tar.gz -C crowddj
+cd crowddj
+./crowddj</code></pre>
+            </div>
+          </figure>
+        </section>
+
+        <section id="towncrier" class="doc-section" tabindex="-1">
+          <h2>TownCrier &amp; Elgato Stream Deck Integration</h2>
+          <ol>
+            <li>Open CrowdDJ&rsquo;s <strong>OBS &amp; Stream Deck</strong> tab (or select the integration components during <code>CrowdDJ-Setup.exe</code> installation).</li>
+            <li>Click <strong>Install Elgato Stream Deck Plugin</strong> to install the Stream Deck bundle and enable CrowdDJ&rsquo;s local control server (<code>127.0.0.1:8766</code>).</li>
+            <li>Click <strong>Register in TownCrier</strong> to write a drop-in <code>.link.json</code> pointing TownCrier to your CrowdDJ folder, then open <strong>TownCrier &rarr; Settings &rarr; Plugins</strong> and approve CrowdDJ&rsquo;s SHA-256 hash once so TownCrier auto-launches CrowdDJ with native UI, TTS ducking, and unified OBS widget overlays.</li>
+          </ol>
+        </section>
+
+        <section id="verify" class="doc-section" tabindex="-1">
+          <h2>Verifying Downloads (SHA-256 &amp; SLSA Provenance)</h2>
+          <p>
+            Every release includes <code>checksums.txt</code>, <code>SHA256SUMS.txt</code>, and keyless GitHub Actions OIDC <strong>SLSA Build Provenance</strong> attestations:
+          </p>
+          <figure class="code-figure">
+            <figcaption>Verify release integrity with sha256sum or GitHub CLI</figcaption>
+            <div class="copyable">
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="code-verify" aria-label="Copy verification commands">
+                  <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+              <pre tabindex="0"><code id="code-verify"># Verify SHA-256 digest
+sha256sum -c checksums.txt --ignore-missing
+
+# Or verify SLSA Build Provenance attestation
+gh attestation verify &lt;downloaded-file&gt; --repo mrpoundsign/CrowdDJ</code></pre>
+            </div>
+          </figure>
+        </section>
+
+        <section id="source" class="doc-section" tabindex="-1">
+          <h2>Building from Source</h2>
+          <p>
+            CrowdDJ requires <strong>Go 1.27+</strong> and CGo dependencies (on Windows, build via WSL using MinGW-w64 so <code>-H windowsgui</code> and icon resources via <code>go-winres</code> are included):
+          </p>
+          <figure class="code-figure">
+            <figcaption>WSL / Linux / macOS build &amp; test targets (or .\build.ps1 from Windows PowerShell)</figcaption>
+            <div class="copyable">
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="code-build-sh" aria-label="Copy build.sh commands">
+                  <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+              <pre tabindex="0"><code id="code-build-sh">./build.sh win           # Cross-compile Windows GUI -&gt; build/bin/crowddj.exe
+./build.sh installer     # Build CrowdDJ-Setup.exe -&gt; build/bin/ &amp; dist/
+./build.sh linux         # Build native Linux GUI -&gt; build/bin/crowddj
+./build.sh mac           # Build native macOS GUI -&gt; build/bin/crowddj
+./build.sh test          # Run unit tests with race detector
+./build.sh screenshots   # Generate isolated headless UI docshots -&gt; docs/screenshots/
+./build.sh lint          # Run go fix -diff &amp; golangci-lint-v2</code></pre>
+            </div>
+          </figure>
+        </section>
+      </main>
+    </div>
+
+    <footer class="site-footer">
+      <p>
+        CrowdDJ &mdash; Open-source livestream song-request &amp; YouTube Music DJ app under AGPL-3.0.
+        <a href="https://github.com/mrpoundsign/CrowdDJ">GitHub</a> &middot;
+        <a href="index.html">Documentation</a> &middot;
+        <a href="https://mrpoundsign.com/">mrpoundsign.com</a>
+      </p>
+    </footer>
+  </div>
+</body>
+</html>

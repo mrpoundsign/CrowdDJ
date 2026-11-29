@@ -11,6 +11,7 @@ set -euo pipefail
 #   ./build.sh package-mac   # Package macOS .app archive into dist/
 #   ./build.sh package       # Build Windows installer + portable zip + checksums into dist/
 #   ./build.sh test          # Run unit tests with race detector
+#   ./build.sh screenshots   # Generate isolated headless documentation screenshots -> docs/screenshots/
 #   ./build.sh lint          # Run go fix -diff & golangci-lint-v2
 #   ./build.sh clean         # Clean build & dist outputs
 
@@ -63,6 +64,13 @@ run_test() {
     echo "==> Running unit tests (with race detector)..."
     CGO_ENABLED=1 go test -race -count=1 ./...
     echo "✓ All tests passed!"
+}
+
+run_screenshots() {
+    echo "==> Generating isolated headless documentation screenshots..."
+    mkdir -p "$ROOT_DIR/docs/screenshots"
+    CGO_ENABLED=1 go test -tags docshots -count=1 -run '^TestGenerateDocShots$' ./internal/ui
+    echo "✓ Documentation screenshots generated in $ROOT_DIR/docs/screenshots"
 }
 
 generate_winres_syso() {
@@ -363,6 +371,9 @@ case "$TARGET" in
     test)
         run_test
         ;;
+    screenshots)
+        run_screenshots
+        ;;
     lint)
         run_lint
         ;;
@@ -373,7 +384,7 @@ case "$TARGET" in
         echo "✓ Clean complete."
         ;;
     *)
-        echo "Unknown target: $TARGET (use: win, installer, linux, package-linux, mac, package-mac, package, all, test, lint, clean)"
+        echo "Unknown target: $TARGET (use: win, installer, linux, package-linux, mac, package-mac, package, all, test, screenshots, lint, clean)"
         exit 1
         ;;
 esac

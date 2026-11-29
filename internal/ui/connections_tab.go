@@ -215,9 +215,11 @@ func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	v.syncYouTubeAuthState()
 
 	ytControls := container.NewHBox(v.ytSignInBtn, v.ytRefreshBtn, v.ytSignOutBtn)
+	ytDesc := widget.NewLabelWithStyle("Sign in to unlock 256 kbps Premium streams, age-restricted tracks, and private or personalized YouTube Music playlists (e.g. My Supermix, Liked Music) while keeping cookies fresh via hidden background refresh.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+	ytDesc.Wrapping = fyne.TextWrapWord
 	ytBox := container.NewVBox(
 		v.ytStatusLbl,
-		widget.NewLabelWithStyle("Sign in to unlock 256 kbps Premium streams, age-restricted tracks, and private or personalized YouTube Music playlists (e.g. My Supermix, Liked Music) while keeping cookies fresh via hidden background refresh.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}),
+		ytDesc,
 		ytControls,
 	)
 	ytCard := widget.NewCard("YouTube Music (Premium)", "Optional account login for higher-bitrate streams, private playlists & age-restricted tracks", ytBox)
