@@ -3,7 +3,6 @@ name: CI Quality Gate
 on:
   push:
     branches:
-      - master
       - main
       - dev
     paths:
@@ -16,7 +15,6 @@ on:
       - '.github/workflows/release.yml'
   pull_request:
     branches:
-      - master
       - main
       - dev
     paths:
