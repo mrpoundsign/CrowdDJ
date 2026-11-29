@@ -14,6 +14,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -321,6 +322,7 @@ func (mw *MainWindow) buildUI() {
 		scrubRow,
 		container.NewBorder(nil, nil, leftMeta, volBox, container.NewCenter(transportControls)),
 	)
+	transportPanel := container.NewStack(canvas.NewRectangle(theme.Color(theme.ColorNameBackground)), transportBar)
 
 	// 3. Tab Views
 	mw.playerView = NewPlayerTabView(mw.Window, mw.cfg, mw.queueMgr, mw.player, mw.resolver, func() {
@@ -374,7 +376,7 @@ func (mw *MainWindow) buildUI() {
 		container.NewTabItemWithIcon("OBS & Stream Deck", theme.VisibilityIcon(), mw.overlaysView.Build()),
 	)
 
-	rootContent := container.NewBorder(headerBar, transportBar, nil, nil, mw.mainTabs)
+	rootContent := container.NewBorder(headerBar, transportPanel, nil, nil, mw.mainTabs)
 	tooltipLayer := RegisterTooltipLayer(mw.Window.Canvas())
 	mw.Window.SetContent(container.NewStack(rootContent, tooltipLayer))
 }

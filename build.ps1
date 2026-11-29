@@ -6,6 +6,7 @@
 .EXAMPLE
     .\build.ps1
     .\build.ps1 test
+    .\build.ps1 screenshots
     .\build.ps1 clean
 #>
 param(

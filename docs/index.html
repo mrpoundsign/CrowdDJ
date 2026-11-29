@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="google-site-verification" content="RJ-0Jr9dzDzeXes7Bo1_Vgc5GKHw8R2ADLe-tBge_tU">
+  <title>CrowdDJ — Livestream Song Requests, YouTube Music DJ &amp; TownCrier Plugin</title>
+  <meta name="description" content="Open-source livestream song-request and YouTube Music DJ desktop app for Windows, macOS, and Linux with zero-auth Twitch chat requests, SQLite backup playlists, OBS Now Playing overlays, Elgato Stream Deck, and TownCrier native plugin integration.">
+  <link rel="canonical" href="https://mrpoundsign.com/CrowdDJ/">
+  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <div class="app-shell">
+    <header class="site-header">
+      <div class="header-inner">
+        <a href="index.html" class="brand-link">
+          <img src="icon.png" alt="" class="brand-icon" width="32" height="32">
+          <span>CrowdDJ</span>
+          <span class="brand-badge">Docs</span>
+        </a>
+        <nav class="header-actions" aria-label="Primary actions">
+          <a href="install.html" class="header-btn">Download &amp; Install</a>
+          <a href="https://github.com/mrpoundsign/CrowdDJ/releases/latest" class="header-btn header-btn-primary">Latest Release</a>
+          <a href="https://github.com/mrpoundsign/CrowdDJ" class="header-btn">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <div class="docs-layout">
+      <aside class="sidebar" aria-label="Documentation navigation">
+        <div class="sidebar-group">
+          <p class="sidebar-heading">Documentation</p>
+          <ul class="sidebar-nav">
+            <li>
+              <a href="index.html" aria-current="page">Overview &amp; Features</a>
+              <ul class="sidebar-subnav" aria-label="On this page">
+                <li><a href="#player">Queue &amp; Backup Playlists</a></li>
+                <li><a href="#connections">Twitch, YouTube Music &amp; Audio</a></li>
+                <li><a href="#integrations">TownCrier, OBS &amp; Stream Deck</a></li>
+                <li><a href="#settings">Queue Controls &amp; Commands</a></li>
+                <li><a href="#simulator">Offline Chat Simulator</a></li>
+                <li><a href="#security">Local-First &amp; Licensing</a></li>
+              </ul>
+            </li>
+            <li><a href="install.html">Download &amp; Install</a></li>
+          </ul>
+        </div>
+
+        <div class="sidebar-group">
+          <p class="sidebar-heading">Ecosystem &amp; Source</p>
+          <ul class="sidebar-nav">
+            <li><a href="https://github.com/mrpoundsign/CrowdDJ/releases/latest">GitHub Releases</a></li>
+            <li><a href="https://github.com/mrpoundsign/CrowdDJ">Source Code (AGPL-3.0)</a></li>
+            <li><a href="https://mrpoundsign.com/">mrpoundsign.com</a></li>
+            <li><a href="https://mrpoundsign.com/TownCrier/">TownCrier</a></li>
+            <li><a href="https://mrpoundsign.com/PoundControl/">PoundControl</a></li>
+            <li><a href="https://mrpoundsign.com/Hearsay/">Hearsay</a></li>
+            <li><a href="https://mrpoundsign.com/SVGTuber/">SVGTuber</a></li>
+            <li><a href="https://mrpoundsign.com/InkAnim/">InkAnim</a></li>
+          </ul>
+        </div>
+      </aside>
+
+      <main id="main-content" class="doc-content">
+        <section class="hero">
+          <span class="hero-eyebrow">Livestream Song Request &amp; YouTube Music DJ Studio</span>
+          <h1>CrowdDJ</h1>
+          <p class="hero-lead">
+            Open-source desktop song-request player for <strong>Windows</strong>, <strong>macOS</strong>, and <strong>Linux</strong>. Accept Twitch chat requests with zero external bot setup, play YouTube &amp; YouTube Music backup playlists from a local SQLite library, render live <strong>OBS Now Playing</strong> overlays, and run standalone or headlessly inside <strong>TownCrier</strong> with automatic TTS ducking.
+          </p>
+          <div class="hero-actions">
+            <a href="install.html" class="header-btn header-btn-primary">Download &amp; Install</a>
+            <a href="#integrations" class="header-btn">TownCrier &amp; OBS Setup</a>
+            <a href="https://github.com/mrpoundsign/CrowdDJ" class="header-btn">View on GitHub</a>
+          </div>
+        </section>
+
+        <section id="player" class="doc-section" tabindex="-1">
+          <h2>Queue, Backup Playlists &amp; Song Requests</h2>
+          <p>
+            CrowdDJ keeps music playing through every phase of your stream: viewer requests jump ahead of your curated backup playlist, optional moderator approval holds new requests for review, and failed tracks are automatically quarantined for one-click recovery.
+          </p>
+          <figure class="media-card">
+            <img src="screenshots/player-queue.png" alt="CrowdDJ Player Queue view showing Pending Approval request, Up Next queue with album art and viewer credits, Unplayable warning bar, Backup Playlist filter, and Now Playing transport controls" width="1280" height="980" fetchpriority="high">
+            <figcaption>Player &rarr; Queue: approval queue, priority viewer requests, type-ahead backup playlist search, and live transport bar.</figcaption>
+          </figure>
+          <div class="card-grid">
+            <article class="card">
+              <h3>SQLite Backup Library &amp; Attribution</h3>
+              <p>Import YouTube or YouTube Music playlists once into a local SQLite database with URL deduplication and <code>@discoverer</code> viewer credit preserved in history and chat replies.</p>
+              <div class="card-badges">
+                <span class="pill">One-Time Import</span>
+                <span class="pill">Type-Ahead Search</span>
+              </div>
+            </article>
+            <article class="card">
+              <h3>History &amp; Unplayable Recovery</h3>
+              <p>Re-queue or save tracks from Played History into your backup playlist, and review region-blocked or deleted videos in the Unplayable tab with <strong>Re-queue All</strong> or <strong>Block</strong>.</p>
+              <div class="card-badges">
+                <span class="pill">Auto-Quarantine</span>
+                <span class="pill">Copy Plaintext List</span>
+              </div>
+            </article>
+          </div>
+          <div class="media-grid">
+            <figure class="media-card">
+              <img src="screenshots/player-history.png" alt="CrowdDJ Player History tab showing previously played songs with requester and discoverer attribution, Save to Backup, and Re-queue buttons" width="1280" height="860" loading="lazy">
+              <figcaption>Player &rarr; History: replay past requests or promote viewer discoveries into your backup library.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/player-unplayable.png" alt="CrowdDJ Player Unplayable tab listing failed tracks with failure reasons and Re-queue All, Copy List, Block, and Remove buttons" width="1280" height="860" loading="lazy">
+              <figcaption>Player &rarr; Unplayable: inspect region or availability failures and re-queue, copy, or block them.</figcaption>
+            </figure>
+          </div>
+        </section>
+
+        <section id="connections" class="doc-section" tabindex="-1">
+          <h2>Twitch, YouTube Music Premium &amp; Audio Routing</h2>
+          <p>
+            Connect to Twitch chat in seconds or link full OAuth and YouTube Music Premium credentials — all stored securely in your operating system keyring.
+          </p>
+          <ul>
+            <li><strong>Zero-Auth Quick Connect or Device Code OAuth:</strong> Read <code>!sr</code> requests immediately over anonymous Twitch IRC by entering your channel name, or authorize via Twitch Device Code Flow to enable automated chat replies and Channel Points custom reward redemptions.</li>
+            <li><strong>YouTube Music (Premium) Session:</strong> Sign in through the embedded WebView2 session (Windows) to stream higher-bitrate audio, resolve age-restricted tracks, and import private or personalized YouTube Music playlists (such as <em>My Supermix</em> or <em>Liked Music</em>).</li>
+            <li><strong>Dedicated Audio Output Routing:</strong> Route CrowdDJ playback directly to a virtual audio cable, mixer channel, or headphones independently of your Windows default device so OBS captures music on its own track.</li>
+          </ul>
+          <figure class="media-card">
+            <img src="screenshots/connections.png" alt="CrowdDJ Connections tab showing Sound Output Device selector, signed-in YouTube Music Premium status, and connected Twitch Integration with OS keyring OAuth" width="1280" height="1180" loading="lazy">
+            <figcaption>Connections: independent sound device routing, YouTube Music Premium session, and Twitch OAuth.</figcaption>
+          </figure>
+        </section>
+
+        <section id="integrations" class="doc-section" tabindex="-1">
+          <h2>TownCrier Native Plugin, OBS Overlay &amp; Stream Deck</h2>
+          <p>
+            CrowdDJ works both as a standalone desktop app and as a headless <strong>TownCrier Native Subprocess Plugin</strong> (<code>--towncrier-plugin</code>), uniting audio, chat, overlays, and hardware decks.
+          </p>
+          <div class="card-grid">
+            <article class="card">
+              <h3>TownCrier Native Plugin</h3>
+              <p>Register CrowdDJ with one click via drop-in <code>.link.json</code> to get automatic TTS audio ducking, unified chat/redemptions, and <code>overlay.widgets.v1</code> placement inside TownCrier's Unified OBS Canvas and Style Designer.</p>
+            </article>
+            <article class="card">
+              <h3>OBS &ldquo;Now Playing&rdquo; Overlay</h3>
+              <p>Serve a customizable Browser Source at <code>/overlay/nowplaying</code> plus a browser-based Live Style Designer (<code>/overlay/designer</code>) with live accent colors, scale, opacity, position, and progress bar toggles.</p>
+            </article>
+            <article class="card">
+              <h3>Elgato Stream Deck &amp; PoundControl</h3>
+              <p>Install the bundled Stream Deck plugin in one click or control CrowdDJ through PoundControl + TownCrier with borderless 144&times;144 Obsidian Slate SVG action tiles and rotary volume dials.</p>
+            </article>
+          </div>
+          <figure class="media-card">
+            <img src="screenshots/overlays-integrations.png" alt="CrowdDJ OBS and Stream Deck tab showing Local Control Server listening on port 8766, installed Elgato Stream Deck plugin, linked TownCrier Integration, and OBS Now Playing Browser Overlay controls" width="1280" height="1260" loading="lazy">
+            <figcaption>OBS &amp; Stream Deck: Local Control API, Elgato Stream Deck installer, TownCrier link, and OBS overlay styling.</figcaption>
+          </figure>
+        </section>
+
+        <section id="settings" class="doc-section" tabindex="-1">
+          <h2>Queue Controls, Content Filters &amp; Chat Commands</h2>
+          <p>
+            Fine-tune request eligibility, queue caps, duration limits, skip voting thresholds, YouTube Music-category filtering, minimum view/rating filters, video blacklists, and banned tags from the Settings tab.
+          </p>
+          <figure class="media-card">
+            <img src="screenshots/settings.png" alt="CrowdDJ Settings tab showing Requests mode, Queue and limits form, and Backup playlist controls" width="1280" height="960" loading="lazy">
+            <figcaption>Settings: request modes, per-user limits, duration caps, backup playlist imports, and content filters.</figcaption>
+          </figure>
+
+          <div tabindex="0" role="region" aria-labelledby="tbl-commands-caption" class="table-wrapper">
+            <table class="api-table table-commands">
+              <caption id="tbl-commands-caption">Supported Twitch chat commands</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Command</th>
+                  <th scope="col">Role / Scope</th>
+                  <th scope="col">Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row"><code>!sr &lt;query or URL&gt;</code> / <code>!songrequest</code></th>
+                  <td><span class="status-badge status-optional">Configurable</span></td>
+                  <td>Resolves a YouTube / YouTube Music URL or search query, enforces filters and per-user limits, and queues or holds the track for approval.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!song</code> / <code>!currentsong</code></th>
+                  <td><span class="status-badge status-optional">Everyone</span></td>
+                  <td>Replies with the currently playing track title, artist, requester or <code>@discoverer</code>, and duration.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!next</code> / <code>!nextsong</code></th>
+                  <td><span class="status-badge status-optional">Everyone</span></td>
+                  <td>Shows the next track scheduled from the active request queue or backup playlist.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!songqueue</code> / <code>!queue</code></th>
+                  <td><span class="status-badge status-optional">Everyone</span></td>
+                  <td>Summarizes the current viewer request count and the next three queued tracks.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!when</code></th>
+                  <td><span class="status-badge status-optional">Everyone</span></td>
+                  <td>Reports the caller's queue position and estimated wait time before their next song plays.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!wrongsong</code></th>
+                  <td><span class="status-badge status-optional">Everyone</span></td>
+                  <td>Removes the caller's most recently requested song from the queue.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!voteskip</code> / <code>!skipsong</code></th>
+                  <td><span class="status-badge status-optional">Everyone</span></td>
+                  <td>Casts a vote to skip the current track when skip voting is enabled.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!skip</code> / <code>!pause</code> / <code>!play</code> / <code>!resume</code></th>
+                  <td><span class="status-badge status-required">Moderator+</span></td>
+                  <td>Immediately skips, pauses, or resumes playback from stream chat.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!volume [0-100]</code></th>
+                  <td><span class="status-badge status-optional">Everyone / Mod+</span></td>
+                  <td>Reports current volume for viewers; moderators and broadcasters can pass <code>0&ndash;100</code> to update playback volume.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>!removesong</code> / <code>!srclear</code></th>
+                  <td><span class="status-badge status-required">Moderator+</span></td>
+                  <td>Removes a specific request by position (<code>#1</code>), <code>@user</code>, or ID, or clears all pending requests.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="simulator" class="doc-section" tabindex="-1">
+          <h2>Offline Chat Simulator</h2>
+          <p>
+            Test command parsing, user role permissions, duration caps, approval queues, and skip voting offline before going live using the built-in <strong>Chat Simulator</strong> tab.
+          </p>
+          <figure class="media-card">
+            <img src="screenshots/simulator.png" alt="CrowdDJ Chat Simulator tab showing role selector, quick command buttons, and live bot replies for !sr, !song, !next, and !voteskip" width="1280" height="860" loading="lazy">
+            <figcaption>Chat Simulator: preview viewer and moderator commands offline with live bot responses.</figcaption>
+          </figure>
+        </section>
+
+        <section id="security" class="doc-section" tabindex="-1">
+          <h2>Local-First Design, Keyring &amp; Licensing</h2>
+          <ul>
+            <li><strong>Zero Cloud Middleware:</strong> Your queue, SQLite backup playlist, content filters, and OBS overlay server run directly on your PC.</li>
+            <li><strong>OS Keyring Secret Storage:</strong> Twitch OAuth tokens and YouTube Music session cookies are stored in your system credential manager via <code>internal/secrets</code> rather than plaintext config files.</li>
+            <li><strong>SHA-256 Self-Updater &amp; SLSA Provenance:</strong> Release artifacts ship with consolidated <code>checksums.txt</code> / <code>SHA256SUMS.txt</code> and GitHub Actions OIDC SLSA Build Provenance attestations, and CrowdDJ verifies SHA-256 digests before applying in-app updates.</li>
+            <li><strong>AGPL-3.0 Open Source:</strong> Licensed under the <a href="https://github.com/mrpoundsign/CrowdDJ/blob/master/LICENSE">GNU Affero General Public License v3.0 (AGPL-3.0)</a>.</li>
+          </ul>
+        </section>
+      </main>
+    </div>
+
+    <footer class="site-footer">
+      <p>
+        CrowdDJ &mdash; Open-source livestream song-request &amp; YouTube Music DJ app under AGPL-3.0.
+        <a href="https://github.com/mrpoundsign/CrowdDJ">GitHub</a> &middot;
+        <a href="install.html">Download &amp; Install</a> &middot;
+        <a href="https://mrpoundsign.com/">mrpoundsign.com</a>
+      </p>
+    </footer>
+  </div>
+</body>
+</html>
