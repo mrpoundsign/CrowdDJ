@@ -126,6 +126,10 @@ build_win() {
     rm -f "$BIN_OUTPUT.old" "$core_syso" 2>/dev/null || true
     trap - RETURN
 
+    if [ -f "$ROOT_DIR/plugin.json" ]; then
+        cp -f "$ROOT_DIR/plugin.json" "$BIN_DIR/plugin.json"
+    fi
+
     if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
         echo "==> Verifying crowddj.exe DLL Dependencies..."
         x86_64-w64-mingw32-objdump -p "$BIN_OUTPUT" | grep "DLL Name"

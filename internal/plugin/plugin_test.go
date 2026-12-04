@@ -533,3 +533,79 @@ func TestCrowdDJPluginNoStartupFetchAndOneTimeImport(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, dbCount)
 }
+
+func TestCrowdDJPluginMicActivityDucking(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.Volume = 0.8
+	p := NewCrowdDJPlugin(cfg, nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	man := p.Manifest()
+	require.Contains(t, man.GetSubscribedEvents(), "mic_activity")
+	schemaKeys := make(map[string]*pluginv1.SettingField, len(man.GetGlobalSettingsSchema()))
+	for _, f := range man.GetGlobalSettingsSchema() {
+		schemaKeys[f.GetKey()] = f
+	}
+	require.Contains(t, schemaKeys, "enable_mic_ducking")
+	require.Contains(t, schemaKeys, "mic_duck_percent")
+
+	// Mic activity ducks volume to default 25% (0.2) and restores to 0.8.
+	require.InDelta(t, 0.8, float64(p.player.Volume()), 0.01)
+	require.NoError(t, p.OnMicActivity(&pluginv1.MicActivityEvent{Active: true, LevelDb: -20}))
+	require.InDelta(t, 0.2, float64(p.player.Volume()), 0.01)
+	require.NoError(t, p.OnMicActivity(&pluginv1.MicActivityEvent{Active: false, LevelDb: -50}))
+	require.InDelta(t, 0.8, float64(p.player.Volume()), 0.01)
+
+	// Simultaneous TTS (20%) + Mic (40%) takes the lower target (20%), then 40% when TTS ends, then 100%.
+	gs := pluginsdk.SetSettingBool(nil, "enable_tts_ducking", true)
+	gs = pluginsdk.SetSettingNumber(gs, "duck_percent", 20)
+	gs = pluginsdk.SetSettingBool(gs, "enable_mic_ducking", true)
+	gs = pluginsdk.SetSettingNumber(gs, "mic_duck_percent", 40)
+	require.NoError(t, p.OnGlobalSettings(gs))
+
+	require.NoError(t, p.OnTTSLifecycle(&pluginv1.TTSSpeechLifecycleEvent{Id: "utt-1", Finished: false}))
+	require.InDelta(t, 0.16, float64(p.player.Volume()), 0.01)
+
+	require.NoError(t, p.OnMicActivity(&pluginv1.MicActivityEvent{Active: true, LevelDb: -18}))
+	require.InDelta(t, 0.16, float64(p.player.Volume()), 0.01)
+
+	require.NoError(t, p.OnTTSLifecycle(&pluginv1.TTSSpeechLifecycleEvent{Id: "utt-1", Finished: true}))
+	require.InDelta(t, 0.32, float64(p.player.Volume()), 0.01)
+
+	// Disabling enable_mic_ducking via OnGlobalSettings immediately restores volume while mic is still active.
+	gsDisabled := pluginsdk.SetSettingBool(gs, "enable_mic_ducking", false)
+	require.NoError(t, p.OnGlobalSettings(gsDisabled))
+	require.InDelta(t, 0.8, float64(p.player.Volume()), 0.01)
+
+	// Re-enabling and adjusting mic duck percent via UI events updates volume and returns label patch.
+	_, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:    "player",
+		NodeId:    "set-mic-duck-on",
+		Kind:      pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		BoolValue: true,
+	})
+	require.NoError(t, err)
+	require.InDelta(t, 0.32, float64(p.player.Volume()), 0.01)
+
+	patch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "set-mic-duck-slider",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		NumberValue: 50,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, patch)
+	require.InDelta(t, 0.4, float64(p.player.Volume()), 0.01)
+
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:    "player",
+		NodeId:    "set-mic-duck-on",
+		Kind:      pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		BoolValue: false,
+	})
+	require.NoError(t, err)
+	require.InDelta(t, 0.8, float64(p.player.Volume()), 0.01)
+}
