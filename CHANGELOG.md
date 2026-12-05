@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## v0.3.0 — 2026-12-05
 
 ### Added
 - **TownCrier Microphone-Activity Music Ducking (`internal/plugin`)**:
@@ -10,6 +10,12 @@
 ### Fixed
 - **In-Tab Ducking Settings Persistence (`internal/plugin/ui_adapter.go`)**:
   - Persisted ducking toggle and percentage slider changes made inside CrowdDJ's embedded TownCrier **Settings** tab back to TownCrier's plugin global settings store.
+
+### Changed
+- **Curated TownCrier Plugin Installer Support**:
+  - Synced `plugin.json` version with the release version (required by TownCrier's curated installer manifest check).
+  - macOS archives now also stage the raw `crowddj` binary beside `plugin.json` at the tar root so curated installs resolve the `darwin/*` binary.
+  - Bumped `FyneApp.toml` to `0.3.0` (Build 4).
 
 ---
 
