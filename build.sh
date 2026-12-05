@@ -126,6 +126,10 @@ build_win() {
     rm -f "$BIN_OUTPUT.old" "$core_syso" 2>/dev/null || true
     trap - RETURN
 
+    if [ -f "$ROOT_DIR/plugin.json" ]; then
+        cp -f "$ROOT_DIR/plugin.json" "$BIN_DIR/plugin.json"
+    fi
+
     if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
         echo "==> Verifying crowddj.exe DLL Dependencies..."
         x86_64-w64-mingw32-objdump -p "$BIN_OUTPUT" | grep "DLL Name"
@@ -314,6 +318,9 @@ EOF
     [ -f "$ROOT_DIR/plugin.json" ] && cp "$ROOT_DIR/plugin.json" "$staging/"
     [ -f "$ROOT_DIR/LICENSE" ] && cp "$ROOT_DIR/LICENSE" "$staging/"
     [ -f "$ROOT_DIR/FyneApp.toml" ] && cp "$ROOT_DIR/FyneApp.toml" "$staging/"
+    # Curated installers resolve the darwin binary beside plugin.json at the tar root.
+    cp -f "$MAC_BIN" "$staging/crowddj"
+    chmod +x "$staging/crowddj"
     (cd "$staging" && tar -czf "$tar_file" .)
     rm -rf "$staging"
     echo "✓ Successfully packaged $tar_file"

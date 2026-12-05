@@ -80,6 +80,8 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 	muted := p.muted
 	duckOn := p.duckEnabled
 	duckPct := p.duckPercent
+	micDuckOn := p.micDuckEnabled
+	micDuckPct := p.micDuckPercent
 	p.ttsMu.Unlock()
 
 	snap := p.queueMgr.Snapshot()
@@ -278,10 +280,15 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 			ui.Checkbox("set-cut-in", "Viewer Requests Cut In Ahead of Backup", p.cfg.RequestsCutIn),
 			ui.Checkbox("set-shuffle", "Shuffle Backup Playlist", p.cfg.ShuffleBackup),
 		)),
-		ui.Card("set-card-duck", "TownCrier TTS Audio Ducking", "Automatically lower music when TownCrier speaks chat.", ui.VBox("set-duck-box",
+		ui.Card("set-card-duck", "TownCrier Audio Ducking", "Automatically lower music when TownCrier speaks chat or detects microphone activity.", ui.VBox("set-duck-box",
 			ui.Checkbox("set-duck-on", "Duck Music During TTS", duckOn),
-			ui.Text("set-duck-lbl", fmt.Sprintf("Ducked Music Volume: %.0f%%", duckPct)),
+			ui.Text("set-duck-lbl", fmt.Sprintf("TTS Ducked Volume: %.0f%%", duckPct)),
 			ui.Slider("set-duck-slider", 0, 100, 5, duckPct),
+			ui.Separator("set-duck-sep"),
+			ui.Checkbox("set-mic-duck-on", "Duck Music During Mic Activity", micDuckOn),
+			ui.Text("set-mic-duck-lbl", fmt.Sprintf("Mic Ducked Volume: %.0f%%", micDuckPct)),
+			ui.Slider("set-mic-duck-slider", 0, 100, 5, micDuckPct),
+			ui.Text("set-mic-duck-hint", "Mic device, voice threshold, and release delay are configured in TownCrier → Settings → Audio & Devices → Input.", ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
 		)),
 		ui.Card("set-card-backup", "Backup Playlist", "One-time import from YouTube or YouTube Music into your local backlog (URLs are not saved or re-synced).", ui.VBox("set-bkp-box",
 			ui.Border("set-bkp-row", nil, nil, nil,
@@ -653,14 +660,32 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		p.duckEnabled = ev.GetBoolValue()
 		p.ttsMu.Unlock()
 		p.applyEffectiveVolumeImmediate()
+		p.persistDuckingSettingsAsync()
 
 	case "set-duck-slider":
-		pct := ev.GetNumberValue()
+		pct := min(max(ev.GetNumberValue(), 0), 100)
 		p.ttsMu.Lock()
 		p.duckPercent = pct
 		p.ttsMu.Unlock()
 		p.applyEffectiveVolumeImmediate()
-		return p.pushOrReturnPatch(ui.SetText("set-duck-lbl", fmt.Sprintf("Ducked Music Volume: %.0f%%", pct))), nil
+		p.persistDuckingSettingsAsync()
+		return p.pushOrReturnPatch(ui.SetText("set-duck-lbl", fmt.Sprintf("TTS Ducked Volume: %.0f%%", pct))), nil
+
+	case "set-mic-duck-on":
+		p.ttsMu.Lock()
+		p.micDuckEnabled = ev.GetBoolValue()
+		p.ttsMu.Unlock()
+		p.applyEffectiveVolumeImmediate()
+		p.persistDuckingSettingsAsync()
+
+	case "set-mic-duck-slider":
+		pct := min(max(ev.GetNumberValue(), 0), 100)
+		p.ttsMu.Lock()
+		p.micDuckPercent = pct
+		p.ttsMu.Unlock()
+		p.applyEffectiveVolumeImmediate()
+		p.persistDuckingSettingsAsync()
+		return p.pushOrReturnPatch(ui.SetText("set-mic-duck-lbl", fmt.Sprintf("Mic Ducked Volume: %.0f%%", pct))), nil
 
 	case "set-bkp-url":
 		p.mu.Lock()

@@ -70,15 +70,19 @@ type CrowdDJPlugin struct {
 	visualMu      sync.Mutex
 	lastVisualSig map[string]string
 
-	// TTS audio ducking
-	ttsMu       sync.Mutex
-	activeTTS   map[string]struct{}
-	duckEnabled bool
-	duckPercent float64 // 0..100 (% of userVolume while TTS is speaking)
-	userVolume  float32
-	muted       bool
-	lastUnmuted float32
-	rampGen     atomic.Uint64
+	// TTS & Mic audio ducking
+	ttsMu          sync.Mutex
+	saveDuckMu     sync.Mutex
+	activeTTS      map[string]struct{}
+	duckEnabled    bool
+	duckPercent    float64 // 0..100 (% of userVolume while TTS is speaking)
+	micActive      bool
+	micDuckEnabled bool
+	micDuckPercent float64 // 0..100 (% of userVolume while mic activity is detected)
+	userVolume     float32
+	muted          bool
+	lastUnmuted    float32
+	rampGen        atomic.Uint64
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -116,12 +120,14 @@ func NewCrowdDJPlugin(cfg *config.Config, yt ytauth.SessionProvider, res media.R
 		viewMode:    "queue",
 		activeTab:   "tab-player",
 		revision:    1,
-		activeTTS:   make(map[string]struct{}),
-		duckEnabled: true,
-		duckPercent: 25,
-		userVolume:  userVol,
-		muted:       userVol == 0,
-		lastUnmuted: lastUnmuted,
+		activeTTS:      make(map[string]struct{}),
+		duckEnabled:    true,
+		duckPercent:    25,
+		micDuckEnabled: true,
+		micDuckPercent: 25,
+		userVolume:     userVol,
+		muted:          userVol == 0,
+		lastUnmuted:    lastUnmuted,
 		stopCh:      make(chan struct{}),
 	}
 }
@@ -153,10 +159,10 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 		Name:                 "CrowdDJ",
 		Version:              "1.0.0",
 		Author:               "mrpoundsign",
-		Description:          "Stream song requests, backup playlists, YouTube Music playback, TTS audio ducking, and OBS Now Playing overlay.",
+		Description:          "Stream song requests, backup playlists, YouTube Music playback, TTS & mic audio ducking, and OBS Now Playing overlay.",
 		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 1, Patch: 0, MinHostMinor: 1},
 		RequiredCapabilities: []string{"core.v1", "events.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1", "bot.actions.v1"},
-		SubscribedEvents:     []string{"message", "redemption", "tts_lifecycle"},
+		SubscribedEvents:     []string{"message", "redemption", "tts_lifecycle", "mic_activity"},
 		Permissions: &pluginv1.Permissions{
 			ReadEvents:       true,
 			OverlayBroadcast: true,
@@ -373,8 +379,29 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 				Label:        "Music Volume While TTS Speaks (%)",
 				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
 				Section:      "Audio & Ducking",
+				MinValue:     0,
+				MaxValue:     100,
+				Step:         5,
 				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 25}},
 				Help:         "Percentage of current music volume (0-100) while TownCrier is speaking.",
+			},
+			{
+				Key:          "enable_mic_ducking",
+				Label:        "Duck Music During Mic Activity",
+				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+				Section:      "Audio & Ducking",
+				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}},
+			},
+			{
+				Key:          "mic_duck_percent",
+				Label:        "Music Volume While Speaking on Mic (%)",
+				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+				Section:      "Audio & Ducking",
+				MinValue:     0,
+				MaxValue:     100,
+				Step:         5,
+				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 25}},
+				Help:         "Percentage of current music volume (0-100) while speaking into your microphone (uses TownCrier Settings → Audio & Devices → Input).",
 			},
 			{
 				Key:          "audio_device",
@@ -498,9 +525,10 @@ func (p *CrowdDJPlugin) Shutdown() error {
 	return nil
 }
 
-// OnGlobalSettings applies updated host settings (ducking toggle/percent, audio device).
+// OnGlobalSettings applies updated host settings (ducking toggles/percents, audio device).
 func (p *CrowdDJPlugin) OnGlobalSettings(settings *pluginv1.SettingsMap) error {
 	p.applyGlobalSettings(settings)
+	_ = p.pushFullSnapshot()
 	return nil
 }
 
@@ -509,17 +537,15 @@ func (p *CrowdDJPlugin) applyGlobalSettings(settings *pluginv1.SettingsMap) {
 		return
 	}
 	duckOn := pluginsdk.GetSettingBool(settings, "enable_tts_ducking", true)
-	duckPct := pluginsdk.GetSettingNumber(settings, "duck_percent", 25)
-	if duckPct < 0 {
-		duckPct = 0
-	}
-	if duckPct > 100 {
-		duckPct = 100
-	}
+	duckPct := min(max(pluginsdk.GetSettingNumber(settings, "duck_percent", 25), 0), 100)
+	micDuckOn := pluginsdk.GetSettingBool(settings, "enable_mic_ducking", true)
+	micDuckPct := min(max(pluginsdk.GetSettingNumber(settings, "mic_duck_percent", 25), 0), 100)
 
 	p.ttsMu.Lock()
 	p.duckEnabled = duckOn
 	p.duckPercent = duckPct
+	p.micDuckEnabled = micDuckOn
+	p.micDuckPercent = micDuckPct
 	p.ttsMu.Unlock()
 
 	p.applyEffectiveVolumeImmediate()
@@ -814,39 +840,91 @@ func (p *CrowdDJPlugin) OnTTSLifecycle(ev *pluginv1.TTSSpeechLifecycleEvent) err
 	}
 
 	p.ttsMu.Lock()
-	prevActive := len(p.activeTTS)
+	prevFactor := p.effectiveDuckFactorLocked()
 	if ev.GetFinished() {
 		delete(p.activeTTS, id)
 	} else {
 		p.activeTTS[id] = struct{}{}
 	}
-	nowActive := len(p.activeTTS)
-	duckOn := p.duckEnabled
+	nextFactor := p.effectiveDuckFactorLocked()
 	p.ttsMu.Unlock()
 
-	if prevActive == 0 && nowActive > 0 && duckOn {
+	if nextFactor < prevFactor {
 		p.rampToEffectiveVolume(120*time.Millisecond, 6)
-	} else if prevActive > 0 && nowActive == 0 {
+	} else if nextFactor > prevFactor {
 		p.rampToEffectiveVolume(240*time.Millisecond, 8)
 	}
 	return nil
 }
 
+// OnMicActivity smoothly ducks CrowdDJ playback while TownCrier detects microphone activity.
+func (p *CrowdDJPlugin) OnMicActivity(ev *pluginv1.MicActivityEvent) error {
+	if ev == nil {
+		return nil
+	}
+	p.ttsMu.Lock()
+	prevFactor := p.effectiveDuckFactorLocked()
+	p.micActive = ev.GetActive()
+	nextFactor := p.effectiveDuckFactorLocked()
+	p.ttsMu.Unlock()
+
+	if nextFactor < prevFactor {
+		p.rampToEffectiveVolume(120*time.Millisecond, 6)
+	} else if nextFactor > prevFactor {
+		p.rampToEffectiveVolume(240*time.Millisecond, 8)
+	}
+	return nil
+}
+
+func (p *CrowdDJPlugin) effectiveDuckFactorLocked() float64 {
+	factor := 1.0
+	if p.duckEnabled && len(p.activeTTS) > 0 {
+		factor = min(factor, p.duckPercent/100.0)
+	}
+	if p.micDuckEnabled && p.micActive {
+		factor = min(factor, p.micDuckPercent/100.0)
+	}
+	return factor
+}
+
+func (p *CrowdDJPlugin) persistDuckingSettingsAsync() {
+	p.mu.RLock()
+	h := p.host
+	p.mu.RUnlock()
+	if h == nil {
+		return
+	}
+	go func() {
+		p.saveDuckMu.Lock()
+		defer p.saveDuckMu.Unlock()
+
+		gs, _ := h.GetGlobalSettings()
+		p.ttsMu.Lock()
+		duckOn := p.duckEnabled
+		duckPct := p.duckPercent
+		micDuckOn := p.micDuckEnabled
+		micDuckPct := p.micDuckPercent
+		p.ttsMu.Unlock()
+
+		gs = pluginsdk.SetSettingBool(gs, "enable_tts_ducking", duckOn)
+		gs = pluginsdk.SetSettingNumber(gs, "duck_percent", duckPct)
+		gs = pluginsdk.SetSettingBool(gs, "enable_mic_ducking", micDuckOn)
+		gs = pluginsdk.SetSettingNumber(gs, "mic_duck_percent", micDuckPct)
+		_ = h.SaveGlobalSettings(gs)
+	}()
+}
+
 func (p *CrowdDJPlugin) effectiveVolume() float32 {
 	p.ttsMu.Lock()
 	base := p.userVolume
-	isDucked := p.duckEnabled && len(p.activeTTS) > 0
-	pct := p.duckPercent
+	factor := p.effectiveDuckFactorLocked()
 	muted := p.muted
 	p.ttsMu.Unlock()
 
 	if muted || base <= 0 {
 		return 0
 	}
-	if isDucked {
-		return base * float32(pct/100.0)
-	}
-	return base
+	return base * float32(factor)
 }
 
 func (p *CrowdDJPlugin) applyEffectiveVolumeImmediate() {
