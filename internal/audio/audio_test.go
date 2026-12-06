@@ -287,3 +287,25 @@ func TestIsSupportedContainerHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchHexDeviceIDStrings(t *testing.T) {
+	cases := []struct {
+		name      string
+		canonical string
+		target    string
+		want      bool
+	}{
+		{"exact", "abc123", "abc123", true},
+		{"case_insensitive_trimmed", "ABC123", "  abc123 ", true},
+		{"legacy_double_hex", "abc123", "616263313233", true},
+		{"empty_canonical", "", "abc123", false},
+		{"empty_target", "abc123", "", false},
+		{"mismatch", "abc123", "def456", false},
+	}
+
+	for _, tc := range cases {
+		if got := MatchHexDeviceIDStrings(tc.canonical, tc.target); got != tc.want {
+			t.Errorf("%s: MatchHexDeviceIDStrings(%q, %q) = %v, want %v", tc.name, tc.canonical, tc.target, got, tc.want)
+		}
+	}
+}

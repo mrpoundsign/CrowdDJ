@@ -77,9 +77,10 @@ func EnumeratePlaybackDevices() ([]DeviceInfo, error) {
 	result := make([]DeviceInfo, 0, len(devices))
 	for _, dev := range devices {
 		idHex := FormatDeviceID(dev.ID)
+		cleanName := strings.TrimRight(dev.Name(), "\x00\r\n ")
 		result = append(result, DeviceInfo{
 			ID:        idHex,
-			Name:      dev.Name(),
+			Name:      cleanName,
 			IsDefault: dev.IsDefault != 0,
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -46,7 +47,8 @@ type CrowdDJPlugin struct {
 	playlistDB      *media.PlaylistDB
 	unplayableStore *media.UnplayableStore
 
-	deviceMap map[string]string // display name -> hex ID
+	deviceNames []string
+	deviceMap   map[string]string // display name -> hex ID
 
 	// Playback & UI state
 	cuedPaused        atomic.Bool
@@ -110,16 +112,16 @@ func NewCrowdDJPlugin(cfg *config.Config, yt ytauth.SessionProvider, res media.R
 	proc := platform.NewCommandProcessor(cfg, qm, vs, res)
 
 	return &CrowdDJPlugin{
-		cfg:         cfg,
-		ytProvider:  yt,
-		resolver:    res,
-		queueMgr:    qm,
-		voteSkip:    vs,
-		processor:   proc,
-		deviceMap:   make(map[string]string),
-		viewMode:    "queue",
-		activeTab:   "tab-player",
-		revision:    1,
+		cfg:            cfg,
+		ytProvider:     yt,
+		resolver:       res,
+		queueMgr:       qm,
+		voteSkip:       vs,
+		processor:      proc,
+		deviceMap:      make(map[string]string),
+		viewMode:       "queue",
+		activeTab:      "tab-player",
+		revision:       1,
 		activeTTS:      make(map[string]struct{}),
 		duckEnabled:    true,
 		duckPercent:    25,
@@ -128,21 +130,16 @@ func NewCrowdDJPlugin(cfg *config.Config, yt ytauth.SessionProvider, res media.R
 		userVolume:     userVol,
 		muted:          userVol == 0,
 		lastUnmuted:    lastUnmuted,
-		stopCh:      make(chan struct{}),
+		stopCh:         make(chan struct{}),
 	}
 }
 
 // Manifest declares CrowdDJ's capabilities, permissions, settings schema, and main tab view.
 func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
-	deviceNames, devMap := enumerateDeviceChoices()
 	p.mu.Lock()
-	p.deviceMap = devMap
+	deviceNames, _ := p.refreshDeviceChoicesLocked()
+	selectedDev := p.resolveSelectedDeviceLabelLocked()
 	p.mu.Unlock()
-
-	selectedDev := "Default Audio Device"
-	if p.cfg != nil && strings.TrimSpace(p.cfg.AudioDeviceName) != "" {
-		selectedDev = p.cfg.AudioDeviceName
-	}
 
 	ytStatus := "Not signed in (using zero-auth resolver)"
 	if p.ytProvider != nil && p.ytProvider.Status().SignedIn {
@@ -412,6 +409,13 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: selectedDev}},
 			},
 			{
+				Key:          "test_audio_device",
+				Label:        "Test Output Device",
+				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON,
+				Section:      "Audio & Ducking",
+				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_ButtonVal{ButtonVal: &pluginv1.ButtonValue{Label: "Play Test Chime"}}},
+			},
+			{
 				Key:          "yt_status",
 				Label:        "YouTube Music Session",
 				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO,
@@ -456,6 +460,92 @@ func enumerateDeviceChoices() ([]string, map[string]string) {
 		}
 	}
 	return names, mapping
+}
+
+func (p *CrowdDJPlugin) refreshDeviceChoicesLocked() ([]string, map[string]string) {
+	names, mapping := enumerateDeviceChoices()
+	p.deviceNames = append([]string(nil), names...)
+	p.deviceMap = make(map[string]string, len(mapping))
+	maps.Copy(p.deviceMap, mapping)
+	namesCopy := append([]string(nil), p.deviceNames...)
+	mapCopy := make(map[string]string, len(p.deviceMap))
+	maps.Copy(mapCopy, p.deviceMap)
+	return namesCopy, mapCopy
+}
+
+func (p *CrowdDJPlugin) lookupDeviceIDLocked(devName string) (string, string, bool) {
+	target := strings.TrimSpace(devName)
+	if target == "" {
+		return "", "", false
+	}
+	if id, ok := p.deviceMap[target]; ok {
+		return target, id, true
+	}
+	strippedTarget := strings.TrimSuffix(target, " (System Default)")
+	for _, label := range p.deviceNames {
+		if strings.EqualFold(label, target) || strings.EqualFold(strings.TrimSuffix(label, " (System Default)"), strippedTarget) {
+			return label, p.deviceMap[label], true
+		}
+	}
+	return "", "", false
+}
+
+func (p *CrowdDJPlugin) resolveSelectedDeviceLabelLocked() string {
+	if len(p.deviceNames) == 0 {
+		p.refreshDeviceChoicesLocked()
+	}
+	if p.cfg == nil {
+		return "Default Audio Device"
+	}
+	if p.cfg.AudioDeviceID != "" {
+		for _, label := range p.deviceNames {
+			devID := p.deviceMap[label]
+			if devID != "" && audio.MatchHexDeviceIDStrings(devID, p.cfg.AudioDeviceID) {
+				return label
+			}
+		}
+	}
+	if p.cfg.AudioDeviceID == "" {
+		return "Default Audio Device"
+	}
+	if canonical, _, ok := p.lookupDeviceIDLocked(p.cfg.AudioDeviceName); ok {
+		return canonical
+	}
+	return "Default Audio Device"
+}
+
+func (p *CrowdDJPlugin) selectAudioDevice(devName string, syncHost bool) error {
+	p.mu.Lock()
+	if len(p.deviceNames) == 0 {
+		p.refreshDeviceChoicesLocked()
+	}
+	canonicalLabel, devID, ok := p.lookupDeviceIDLocked(devName)
+	if !ok {
+		p.refreshDeviceChoicesLocked()
+		canonicalLabel, devID, ok = p.lookupDeviceIDLocked(devName)
+	}
+	if !ok {
+		p.mu.Unlock()
+		return fmt.Errorf("audio device %q not found", devName)
+	}
+	changed := p.cfg.AudioDeviceID != devID || p.cfg.AudioDeviceName != canonicalLabel
+	idChanged := p.cfg.AudioDeviceID != devID
+	p.cfg.AudioDeviceID = devID
+	p.cfg.AudioDeviceName = canonicalLabel
+	pl := p.player
+	p.mu.Unlock()
+
+	if changed {
+		_ = p.cfg.Save()
+	}
+	var switchErr error
+	if idChanged && pl != nil {
+		switchErr = pl.SwitchDevice(devID)
+	}
+	if syncHost {
+		p.persistPluginGlobalSettingsAsync()
+	}
+	return switchErr
 }
 
 // Init initializes CrowdDJ's audio player, SQLite backup DB, backup playlist, and background tickers.
@@ -551,32 +641,25 @@ func (p *CrowdDJPlugin) applyGlobalSettings(settings *pluginv1.SettingsMap) {
 	p.applyEffectiveVolumeImmediate()
 
 	if devName := strings.TrimSpace(pluginsdk.GetSettingString(settings, "audio_device", "")); devName != "" {
-		p.mu.Lock()
-		devID, ok := p.deviceMap[devName]
-		pl := p.player
-		changed := ok && devID != p.cfg.AudioDeviceID
-		if changed {
-			p.cfg.AudioDeviceID = devID
-			p.cfg.AudioDeviceName = devName
-		}
-		p.mu.Unlock()
-		if changed {
-			_ = p.cfg.Save()
-			if pl != nil {
-				_ = pl.SwitchDevice(devID)
-			}
-		}
+		_ = p.selectAudioDevice(devName, false)
 	}
 }
 
-// OnConfigAction handles YouTube Music WebView sign-in and sign-out actions from Settings -> Plugins.
+// OnConfigAction handles YouTube Music WebView sign-in/sign-out and audio test actions from Settings -> Plugins.
 func (p *CrowdDJPlugin) OnConfigAction(actionKey string, settings *pluginv1.SettingsMap) error {
 	p.mu.RLock()
 	h := p.host
 	yt := p.ytProvider
+	pl := p.player
 	p.mu.RUnlock()
 
 	switch actionKey {
+	case "test_audio_device":
+		if pl == nil {
+			return errors.New("audio player is not initialized")
+		}
+		return pl.PlayTestChime()
+
 	case "yt_signin":
 		if yt == nil || !yt.Status().Supported {
 			return errors.New("YouTube Music WebView sign-in is not supported on this platform")
@@ -888,6 +971,10 @@ func (p *CrowdDJPlugin) effectiveDuckFactorLocked() float64 {
 }
 
 func (p *CrowdDJPlugin) persistDuckingSettingsAsync() {
+	p.persistPluginGlobalSettingsAsync()
+}
+
+func (p *CrowdDJPlugin) persistPluginGlobalSettingsAsync() {
 	p.mu.RLock()
 	h := p.host
 	p.mu.RUnlock()
@@ -906,10 +993,15 @@ func (p *CrowdDJPlugin) persistDuckingSettingsAsync() {
 		micDuckPct := p.micDuckPercent
 		p.ttsMu.Unlock()
 
+		p.mu.Lock()
+		selectedDev := p.resolveSelectedDeviceLabelLocked()
+		p.mu.Unlock()
+
 		gs = pluginsdk.SetSettingBool(gs, "enable_tts_ducking", duckOn)
 		gs = pluginsdk.SetSettingNumber(gs, "duck_percent", duckPct)
 		gs = pluginsdk.SetSettingBool(gs, "enable_mic_ducking", micDuckOn)
 		gs = pluginsdk.SetSettingNumber(gs, "mic_duck_percent", micDuckPct)
+		gs = pluginsdk.SetSettingString(gs, "audio_device", selectedDev)
 		_ = h.SaveGlobalSettings(gs)
 	}()
 }

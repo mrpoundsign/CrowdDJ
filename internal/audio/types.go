@@ -1,12 +1,35 @@
 package audio
 
-import "math"
+import (
+	"encoding/hex"
+	"math"
+	"strings"
+)
 
 // DeviceInfo represents an enumerated audio playback device.
 type DeviceInfo struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	IsDefault bool   `json:"is_default"`
+}
+
+// MatchHexDeviceIDStrings reports whether an enumerated device ID string (canonicalHex)
+// matches targetIDHex, supporting both canonical single-hex and legacy double-hex IDs.
+func MatchHexDeviceIDStrings(canonicalHex, targetIDHex string) bool {
+	c := strings.ToLower(strings.TrimSpace(canonicalHex))
+	t := strings.ToLower(strings.TrimSpace(targetIDHex))
+	if c == "" || t == "" {
+		return false
+	}
+	if c == t {
+		return true
+	}
+	if decoded, err := hex.DecodeString(t); err == nil && len(decoded) > 0 {
+		if strings.ToLower(string(decoded)) == c {
+			return true
+		}
+	}
+	return false
 }
 
 const (

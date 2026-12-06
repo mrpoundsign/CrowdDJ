@@ -609,3 +609,87 @@ func TestCrowdDJPluginMicActivityDucking(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, 0.8, float64(p.player.Volume()), 0.01)
 }
+
+func TestCrowdDJPluginAudioDeviceSelectionAndSync(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	p := NewCrowdDJPlugin(cfg, nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	man := p.Manifest()
+	schemaByKey := make(map[string]*pluginv1.SettingField, len(man.GetGlobalSettingsSchema()))
+	for _, f := range man.GetGlobalSettingsSchema() {
+		schemaByKey[f.GetKey()] = f
+	}
+	require.Contains(t, schemaByKey, "audio_device")
+	require.Contains(t, schemaByKey, "test_audio_device")
+	require.Equal(t, pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON, schemaByKey["test_audio_device"].GetType())
+
+	snap, err := p.RenderView("player")
+	require.NoError(t, err)
+	require.NotNil(t, findUINode(snap.GetRoot(), "set-card-audio"))
+	selNode := findUINode(snap.GetRoot(), "set-audio-device")
+	require.NotNil(t, selNode)
+	require.NotNil(t, findUINode(snap.GetRoot(), "set-audio-refresh"))
+	require.NotNil(t, findUINode(snap.GetRoot(), "set-audio-test"))
+	require.Equal(t, "Default Audio Device", selNode.GetSelect().GetSelected())
+	require.Contains(t, selNode.GetSelect().GetOptions(), "Headphones (Virtual)")
+
+	// Select a specific playback device from the Settings tab UI.
+	patch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "set-audio-device",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		StringValue: "Headphones (Virtual)",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, patch)
+	require.Equal(t, "mock-headphones", p.cfg.AudioDeviceID)
+	require.Equal(t, "Headphones (Virtual)", p.cfg.AudioDeviceName)
+
+	// Refresh devices returns an options + selected value patch.
+	refreshPatch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-audio-refresh",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, refreshPatch)
+	require.GreaterOrEqual(t, len(refreshPatch.GetOps()), 2)
+
+	// Trigger test chime from both in-tab UI and TownCrier plugin settings action.
+	testPatch, err := p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "set-audio-test",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, testPatch)
+	require.NoError(t, p.OnConfigAction("test_audio_device", nil))
+
+	// Switch back to Default Audio Device via UI.
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId:      "player",
+		NodeId:      "set-audio-device",
+		Kind:        pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE,
+		StringValue: "Default Audio Device",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "", p.cfg.AudioDeviceID)
+	require.Equal(t, "Default Audio Device", p.cfg.AudioDeviceName)
+
+	// OnGlobalSettings updates device selection and supports matching with or without "(System Default)".
+	gs := pluginsdk.SetSettingString(nil, "audio_device", "Headphones (Virtual)")
+	require.NoError(t, p.OnGlobalSettings(gs))
+	require.Equal(t, "mock-headphones", p.cfg.AudioDeviceID)
+
+	gsDefault := pluginsdk.SetSettingString(nil, "audio_device", "Default Audio Device (System Default)")
+	require.NoError(t, p.OnGlobalSettings(gsDefault))
+	require.Equal(t, "default", p.cfg.AudioDeviceID)
+
+	gsReset := pluginsdk.SetSettingString(nil, "audio_device", "Default Audio Device")
+	require.NoError(t, p.OnGlobalSettings(gsReset))
+	require.Equal(t, "", p.cfg.AudioDeviceID)
+}

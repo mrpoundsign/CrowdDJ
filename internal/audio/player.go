@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -84,14 +85,19 @@ func (p *StreamPlayer) initDevice(deviceIDHex string) error {
 	deviceConfig.Wasapi.NoAutoConvertSRC = 1 // Use miniaudio's internal high-quality resampler for WASAPI endpoints
 
 	if deviceIDHex != "" {
+		matched := false
 		devices, err := p.ctx.Devices(malgo.Playback)
 		if err == nil {
 			for _, dev := range devices {
 				if MatchDeviceID(dev.ID, deviceIDHex) {
 					deviceConfig.Playback.DeviceID = dev.ID.Pointer()
+					matched = true
 					break
 				}
 			}
+		}
+		if !matched {
+			log.Printf("audio: requested playback device %q not found; falling back to default device", deviceIDHex)
 		}
 	}
 
@@ -101,6 +107,9 @@ func (p *StreamPlayer) initDevice(deviceIDHex string) error {
 
 	device, err := malgo.InitDevice(p.ctx.Context, deviceConfig, callbacks)
 	if err != nil {
+		if deviceConfig.Playback.DeviceID != nil {
+			log.Printf("audio: failed to init requested playback device %q (%v); falling back to default device", deviceIDHex, err)
+		}
 		// Fallback to default device
 		deviceConfig.Playback.DeviceID = nil
 		device, err = malgo.InitDevice(p.ctx.Context, deviceConfig, callbacks)

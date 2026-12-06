@@ -26,10 +26,11 @@ type ConnectionsTabView struct {
 	twitchClient *platform.TwitchClient
 
 	// Audio Device
-	deviceSelect     *widget.Select
-	deviceRefreshBtn *TooltipButton
-	testDeviceBtn    *widget.Button
-	deviceMap        map[string]string
+	deviceSelect         *widget.Select
+	deviceRefreshBtn     *TooltipButton
+	testDeviceBtn        *widget.Button
+	deviceMap            map[string]string
+	suppressDeviceChange bool
 
 	// Twitch
 	twitchStatusLbl  *widget.Label
@@ -77,6 +78,9 @@ func (v *ConnectionsTabView) SetYouTubeSessionProvider(p ytauth.SessionProvider)
 func (v *ConnectionsTabView) Build() fyne.CanvasObject {
 	// 1. Audio Output Device Card
 	v.deviceSelect = widget.NewSelect([]string{"Default Audio Device"}, func(s string) {
+		if v.suppressDeviceChange {
+			return
+		}
 		idHex := v.deviceMap[s]
 		v.cfg.AudioDeviceName = s
 		v.cfg.AudioDeviceID = idHex
@@ -239,31 +243,36 @@ func (v *ConnectionsTabView) refreshDevices() {
 		return
 	}
 
-	names := make([]string, 0, len(devices))
-	v.deviceMap = make(map[string]string)
+	names := []string{"Default Audio Device"}
+	v.deviceMap = map[string]string{"Default Audio Device": ""}
 
 	selectedName := ""
+	if v.cfg.AudioDeviceID == "" {
+		selectedName = "Default Audio Device"
+	}
 	for _, d := range devices {
-		names = append(names, d.Name)
-		v.deviceMap[d.Name] = d.ID
-		if d.ID == v.cfg.AudioDeviceID || (v.cfg.AudioDeviceID == "" && d.IsDefault) {
+		if strings.TrimSpace(d.Name) == "" {
+			continue
+		}
+		if _, exists := v.deviceMap[d.Name]; !exists {
+			names = append(names, d.Name)
+			v.deviceMap[d.Name] = d.ID
+		}
+		if selectedName == "" && audio.MatchHexDeviceIDStrings(d.ID, v.cfg.AudioDeviceID) {
 			selectedName = d.Name
 		}
 	}
 
-	if len(names) == 0 {
-		names = []string{"Default Audio Device"}
+	if selectedName == "" {
 		selectedName = "Default Audio Device"
 	}
 
 	if v.deviceSelect != nil {
+		v.suppressDeviceChange = true
 		v.deviceSelect.Options = names
-		if selectedName != "" {
-			v.deviceSelect.SetSelected(selectedName)
-		} else if len(names) > 0 {
-			v.deviceSelect.SetSelected(names[0])
-		}
+		v.deviceSelect.SetSelected(selectedName)
 		v.deviceSelect.Refresh()
+		v.suppressDeviceChange = false
 	}
 }
 

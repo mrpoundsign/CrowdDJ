@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **TownCrier Plugin Audio Output Device Selection (`internal/plugin`)**:
+  - Added an **Audio Output Device** card in CrowdDJ's embedded TownCrier **Settings** tab with a device selector, **Refresh** button, and **Test** chime button (`set-card-audio`, `set-audio-device`, `set-audio-refresh`, `set-audio-test`), synced with TownCrier's plugin settings (`audio_device`).
+  - Added a **Test Output Device** (`test_audio_device`) button in TownCrier **Settings → Plugins → CrowdDJ → Configure** to play CrowdDJ's harmonic test chime on the active output device.
+
+### Fixed
+- **Audio Device Enumeration & ID Matching (`internal/audio`, `internal/plugin`, `internal/ui`)**:
+  - Trimmed trailing null bytes and whitespace from enumerated playback device names (`EnumeratePlaybackDevices`) and added `MatchHexDeviceIDStrings` for consistent device ID matching across standalone and plugin modes.
+  - Resolved plugin output device selection by `AudioDeviceID` (with `" (System Default)"` suffix normalization) and added an explicit `"Default Audio Device"` entry to standalone UI dropdowns without triggering spurious device switches on refresh.
+
+---
+
 ## v0.3.0 — 2026-12-05
 
 ### Added

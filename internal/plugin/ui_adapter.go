@@ -255,10 +255,15 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 	)
 
 	// 4. Settings inner tab
-	p.mu.RLock()
+	p.mu.Lock()
 	importURL := p.importPlaylistURL
 	confirmClear := p.confirmClearBackup
-	p.mu.RUnlock()
+	if len(p.deviceNames) == 0 {
+		p.refreshDeviceChoicesLocked()
+	}
+	devNames := append([]string(nil), p.deviceNames...)
+	selectedDev := p.resolveSelectedDeviceLabelLocked()
+	p.mu.Unlock()
 
 	ytStatusText := "Not signed in (zero-auth YouTube playback)"
 	if p.ytProvider != nil && p.ytProvider.Status().SignedIn {
@@ -279,6 +284,15 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 			ui.Checkbox("set-music-only", "Limit to Music Category", p.cfg.LimitToMusic),
 			ui.Checkbox("set-cut-in", "Viewer Requests Cut In Ahead of Backup", p.cfg.RequestsCutIn),
 			ui.Checkbox("set-shuffle", "Shuffle Backup Playlist", p.cfg.ShuffleBackup),
+		)),
+		ui.Card("set-card-audio", "Audio Output Device", "Route CrowdDJ music to a specific virtual cable (OBS), headset, or system default.", ui.VBox("set-audio-box",
+			ui.Border("set-audio-row", nil, nil, nil,
+				ui.HBox("set-audio-btns",
+					ui.Button("set-audio-refresh", "Refresh", ui.WithIcon("refresh"), ui.WithTooltip("Refresh audio output devices")),
+					ui.Button("set-audio-test", "Test", ui.WithIcon("play"), ui.WithTooltip("Play test chime on selected output device")),
+				),
+				ui.Select("set-audio-device", devNames, selectedDev),
+			),
 		)),
 		ui.Card("set-card-duck", "TownCrier Audio Ducking", "Automatically lower music when TownCrier speaks chat or detects microphone activity.", ui.VBox("set-duck-box",
 			ui.Checkbox("set-duck-on", "Duck Music During TTS", duckOn),
@@ -654,6 +668,36 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 	case "set-shuffle":
 		p.cfg.ShuffleBackup = ev.GetBoolValue()
 		_ = p.cfg.Save()
+
+	case "set-audio-device":
+		choice := ev.GetStringValue()
+		if err := p.selectAudioDevice(choice, true); err != nil {
+			return p.pushOrReturnPatch(ui.Toast("Failed to switch audio device: "+err.Error(), pluginv1.SemanticTone_TONE_DANGER)), nil
+		}
+		return p.pushOrReturnPatch(ui.Toast("Audio output set to "+choice, pluginv1.SemanticTone_TONE_SUCCESS)), nil
+
+	case "set-audio-refresh":
+		p.mu.Lock()
+		names, _ := p.refreshDeviceChoicesLocked()
+		selected := p.resolveSelectedDeviceLabelLocked()
+		p.mu.Unlock()
+		return p.pushOrReturnPatch(
+			ui.SetOptions("set-audio-device", names),
+			ui.SetValue("set-audio-device", selected),
+			ui.Toast("Refreshed audio output devices", pluginv1.SemanticTone_TONE_ACCENT),
+		), nil
+
+	case "set-audio-test":
+		p.mu.RLock()
+		pl := p.player
+		p.mu.RUnlock()
+		if pl == nil {
+			return p.pushOrReturnPatch(ui.Toast("Audio player is not initialized", pluginv1.SemanticTone_TONE_DANGER)), nil
+		}
+		if err := pl.PlayTestChime(); err != nil {
+			return p.pushOrReturnPatch(ui.Toast("Failed to play test chime: "+err.Error(), pluginv1.SemanticTone_TONE_DANGER)), nil
+		}
+		return p.pushOrReturnPatch(ui.Toast("Playing test chime...", pluginv1.SemanticTone_TONE_ACCENT)), nil
 
 	case "set-duck-on":
 		p.ttsMu.Lock()
