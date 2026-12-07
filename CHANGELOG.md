@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+---
+
+## v0.4.0 — 2026-12-06
+
 ### Added
 - **TownCrier Plugin Audio Output Device Selection (`internal/plugin`)**:
   - Added an **Audio Output Device** card in CrowdDJ's embedded TownCrier **Settings** tab with a device selector, **Refresh** button, and **Test** chime button (`set-card-audio`, `set-audio-device`, `set-audio-refresh`, `set-audio-test`), synced with TownCrier's plugin settings (`audio_device`).
@@ -11,6 +15,10 @@
 - **Audio Device Enumeration & ID Matching (`internal/audio`, `internal/plugin`, `internal/ui`)**:
   - Trimmed trailing null bytes and whitespace from enumerated playback device names (`EnumeratePlaybackDevices`) and added `MatchHexDeviceIDStrings` for consistent device ID matching across standalone and plugin modes.
   - Resolved plugin output device selection by `AudioDeviceID` (with `" (System Default)"` suffix normalization) and added an explicit `"Default Audio Device"` entry to standalone UI dropdowns without triggering spurious device switches on refresh.
+
+### Changed
+- **Release Metadata**:
+  - Bumped `FyneApp.toml` to `0.4.0` (Build 5) and synced `plugin.json` and `AppVersion` constants to `0.4.0`.
 
 ---
 
