@@ -2,7 +2,9 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -692,4 +694,23 @@ func TestCrowdDJPluginAudioDeviceSelectionAndSync(t *testing.T) {
 	gsReset := pluginsdk.SetSettingString(nil, "audio_device", "Default Audio Device")
 	require.NoError(t, p.OnGlobalSettings(gsReset))
 	require.Equal(t, "", p.cfg.AudioDeviceID)
+}
+
+func TestCrowdDJPluginManifestVersionMatchesPluginJSON(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	raw, err := os.ReadFile("../../plugin.json")
+	require.NoError(t, err)
+
+	var disk struct {
+		Version string `json:"version"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &disk))
+	require.NotEmpty(t, disk.Version)
+
+	p := NewCrowdDJPlugin(config.DefaultConfig(), nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	require.Equal(t, disk.Version, p.Manifest().GetVersion())
 }
