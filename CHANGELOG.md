@@ -4,6 +4,19 @@
 
 ---
 
+## v0.4.1 — 2026-12-07
+
+### Fixed
+- **Plugin Runtime Version Sync (`internal/plugin`, `build.sh`)**:
+  - Replaced hardcoded `"1.0.0"` in `CrowdDJPlugin.Manifest()` with `internal/plugin.PluginVersion` injected via `-ldflags` and kept in sync with `plugin.json`, fixing the mismatch between the Browse Plugins installer (`0.4.0`) and the running plugin display (`v1.0.0`, which also triggered a false "Update Available" badge).
+  - Defaulted `build.sh` `VERSION` from `FyneApp.toml` and removed the duplicate leading `v` prefix when injecting `internal/ui.AppVersion`.
+
+### Changed
+- **Release Metadata**:
+  - Bumped `FyneApp.toml` to `0.4.1` (Build 6) and synced `plugin.json`, `PluginVersion`, and `AppVersion` constants to `0.4.1`.
+
+---
+
 ## v0.4.0 — 2026-12-06
 
 ### Added

@@ -24,7 +24,8 @@ SETUP_OUTPUT="$BIN_DIR/CrowdDJ-Setup.exe"
 LINUX_BIN="$BIN_DIR/crowddj"
 MAC_BIN="$BIN_DIR/crowddj"
 DIST_DIR="$ROOT_DIR/dist"
-VERSION="${VERSION:-0.0.1}"
+DEFAULT_VERSION="$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT_DIR/FyneApp.toml" | head -n1)"
+VERSION="${VERSION:-${DEFAULT_VERSION:-0.0.1}}"
 VERSION="${VERSION#v}"
 
 # Ensure asdf, brew, and local go tools are in PATH
@@ -119,7 +120,7 @@ build_win() {
     GOOS=windows \
     GOARCH=amd64 \
         go build -trimpath \
-        -ldflags="-H windowsgui -s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=v${VERSION} -extldflags '-static-libgcc'" \
+        -ldflags="-H windowsgui -s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=${VERSION} -X github.com/mrpoundsign/CrowdDJ/internal/plugin.PluginVersion=${VERSION} -extldflags '-static-libgcc'" \
         -o "$BIN_OUTPUT" \
         ./cmd/crowddj
 
@@ -196,7 +197,7 @@ build_linux() {
     mkdir -p "$BIN_DIR"
     CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
         go build -trimpath \
-        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=v${VERSION}" \
+        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=${VERSION} -X github.com/mrpoundsign/CrowdDJ/internal/plugin.PluginVersion=${VERSION}" \
         -o "$LINUX_BIN" \
         ./cmd/crowddj
     chmod +x "$LINUX_BIN"
@@ -232,7 +233,7 @@ build_mac() {
     mkdir -p "$BIN_DIR"
     CGO_ENABLED=1 GOOS=darwin GOARCH="${goarch}" \
         go build -trimpath \
-        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=v${VERSION}" \
+        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=${VERSION} -X github.com/mrpoundsign/CrowdDJ/internal/plugin.PluginVersion=${VERSION}" \
         -o "$MAC_BIN" \
         ./cmd/crowddj
     chmod +x "$MAC_BIN"

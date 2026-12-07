@@ -29,6 +29,10 @@ import (
 // PluginUUID is CrowdDJ's canonical TownCrier plugin identifier.
 const PluginUUID = "com.github.mrpoundsign.crowddj"
 
+// PluginVersion is CrowdDJ's TownCrier plugin manifest version, kept in sync
+// with plugin.json and overridable at build time via -ldflags.
+var PluginVersion = "0.4.1"
+
 // CrowdDJPlugin exposes CrowdDJ's music request queue, playback engine, TTS ducking,
 // OBS Now Playing overlay, and Declarative Fyne UI inside TownCrier.
 type CrowdDJPlugin struct {
@@ -154,7 +158,7 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 	return &pluginv1.Manifest{
 		Uuid:                 PluginUUID,
 		Name:                 "CrowdDJ",
-		Version:              "1.0.0",
+		Version:              strings.TrimPrefix(PluginVersion, "v"),
 		Author:               "mrpoundsign",
 		Description:          "Stream song requests, backup playlists, YouTube Music playback, TTS & mic audio ducking, and OBS Now Playing overlay.",
 		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 1, Patch: 0, MinHostMinor: 1},
