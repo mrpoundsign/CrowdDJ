@@ -12,7 +12,6 @@ on:
       - 'build.sh'
       - '.golangci.yml'
       - '.github/workflows/ci.yml'
-      - '.github/workflows/release.yml'
   pull_request:
     branches:
       - main
@@ -24,7 +23,6 @@ on:
       - 'build.sh'
       - '.golangci.yml'
       - '.github/workflows/ci.yml'
-      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:

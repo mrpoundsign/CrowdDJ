@@ -2,7 +2,7 @@ name: Nightly CrowdDJ
 
 on:
   schedule:
-    - cron: '30 8 * * *'
+    - cron: '30 23 * * *' # 3:30 PM PST / 4:30 PM PDT (ready before 5 PM Pacific year-round)
   workflow_dispatch:
     inputs:
       force:
