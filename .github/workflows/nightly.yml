@@ -1,0 +1,439 @@
+name: Nightly CrowdDJ
+
+on:
+  schedule:
+    - cron: '30 8 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build and publish nightly even if main has no new commits
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-build
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Determine Nightly Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      prev_sha: ${{ steps.meta.outputs.prev_sha }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Compute Nightly Metadata
+        id: meta
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FORCE_BUILD: ${{ inputs.force == true }}
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          LAST_NIGHTLY_SHA="$(git ls-remote origin refs/tags/nightly 'refs/tags/nightly^{}' | awk '/\^\{\}$/{peeled=$1} !/\^\{\}$/{raw=$1} END{print (peeled ? peeled : raw)}')"
+
+          HAS_RELEASE="false"
+          if gh release view nightly >/dev/null 2>&1; then
+            HAS_RELEASE="true"
+          fi
+
+          if [ "$FORCE_BUILD" != "true" ] && [ "$HAS_RELEASE" = "true" ] && [ -n "$LAST_NIGHTLY_SHA" ] && [ "$HEAD_SHA" = "$LAST_NIGHTLY_SHA" ]; then
+            SHOULD_BUILD="false"
+            echo "No new commits on main since last nightly (${SHORT_SHA}); skipping build."
+          else
+            SHOULD_BUILD="true"
+          fi
+
+          TOML_VER="$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' FyneApp.toml | awk 'NR==1{print; exit}')"
+          TOML_VER="${TOML_VER#v}"
+          BASE_VER="${TOML_VER%%-*}"
+          if [[ "$TOML_VER" != *-* ]] && [[ "$BASE_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            BASE_VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+          fi
+          DATE_UTC="$(date -u +%Y%m%d)"
+          RAW_VER="${BASE_VER:-0.1.0}-nightly.${DATE_UTC}.${SHORT_SHA}"
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "version=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "prev_sha=${LAST_NIGHTLY_SHA}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Run Test Suite & Validation
+    needs: meta
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Install Linux GUI & Audio Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libxi-dev libxxf86vm-dev libwayland-dev \
+            libxkbcommon-dev libasound2-dev fonts-dejavu-core
+
+      - name: Check Go Modernization
+        run: |
+          diff="$(go fix -diff ./...)"
+          if [ -n "$diff" ]; then
+            echo "$diff"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint (v2)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+
+      - name: Run Full Test Suite
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+  build-windows:
+    name: Build & Package Desktop GUI (Windows)
+    needs: [meta, test]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Install Cross-Compilation Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 zip zstd \
+            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
+            libwayland-dev libxkbcommon-dev fonts-dejavu-core
+
+      - name: Build & Package Windows Distribution & Installer
+        run: |
+          chmod +x ./build.sh
+          ./build.sh package
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/
+
+  build-linux:
+    name: Build & Package Desktop GUI (Linux)
+    needs: [meta, test]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Install Linux GUI & Audio Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
+            libwayland-dev libxkbcommon-dev fonts-dejavu-core
+
+      - name: Build & Package Linux Distribution
+        run: |
+          chmod +x ./build.sh
+          ./build.sh package-linux
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/
+
+  build-macos:
+    name: Build & Package Desktop GUI (macOS)
+    needs: [meta, test]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Build & Package macOS Distribution
+        run: |
+          chmod +x ./build.sh
+          ./build.sh package-mac
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/
+
+  publish:
+    name: Consolidate Artifacts, Attest & Publish Nightly
+    needs: [meta, test, build-windows, build-linux, build-macos]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Consolidate Checksums
+        run: |
+          mkdir -p dist
+          cd dist
+          rm -f checksums.txt SHA256SUMS.txt
+          TMP_SUMS="$(mktemp)"
+          for f in *; do
+            [ -f "$f" ] || continue
+            sha256sum "$f" >> "$TMP_SUMS"
+          done
+          sort -u -k2 -o checksums.txt "$TMP_SUMS"
+          rm -f "$TMP_SUMS"
+          cp -f checksums.txt SHA256SUMS.txt
+          echo "=== Final Consolidated dist/checksums.txt ==="
+          cat checksums.txt
+
+      - name: Attest Build Provenance (SLSA OIDC)
+        if: github.event.repository.private == false
+        uses: actions/attest@v4
+        with:
+          subject-checksums: dist/checksums.txt
+
+      - name: Publish Rolling Nightly Pre-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NIGHTLY_VERSION: ${{ needs.meta.outputs.version }}
+          NIGHTLY_SHA: ${{ needs.meta.outputs.sha }}
+          NIGHTLY_SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
+          PREV_NIGHTLY_SHA: ${{ needs.meta.outputs.prev_sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f nightly "$NIGHTLY_SHA"
+          git push origin refs/tags/nightly --force
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+
+          if [ -n "$PREV_NIGHTLY_SHA" ] && [ "$PREV_NIGHTLY_SHA" != "$NIGHTLY_SHA" ] && git cat-file -e "${PREV_NIGHTLY_SHA}^{commit}" 2>/dev/null; then
+            COMMITS="$(git log -n 30 --no-merges --pretty=format:'- %s (`%h`)' "${PREV_NIGHTLY_SHA}..${NIGHTLY_SHA}" || true)"
+            RANGE_LABEL="Changes since previous nightly (\`${PREV_NIGHTLY_SHA:0:7}\`)"
+            COMPARE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_NIGHTLY_SHA:0:7}...${NIGHTLY_SHORT_SHA}"
+          else
+            LAST_STABLE_TAG="$(git tag -l 'v*' --sort=-v:refname | awk '!/\-/{print; exit}')"
+            if [ -n "$LAST_STABLE_TAG" ]; then
+              COMMITS="$(git log -n 30 --no-merges --pretty=format:'- %s (`%h`)' "${LAST_STABLE_TAG}..${NIGHTLY_SHA}" || true)"
+              RANGE_LABEL="Changes on \`main\` since \`${LAST_STABLE_TAG}\`"
+              COMPARE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${LAST_STABLE_TAG}...${NIGHTLY_SHORT_SHA}"
+            else
+              COMMITS="$(git log -n 30 --no-merges --pretty=format:'- %s (`%h`)' "${NIGHTLY_SHA}" || true)"
+              RANGE_LABEL="Recent commits on \`main\`"
+              COMPARE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${NIGHTLY_SHA}"
+            fi
+          fi
+
+          {
+            echo "Automated nightly build of \`main\` (\`${NIGHTLY_SHORT_SHA}\`, version \`v${NIGHTLY_VERSION}\`)."
+            echo ""
+            echo "### ${RANGE_LABEL}"
+            if [ -n "$COMMITS" ]; then
+              echo "$COMMITS"
+            else
+              echo "- Manual rebuild of commit \`${NIGHTLY_SHORT_SHA}\`."
+            fi
+            echo ""
+            echo "**Full Changelog**: ${COMPARE_URL}"
+          } > "$NOTES_FILE"
+
+          TITLE="CrowdDJ Nightly (v${NIGHTLY_VERSION})"
+          if gh release view nightly >/dev/null 2>&1; then
+            OLD_ASSETS="$(gh release view nightly --json assets --jq '.assets[].name' || true)"
+            gh release edit nightly \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              --latest=false \
+              --target "$NIGHTLY_SHA"
+          else
+            OLD_ASSETS=""
+            gh release create nightly \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              --verify-tag \
+              --target "$NIGHTLY_SHA"
+          fi
+
+          ASSETS=()
+          declare -A NEW_ASSET_MAP=()
+          for f in dist/*; do
+            if [ -f "$f" ]; then
+              ASSETS+=("$f")
+              NEW_ASSET_MAP["$(basename "$f")"]=1
+            fi
+          done
+          gh release upload nightly "${ASSETS[@]}" --clobber
+
+          while IFS= read -r old_asset; do
+            [ -n "$old_asset" ] || continue
+            if [ -z "${NEW_ASSET_MAP[$old_asset]+x}" ]; then
+              gh release delete-asset nightly "$old_asset" --yes || true
+            fi
+          done <<< "$OLD_ASSETS"
+
+      - name: Notify Discord
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          APP_NAME: "CrowdDJ"
+          EMBED_COLOR: "9133302"
+          NIGHTLY_VERSION: ${{ needs.meta.outputs.version }}
+          NIGHTLY_SHA: ${{ needs.meta.outputs.sha }}
+          NIGHTLY_SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
+          PREV_NIGHTLY_SHA: ${{ needs.meta.outputs.prev_sha }}
+        run: |
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "DISCORD_WEBHOOK_URL is not configured; skipping Discord notification."
+            exit 0
+          fi
+
+          RELEASE_JSON="$(gh release view nightly --json url,body,name)"
+          export RELEASE_JSON
+          python3 - <<'PY' | curl -fsS -H "Content-Type: application/json" --data-binary @- "$DISCORD_WEBHOOK_URL"
+          import datetime
+          import json
+          import os
+          import re
+
+          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+          gh_repo = os.environ["GH_REPO"]
+          app_name = os.environ["APP_NAME"]
+          embed_color = int(os.environ["EMBED_COLOR"])
+          nightly_version = os.environ["NIGHTLY_VERSION"]
+          nightly_sha = os.environ["NIGHTLY_SHA"]
+          short_sha = os.environ["NIGHTLY_SHORT_SHA"]
+
+          rel = json.loads(os.environ["RELEASE_JSON"])
+          release_url = rel.get("url") or f"{server_url}/{gh_repo}/releases/tag/nightly"
+          commit_url = f"{server_url}/{gh_repo}/commit/{nightly_sha}"
+          body = rel.get("body") or ""
+
+          m = re.search(r"https://github\.com/[^)\s]+/compare/[^)\s]+", body)
+          compare_url = m.group(0) if m else commit_url
+
+          lines = [
+              ln for ln in body.splitlines()
+              if not ln.strip().startswith("**Full Changelog**:")
+          ]
+          while lines and not lines[-1].strip():
+              lines.pop()
+
+          kept = []
+          total = 0
+          truncated = False
+          for ln in lines:
+              add_len = len(ln) + (1 if kept else 0)
+              if total + add_len > 1200:
+                  truncated = True
+                  break
+              kept.append(ln)
+              total += add_len
+
+          description = "\n".join(kept).strip()
+          if truncated:
+              description = (description + "\n…").strip() if description else lines[0][:1199].rstrip() + "…"
+          if not description:
+              description = f"Automated nightly build of `main` (`{short_sha}`)."
+
+          payload = {
+              "embeds": [
+                  {
+                      "title": f"{app_name} Nightly (v{nightly_version})",
+                      "url": release_url,
+                      "color": embed_color,
+                      "description": description,
+                      "fields": [
+                          {"name": "Changes", "value": f"[Compare Changes]({compare_url})", "inline": True},
+                          {"name": "Download", "value": f"[Release Assets]({release_url})", "inline": True},
+                          {"name": "Commit", "value": f"[`{short_sha}`]({commit_url})", "inline": True},
+                      ],
+                      "footer": {"text": f"{gh_repo} • Nightly Build"},
+                      "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  }
+              ]
+          }
+          print(json.dumps(payload))
+          PY

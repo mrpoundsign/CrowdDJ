@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Nightly Builds of `main` & Discord Release Notifications (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`)**: Added a scheduled (`08:30 UTC`) and manually dispatchable (`force` override) GitHub Actions workflow that runs lint, race tests, and cross-platform builds (`Windows`, `Linux`, `macOS`) when `main` has new commits, publishing a rolling `nightly` pre-release with consolidated SHA-256 checksums, SLSA OIDC provenance attestation, zero-downtime stale asset cleanup, and `DISCORD_WEBHOOK_URL` embed notifications (with compare/changelog/download links) on both tagged releases and nightly builds.
+
 ---
 
 ## v0.4.1 — 2026-12-07

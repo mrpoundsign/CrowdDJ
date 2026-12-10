@@ -251,3 +251,114 @@ jobs:
           done
           ASSETS+=(dist/checksums.txt dist/SHA256SUMS.txt)
           gh release upload "$TAG" "${ASSETS[@]}" --clobber
+
+      - name: Notify Discord
+        if: needs.meta.outputs.is_tag == 'true'
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          APP_NAME: "CrowdDJ"
+          EMBED_COLOR: "9133302"
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "DISCORD_WEBHOOK_URL is not configured; skipping Discord notification."
+            exit 0
+          fi
+
+          RELEASE_JSON="$(gh release view "$RELEASE_TAG" --json url,body,name,isPrerelease)"
+          RELEASES_JSON="$(gh release list --limit 20 --json tagName)"
+          export RELEASE_JSON RELEASES_JSON
+          python3 - <<'PY' | curl -fsS -H "Content-Type: application/json" --data-binary @- "$DISCORD_WEBHOOK_URL"
+          import datetime
+          import json
+          import os
+          import re
+
+          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+          gh_repo = os.environ["GH_REPO"]
+          app_name = os.environ["APP_NAME"]
+          embed_color = int(os.environ["EMBED_COLOR"])
+          release_tag = os.environ["RELEASE_TAG"]
+          is_prerelease = os.environ.get("IS_PRERELEASE", "false") == "true"
+
+          rel = json.loads(os.environ["RELEASE_JSON"])
+          releases = json.loads(os.environ["RELEASES_JSON"])
+          release_url = rel.get("url") or f"{server_url}/{gh_repo}/releases/tag/{release_tag}"
+          body = rel.get("body") or ""
+
+          m = re.search(r"https://github\.com/[^)\s]+/compare/[^)\s]+", body)
+          if m:
+              compare_url = m.group(0)
+          else:
+              prev_tag = next(
+                  (
+                      r["tagName"]
+                      for r in releases
+                      if r.get("tagName") not in (None, release_tag, "nightly")
+                      and r["tagName"].startswith("v")
+                  ),
+                  None,
+              )
+              if prev_tag:
+                  compare_url = f"{server_url}/{gh_repo}/compare/{prev_tag}...{release_tag}"
+              else:
+                  compare_url = f"{server_url}/{gh_repo}/commits/{release_tag}"
+
+          changelog_url = f"{server_url}/{gh_repo}/blob/{release_tag}/CHANGELOG.md"
+
+          lines = [
+              ln for ln in body.splitlines()
+              if not ln.strip().startswith("**Full Changelog**:")
+          ]
+          while lines and not lines[-1].strip():
+              lines.pop()
+
+          kept = []
+          total = 0
+          truncated = False
+          for ln in lines:
+              add_len = len(ln) + (1 if kept else 0)
+              if total + add_len > 1200:
+                  truncated = True
+                  break
+              kept.append(ln)
+              total += add_len
+
+          description = "\n".join(kept).strip()
+          if truncated:
+              description = (description + "\n…").strip() if description else lines[0][:1199].rstrip() + "…"
+          if not description:
+              description = "New release published on GitHub."
+
+          title = f"{app_name} {release_tag} (Pre-release)" if is_prerelease else f"{app_name} {release_tag}"
+
+          payload = {
+              "embeds": [
+                  {
+                      "title": title,
+                      "url": release_url,
+                      "color": embed_color,
+                      "description": description,
+                      "fields": [
+                          {
+                              "name": "Changes",
+                              "value": f"[Compare Changes]({compare_url}) • [Changelog]({changelog_url})",
+                              "inline": True,
+                          },
+                          {
+                              "name": "Download",
+                              "value": f"[Release Page & Assets]({release_url})",
+                              "inline": True,
+                          },
+                      ],
+                      "footer": {"text": f"{gh_repo} • GitHub Release"},
+                      "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  }
+              ]
+          }
+          print(json.dumps(payload))
+          PY
