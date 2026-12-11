@@ -79,6 +79,7 @@ type MainWindow struct {
 	unplayableStore   *media.UnplayableStore
 	cuedPaused        atomic.Bool
 	stopAfterCurrent  atomic.Bool
+	playMode          atomic.Bool
 }
 
 // NewMainWindow creates and initializes the CrowdDJ main window.
@@ -147,9 +148,7 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 			case platform.ActionSkip:
 				mw.skipCurrent()
 			case platform.ActionPause:
-				mw.player.Pause()
-				mw.updateTransportUI()
-				mw.refreshViews()
+				mw.pausePlaybackInternal()
 			case platform.ActionResume:
 				mw.resumeOrPlay()
 			case platform.ActionStopAfterCurrent:
@@ -407,6 +406,13 @@ func (mw *MainWindow) isPaused() bool {
 	return mw.cuedPaused.Load() || (mw.player != nil && mw.player.IsPaused())
 }
 
+func (mw *MainWindow) isPlaying() bool {
+	if mw.isPaused() {
+		return false
+	}
+	return mw.playMode.Load() || (mw.player != nil && mw.player.IsPlaying())
+}
+
 func (mw *MainWindow) cueInitialTrackPaused() {
 	if mw.player.IsPlaying() || mw.queueMgr.CurrentTrack() != nil {
 		return
@@ -608,7 +614,7 @@ func (mw *MainWindow) resumeOrPlay() {
 	case mw.cuedPaused.Load():
 		curr := mw.queueMgr.CurrentTrack()
 		mw.cuedPaused.Store(false)
-		if curr != nil && curr.IsBackup && mw.cfg.RequestsCutIn && mw.queueMgr.Snapshot().TotalRequestCount > 0 {
+		if curr != nil && curr.IsBackup && mw.cfg.RequestsCutIn && !mw.stopAfterCurrent.Load() && mw.queueMgr.Snapshot().TotalRequestCount > 0 {
 			mw.queueMgr.DiscardCurrentTrack()
 			mw.playNext(true)
 			return
@@ -619,6 +625,7 @@ func (mw *MainWindow) resumeOrPlay() {
 		}
 		mw.playNext(false)
 	case mw.player.IsPaused():
+		mw.playMode.Store(true)
 		mw.player.Resume()
 		mw.updateTransportUI()
 		mw.refreshViews()
@@ -627,11 +634,27 @@ func (mw *MainWindow) resumeOrPlay() {
 	}
 }
 
-func (mw *MainWindow) togglePlayPause() {
-	if mw.player.IsPlaying() {
+func (mw *MainWindow) pausePlaybackInternal() {
+	mw.playMode.Store(false)
+	if mw.player != nil && mw.player.IsPlaying() {
 		mw.player.Pause()
-		mw.updateTransportUI()
-		mw.refreshViews()
+	} else {
+		mw.playGen.Add(1)
+		if mw.curCancel != nil {
+			mw.curCancel()
+			mw.curCancel = nil
+		}
+		if mw.queueMgr.CurrentTrack() != nil {
+			mw.cuedPaused.Store(true)
+		}
+	}
+	mw.updateTransportUI()
+	mw.refreshViews()
+}
+
+func (mw *MainWindow) togglePlayPause() {
+	if mw.isPlaying() {
+		mw.pausePlaybackInternal()
 	} else {
 		mw.resumeOrPlay()
 	}
@@ -646,6 +669,7 @@ func (mw *MainWindow) setStopAfterCurrent(enabled bool) {
 }
 
 func (mw *MainWindow) stopPlaybackInternal() {
+	mw.playMode.Store(false)
 	mw.stopAfterCurrent.Store(false)
 	mw.playGen.Add(1)
 	if mw.curCancel != nil {
@@ -725,7 +749,7 @@ func (mw *MainWindow) updateTransportUI() {
 	}
 	mw.nowSubLbl.SetText(subText)
 
-	if mw.player.IsPlaying() && !mw.isPaused() {
+	if mw.isPlaying() {
 		mw.playPauseBtn.SetIcon(theme.MediaPauseIcon())
 		mw.playPauseBtn.SetTooltip("Pause")
 	} else {
@@ -751,6 +775,8 @@ func (mw *MainWindow) updateTransportUI() {
 func (mw *MainWindow) playNext(forceInterrupt bool) {
 	next, interrupt := mw.queueMgr.NextTrack()
 	if next == nil {
+		mw.playMode.Store(false)
+		mw.stopAfterCurrent.Store(false)
 		mw.cuedPaused.Store(false)
 		if mw.curCancel != nil {
 			mw.curCancel()
@@ -778,6 +804,7 @@ func (mw *MainWindow) startStreamingTrack(next *media.Track) {
 	if next == nil {
 		return
 	}
+	mw.playMode.Store(true)
 	mw.cuedPaused.Store(false)
 	if mw.curCancel != nil {
 		mw.curCancel()
@@ -912,6 +939,7 @@ func (mw *MainWindow) onTrackFinished(currentGen uint64, _ *media.Track) {
 		mw.playNext(false)
 		return
 	}
+	mw.playMode.Store(false)
 	mw.player.Stop()
 	mw.queueMgr.SetCurrentTrack(nil)
 	mw.updateTransportUI()
@@ -946,6 +974,7 @@ func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, 
 		errs := mw.consecutiveErrors.Add(1)
 		stoppedAfter := mw.stopAfterCurrent.Swap(false)
 		if stoppedAfter || errs >= 5 || !mw.cfg.Autoplay {
+			mw.playMode.Store(false)
 			mw.player.Stop()
 			mw.updateTransportUI()
 			mw.refreshViews()
@@ -1164,9 +1193,9 @@ func (mw *MainWindow) SnapshotState() ws.StateSnapshot {
 	accepting := mw.cfg.AcceptingRequests
 	mw.cfgMu.RUnlock()
 	if mw.player != nil {
-		isPlaying = mw.player.IsPlaying()
 		vol = mw.player.Volume()
 	}
+	isPlaying = mw.isPlaying()
 	isPaused = mw.isPaused()
 
 	return ws.StateSnapshot{
@@ -1201,10 +1230,8 @@ func (mw *MainWindow) Play() {
 // Pause pauses currently playing audio.
 func (mw *MainWindow) Pause() {
 	fyne.DoAndWait(func() {
-		if mw.player.IsPlaying() {
-			mw.player.Pause()
-			mw.updateTransportUI()
-			mw.refreshViews()
+		if mw.isPlaying() {
+			mw.pausePlaybackInternal()
 		}
 	})
 }

@@ -405,7 +405,7 @@ func (v *OverlaysTabView) buildNowPlayingCard() *widget.Card {
 	})
 	v.posSelect.SetSelected(curPos)
 
-	displayModes := []string{"While Playing", "On Track Change (10s)", "Always Visible"}
+	displayModes := []string{"While Playing", "While Playing or Paused", "On Track Change (10s)", "Always Visible"}
 	curMode := v.cfg.WebServer.OverlayDisplayMode
 	if curMode == "" {
 		curMode = "While Playing"

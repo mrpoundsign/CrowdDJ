@@ -64,6 +64,7 @@ type CrowdDJPlugin struct {
 	deviceMap   map[string]string // display name -> hex ID
 
 	// Playback & UI state
+	playMu            sync.Mutex
 	cuedPaused        atomic.Bool
 	stopAfterCurrent  atomic.Bool
 	playMode          atomic.Bool
@@ -333,8 +334,9 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
 						Section: "Appearance",
 						Options: []*pluginv1.SelectOption{
-							{Label: "While Playing", Value: "While Playing"},
-							{Label: "Always Visible", Value: "Always Visible"},
+							{Label: "While Playing (Hide When Paused/Stopped)", Value: "While Playing"},
+							{Label: "While Playing or Paused (Hide When Stopped)", Value: "While Playing or Paused"},
+							{Label: "Always Visible (Show Even When Stopped)", Value: "Always Visible"},
 							{Label: "On Track Change (10s)", Value: "On Track Change (10s)"},
 						},
 						DefaultValue: pluginsdk.SetSettingString(nil, "v", "While Playing").GetValues()["v"],
@@ -981,13 +983,7 @@ func (p *CrowdDJPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 	case platform.ActionSkip:
 		p.skipCurrent()
 	case platform.ActionPause:
-		p.mu.RLock()
-		pl := p.player
-		p.mu.RUnlock()
-		if pl != nil {
-			pl.Pause()
-		}
-		_ = p.pushFullSnapshot()
+		p.pausePlayback()
 	case platform.ActionResume:
 		p.resumeOrPlay()
 	case platform.ActionStopAfterCurrent:
@@ -1188,11 +1184,18 @@ func (p *CrowdDJPlugin) isPaused() bool {
 	return p.cuedPaused.Load() || (pl != nil && pl.IsPaused())
 }
 
-func (p *CrowdDJPlugin) isPlaying() bool {
+func (p *CrowdDJPlugin) isAudioStreaming() bool {
 	p.mu.RLock()
 	pl := p.player
 	p.mu.RUnlock()
 	return pl != nil && pl.IsPlaying() && !p.cuedPaused.Load()
+}
+
+func (p *CrowdDJPlugin) isPlaying() bool {
+	if p.isPaused() {
+		return false
+	}
+	return p.playMode.Load() || p.isAudioStreaming()
 }
 
 func (p *CrowdDJPlugin) cueInitialTrackPaused() {
@@ -1373,7 +1376,32 @@ func (p *CrowdDJPlugin) clearBackupPlaylist() {
 	_ = p.pushFullSnapshot()
 }
 
+func (p *CrowdDJPlugin) pausePlayback() {
+	p.playMu.Lock()
+	p.playMode.Store(false)
+	p.mu.RLock()
+	pl := p.player
+	p.mu.RUnlock()
+	if pl != nil && pl.IsPlaying() {
+		pl.Pause()
+	} else if p.queueMgr.CurrentTrack() != nil {
+		p.playGen.Add(1)
+		p.mu.Lock()
+		if p.curCancel != nil {
+			p.curCancel()
+			p.curCancel = nil
+		}
+		p.mu.Unlock()
+		p.cuedPaused.Store(true)
+	}
+	p.playMu.Unlock()
+
+	p.broadcastOverlayIfNeeded(true)
+	_ = p.pushFullSnapshot()
+}
+
 func (p *CrowdDJPlugin) togglePlayPause() {
+	p.playMu.Lock()
 	p.mu.RLock()
 	pl := p.player
 	p.mu.RUnlock()
@@ -1393,14 +1421,17 @@ func (p *CrowdDJPlugin) togglePlayPause() {
 				p.cuedPaused.Store(true)
 			}
 		}
+		p.playMu.Unlock()
 		p.broadcastOverlayIfNeeded(true)
 		_ = p.pushFullSnapshot()
 		return
 	}
+	p.playMu.Unlock()
 	p.resumeOrPlay()
 }
 
 func (p *CrowdDJPlugin) resumeOrPlay() {
+	p.playMu.Lock()
 	p.mu.RLock()
 	pl := p.player
 	p.mu.RUnlock()
@@ -1408,26 +1439,33 @@ func (p *CrowdDJPlugin) resumeOrPlay() {
 	if p.cuedPaused.Load() {
 		curr := p.queueMgr.CurrentTrack()
 		p.cuedPaused.Store(false)
-		if curr != nil && curr.IsBackup && p.cfg.RequestsCutIn && p.queueMgr.Snapshot().TotalRequestCount > 0 {
+		shouldCutIn := curr != nil && curr.IsBackup && p.cfg.RequestsCutIn && !p.stopAfterCurrent.Load() && p.queueMgr.Snapshot().TotalRequestCount > 0
+		if shouldCutIn {
 			p.queueMgr.DiscardCurrentTrack()
+			p.playMu.Unlock()
 			p.playNext(true)
 			return
 		}
 		if curr != nil {
+			p.playMu.Unlock()
 			p.startStreamingTrack(curr)
 			return
 		}
+		p.playMu.Unlock()
 		p.playNext(false)
 		return
 	}
 	if pl != nil && pl.IsPaused() {
 		p.playMode.Store(true)
 		pl.Resume()
+		p.playMu.Unlock()
 		p.broadcastOverlayIfNeeded(true)
 		_ = p.pushFullSnapshot()
 		return
 	}
-	if pl == nil || !pl.IsPlaying() {
+	alreadyPlaying := pl != nil && pl.IsPlaying()
+	p.playMu.Unlock()
+	if !alreadyPlaying {
 		p.playNext(false)
 	}
 }
@@ -1472,8 +1510,13 @@ func (p *CrowdDJPlugin) setStopAfterCurrent(enabled bool) {
 }
 
 func (p *CrowdDJPlugin) stopPlayback() {
+	p.playMu.Lock()
+	p.mu.RLock()
+	pl := p.player
+	p.mu.RUnlock()
+
 	prevTrack := p.queueMgr.CurrentTrack()
-	wasActive := p.playMode.Load() || p.isPlaying() || p.isPaused() || prevTrack != nil
+	wasActive := p.playMode.Load() || (pl != nil && (pl.IsPlaying() || pl.IsPaused())) || p.cuedPaused.Load() || prevTrack != nil
 	wasArmed := p.stopAfterCurrent.Swap(false)
 
 	p.playMode.Store(false)
@@ -1483,7 +1526,6 @@ func (p *CrowdDJPlugin) stopPlayback() {
 		p.curCancel()
 		p.curCancel = nil
 	}
-	pl := p.player
 	p.mu.Unlock()
 
 	wasCued := p.cuedPaused.Swap(false)
@@ -1495,6 +1537,8 @@ func (p *CrowdDJPlugin) stopPlayback() {
 	} else {
 		p.queueMgr.SetCurrentTrack(nil)
 	}
+	p.playMu.Unlock()
+
 	p.broadcastOverlayIfNeeded(true)
 	_ = p.pushFullSnapshot()
 	if wasArmed {
@@ -1506,6 +1550,7 @@ func (p *CrowdDJPlugin) stopPlayback() {
 }
 
 func (p *CrowdDJPlugin) skipCurrent() {
+	p.playMu.Lock()
 	p.consecutiveErrors.Store(0)
 	p.playGen.Add(1)
 	p.mu.Lock()
@@ -1522,10 +1567,12 @@ func (p *CrowdDJPlugin) skipCurrent() {
 	if pl != nil {
 		pl.Stop()
 	}
+	p.playMu.Unlock()
 	p.playNext(true)
 }
 
 func (p *CrowdDJPlugin) playNext(forceInterrupt bool) {
+	p.playMu.Lock()
 	next, interrupt := p.queueMgr.NextTrack()
 	p.mu.RLock()
 	pl := p.player
@@ -1538,6 +1585,7 @@ func (p *CrowdDJPlugin) playNext(forceInterrupt bool) {
 
 		p.playMode.Store(false)
 		p.cuedPaused.Store(false)
+		p.playGen.Add(1)
 		p.mu.Lock()
 		if p.curCancel != nil {
 			p.curCancel()
@@ -1548,6 +1596,8 @@ func (p *CrowdDJPlugin) playNext(forceInterrupt bool) {
 			pl.Stop()
 		}
 		p.queueMgr.SetCurrentTrack(nil)
+		p.playMu.Unlock()
+
 		p.broadcastOverlayIfNeeded(true)
 		_ = p.pushFullSnapshot()
 		if wasArmed {
@@ -1559,9 +1609,11 @@ func (p *CrowdDJPlugin) playNext(forceInterrupt bool) {
 		return
 	}
 	if !forceInterrupt && !interrupt && pl != nil && pl.IsPlaying() {
+		p.playMu.Unlock()
 		return
 	}
 	p.cuedPaused.Store(false)
+	p.playMu.Unlock()
 	p.startStreamingTrack(next)
 }
 
@@ -1569,8 +1621,10 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 	if next == nil {
 		return
 	}
+	p.playMu.Lock()
 	p.playMode.Store(true)
 	p.cuedPaused.Store(false)
+	currentGen := p.playGen.Add(1)
 	p.mu.Lock()
 	if p.curCancel != nil {
 		p.curCancel()
@@ -1578,6 +1632,12 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 	}
 	pl := p.player
 	res := p.resolver
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if pl != nil {
+		ctx, cancel = context.WithCancel(context.Background())
+		p.curCancel = cancel
+	}
 	p.mu.Unlock()
 
 	if pl != nil {
@@ -1587,19 +1647,26 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 		p.queueMgr.SetCurrentTrack(next)
 	}
 	p.voteSkip.Reset(next.ID)
+	p.playMu.Unlock()
+
 	p.broadcastOverlayIfNeeded(true)
 	_ = p.pushFullSnapshot()
-	p.emitTrigger(TriggerTrackStarted, next, nil)
 
 	if pl == nil {
 		return
 	}
 
-	currentGen := p.playGen.Add(1)
-	ctx, cancel := context.WithCancel(context.Background())
-	p.mu.Lock()
-	p.curCancel = cancel
-	p.mu.Unlock()
+	onStarted := func() {
+		p.playMu.Lock()
+		valid := p.playGen.Load() == currentGen && ctx.Err() == nil
+		p.playMu.Unlock()
+		if !valid {
+			return
+		}
+		p.emitTrigger(TriggerTrackStarted, next, nil)
+		p.broadcastOverlayIfNeeded(true)
+		p.pushActionVisuals()
+	}
 
 	go func() {
 		if p.cfg.DelayBetweenVideos > 0 {
@@ -1622,11 +1689,14 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 		}
 
 		if next.StreamURL != "" {
-			if p.playGen.Load() != currentGen {
+			p.playMu.Lock()
+			stale := p.playGen.Load() != currentGen
+			p.playMu.Unlock()
+			if stale {
 				cancel()
 				return
 			}
-			if err := pl.PlayStream(ctx, next.StreamURL, onFinish); err != nil {
+			if err := pl.PlayStreamWithCallbacks(ctx, next.StreamURL, onStarted, onFinish); err != nil {
 				p.handleTrackFailure(currentGen, next, ctx, err)
 			} else {
 				p.pushActionVisuals()
@@ -1642,12 +1712,15 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 			p.handleTrackFailure(currentGen, next, ctx, err)
 			return
 		}
-		if p.playGen.Load() != currentGen {
+		p.playMu.Lock()
+		stale := p.playGen.Load() != currentGen
+		p.playMu.Unlock()
+		if stale {
 			_ = rc.Close()
 			cancel()
 			return
 		}
-		if err := pl.PlayReader(ctx, rc, onFinish); err != nil {
+		if err := pl.PlayReaderWithCallbacks(ctx, rc, onStarted, onFinish); err != nil {
 			p.handleTrackFailure(currentGen, next, ctx, err)
 		} else {
 			p.pushActionVisuals()
@@ -1656,23 +1729,35 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 }
 
 func (p *CrowdDJPlugin) onTrackFinished(currentGen uint64, finished *media.Track) {
+	p.playMu.Lock()
 	if p.playGen.Load() != currentGen {
+		p.playMu.Unlock()
 		return
 	}
 	p.consecutiveErrors.Store(0)
 	stoppedAfter := p.stopAfterCurrent.Swap(false)
-	p.emitTrigger(TriggerTrackEnded, finished, map[string]any{"stoppedAfterCurrent": stoppedAfter})
-
-	p.mu.RLock()
-	pl := p.player
-	p.mu.RUnlock()
-
-	if stoppedAfter {
+	autoplay := p.cfg.Autoplay
+	shouldStop := stoppedAfter || !autoplay
+	if shouldStop {
 		p.playMode.Store(false)
+		p.playGen.Add(1)
+		p.mu.Lock()
+		if p.curCancel != nil {
+			p.curCancel()
+			p.curCancel = nil
+		}
+		pl := p.player
+		p.mu.Unlock()
 		if pl != nil {
 			pl.Stop()
 		}
 		p.queueMgr.SetCurrentTrack(nil)
+	}
+	p.playMu.Unlock()
+
+	p.emitTrigger(TriggerTrackEnded, finished, map[string]any{"stoppedAfterCurrent": stoppedAfter})
+
+	if stoppedAfter {
 		if finished != nil {
 			p.setStatus(fmt.Sprintf("Stopped after %q", finished.Title))
 		}
@@ -1684,16 +1769,11 @@ func (p *CrowdDJPlugin) onTrackFinished(currentGen uint64, finished *media.Track
 		return
 	}
 
-	if p.cfg.Autoplay {
+	if autoplay {
 		p.playNext(false)
 		return
 	}
 
-	p.playMode.Store(false)
-	if pl != nil {
-		pl.Stop()
-	}
-	p.queueMgr.SetCurrentTrack(nil)
 	p.broadcastOverlayIfNeeded(true)
 	_ = p.pushFullSnapshot()
 	p.emitTrigger(TriggerPlaybackStopped, finished, map[string]any{"reason": "autoplay_off"})
@@ -1703,7 +1783,10 @@ func (p *CrowdDJPlugin) handleTrackFailure(currentGen uint64, track *media.Track
 	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 		return
 	}
+
+	p.playMu.Lock()
 	if p.playGen.Load() != currentGen {
+		p.playMu.Unlock()
 		return
 	}
 	p.mu.RLock()
@@ -1720,11 +1803,23 @@ func (p *CrowdDJPlugin) handleTrackFailure(currentGen uint64, track *media.Track
 	p.queueMgr.DiscardCurrentTrack()
 	errs := p.consecutiveErrors.Add(1)
 	stoppedAfter := p.stopAfterCurrent.Swap(false)
-	if stoppedAfter || errs >= 5 || !p.cfg.Autoplay {
+	shouldStop := stoppedAfter || errs >= 5 || !p.cfg.Autoplay
+	if shouldStop {
 		p.playMode.Store(false)
+		p.playGen.Add(1)
+		p.mu.Lock()
+		if p.curCancel != nil {
+			p.curCancel()
+			p.curCancel = nil
+		}
+		p.mu.Unlock()
 		if pl != nil {
 			pl.Stop()
 		}
+	}
+	p.playMu.Unlock()
+
+	if shouldStop {
 		p.broadcastOverlayIfNeeded(true)
 		_ = p.pushFullSnapshot()
 		if stoppedAfter {
@@ -1740,8 +1835,15 @@ func (p *CrowdDJPlugin) handleTrackFailure(currentGen uint64, track *media.Track
 		}
 		return
 	}
+
+	p.broadcastOverlayIfNeeded(true)
+	_ = p.pushFullSnapshot()
 	time.Sleep(300 * time.Millisecond)
-	if p.playGen.Load() == currentGen {
+
+	p.playMu.Lock()
+	stillCurrent := p.playGen.Load() == currentGen
+	p.playMu.Unlock()
+	if stillCurrent {
 		p.playNext(false)
 	}
 }
@@ -1804,7 +1906,7 @@ func (p *CrowdDJPlugin) startSpectrumTicker() {
 				if h == nil {
 					continue
 				}
-				playing := pl != nil && pl.IsPlaying() && !p.cuedPaused.Load()
+				playing := p.isAudioStreaming()
 				if playing {
 					wasPlaying = true
 					raw, _ := json.Marshal(struct {
@@ -1830,13 +1932,13 @@ func (p *CrowdDJPlugin) tickProgressAndOverlay() {
 	}
 
 	curr := p.queueMgr.CurrentTrack()
-	playing := pl.IsPlaying() && !p.cuedPaused.Load()
+	streaming := p.isAudioStreaming()
 	if curr != nil {
 		elapsed := pl.Elapsed()
 		if elapsed > 3*time.Second {
 			p.consecutiveErrors.Store(0)
 		}
-		if playing && h != nil {
+		if streaming && h != nil {
 			var pct float64
 			if curr.Duration > 0 {
 				pct = min(float64(elapsed)/float64(curr.Duration), 1.0)
@@ -1858,7 +1960,7 @@ func (p *CrowdDJPlugin) tickProgressAndOverlay() {
 		}
 	}
 
-	p.broadcastOverlayIfNeeded(playing)
+	p.broadcastOverlayIfNeeded(p.isPlaying())
 	p.pushActionVisuals()
 }
 

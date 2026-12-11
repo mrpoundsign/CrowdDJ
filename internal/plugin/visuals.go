@@ -89,7 +89,7 @@ func buildPlayPauseSVG(playing, paused bool, trackTitle string) (svgURI, title, 
 		title = "Playing"
 		subtitle = truncateTileLabel(trackTitle, 16)
 		if subtitle == "" {
-			subtitle = "Tap to pause"
+			subtitle = "Loading next…"
 		}
 		state = 1
 		icon := `<rect x="50" y="28" width="14" height="44" rx="4" fill="#22C55E"/><rect x="80" y="28" width="14" height="44" rx="4" fill="#22C55E"/>`
@@ -235,7 +235,7 @@ func (p *CrowdDJPlugin) computeActionVisuals() []*pluginv1.ActionVisualState {
 	paused := p.isPaused()
 	snap := p.queueMgr.Snapshot()
 	curr := snap.CurrentTrack
-	playing := p.isPlaying() || (p.playMode.Load() && !paused && curr != nil)
+	playing := p.isPlaying()
 	hasCurr := curr != nil
 	currTitle := ""
 	alreadySaved := false
