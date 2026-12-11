@@ -85,6 +85,7 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 	p.ttsMu.Unlock()
 
 	snap := p.queueMgr.Snapshot()
+	stopAfter := p.stopAfterCurrent.Load()
 
 	// 1. Header bar
 	reqBadge := ui.Badge("req-badge", "Accepting Requests", pluginv1.SemanticTone_TONE_SUCCESS)
@@ -128,6 +129,9 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 		if p.isPaused() {
 			nowSub += " (Paused)"
 		}
+		if stopAfter {
+			nowSub += " • Stopping after this song"
+		}
 		durStr = curr.DurationString()
 		var elapsed time.Duration
 		if pl != nil {
@@ -161,6 +165,15 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 		muteTip = "Unmute"
 	}
 
+	stopAfterLabel := "Stop After"
+	stopAfterImp := pluginv1.ButtonImportance_BUTTON_IMPORTANCE_MEDIUM
+	stopAfterTip := "Stop playing after this song ends"
+	if stopAfter {
+		stopAfterLabel = "Stopping After"
+		stopAfterImp = pluginv1.ButtonImportance_BUTTON_IMPORTANCE_WARNING
+		stopAfterTip = "Armed: playback will stop when this song ends (click to cancel)"
+	}
+
 	transportBar := ui.Padded("tr-pad", ui.VBox("tr-box",
 		ui.Separator("tr-sep"),
 		ui.Border("tr-prog-row", nil, nil, nil,
@@ -179,6 +192,7 @@ func (p *CrowdDJPlugin) buildSnapshot(viewID string, rev uint64) *pluginv1.UISna
 					ui.Button("play-pause", playLabel, ui.WithIcon(playIcon), ui.WithImportance(pluginv1.ButtonImportance_BUTTON_IMPORTANCE_HIGH)),
 					ui.Button("skip-btn", "Skip", ui.WithIcon("skip")),
 					ui.Button("stop-btn", "Stop", ui.WithIcon("stop")),
+					ui.Button("stop-after-btn", stopAfterLabel, ui.WithIcon("stop"), ui.WithImportance(stopAfterImp), ui.WithTooltip(stopAfterTip)),
 					ui.Button("save-backup-btn", "Save Backup", ui.WithIcon("save"), ui.WithButtonDisabled(saveDisabled)),
 				),
 			),
@@ -611,6 +625,8 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		p.skipCurrent()
 	case "stop-btn":
 		p.stopPlayback()
+	case "stop-after-btn":
+		p.setStopAfterCurrent(!p.stopAfterCurrent.Load())
 	case "save-backup-btn":
 		if curr := p.queueMgr.CurrentTrack(); curr != nil {
 			if err := p.saveTrackToBackup(curr); err != nil {

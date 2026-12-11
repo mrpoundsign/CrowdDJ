@@ -78,6 +78,30 @@ func TestCommandProcessorCommands(t *testing.T) {
 	if !r.Handled || r.Action != ActionVolume || r.VolumeTarget != 0.5 {
 		t.Fatalf("expected volume target 0.5, got %v", r.VolumeTarget)
 	}
+
+	// Non-mod !stopafter should be ignored
+	r = proc.ProcessMessage(ctx, "viewer1", []string{"everyone"}, "!stopafter", false)
+	if r.Handled {
+		t.Fatalf("expected non-mod !stopafter to be ignored")
+	}
+
+	// Mod !stopafter toggle
+	r = proc.ProcessMessage(ctx, "modUser", []string{"moderator"}, "!stopafter", false)
+	if !r.Handled || r.Action != ActionStopAfterCurrent || r.StopAfterCurrent != nil {
+		t.Fatalf("expected mod !stopafter toggle, got handled=%v action=%v target=%v", r.Handled, r.Action, r.StopAfterCurrent)
+	}
+
+	// Mod !stopafter on
+	r = proc.ProcessMessage(ctx, "modUser", []string{"moderator"}, "!stopafter on", false)
+	if !r.Handled || r.Action != ActionStopAfterCurrent || r.StopAfterCurrent == nil || !*r.StopAfterCurrent {
+		t.Fatalf("expected mod !stopafter on to set true, got handled=%v action=%v target=%v", r.Handled, r.Action, r.StopAfterCurrent)
+	}
+
+	// Mod !stopafter off
+	r = proc.ProcessMessage(ctx, "modUser", []string{"moderator"}, "!stopafter off", false)
+	if !r.Handled || r.Action != ActionStopAfterCurrent || r.StopAfterCurrent == nil || *r.StopAfterCurrent {
+		t.Fatalf("expected mod !stopafter off to set false, got handled=%v action=%v target=%v", r.Handled, r.Action, r.StopAfterCurrent)
+	}
 }
 
 func TestSimulator(t *testing.T) {

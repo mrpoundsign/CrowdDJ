@@ -1096,3 +1096,76 @@ func TestImportBackupPlaylist_ErrorLeavesBacklogIntact(t *testing.T) {
 		t.Errorf("expected 0 backup tracks after failed import, got %d", got)
 	}
 }
+
+func TestMainWindowStopAfterCurrent(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.Autoplay = true
+	cfg.RequestsCutIn = true
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, &blockingMockResolver{MockResolver: media.NewMockResolver()})
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp: %v", err)
+	}
+	defer mw.Close()
+
+	tr1 := &media.Track{ID: "sa-1", Title: "Current Song", Artist: "Artist 1", Duration: 3 * time.Minute, IsBackup: true, Requester: "Backup Playlist"}
+	tr2 := &media.Track{ID: "sa-2", Title: "Queued Song", Artist: "Artist 2", Duration: 3 * time.Minute, Requester: "viewer1"}
+	mw.queueMgr.SetCurrentTrack(tr1)
+	mw.queueMgr.AddStreamerRequest(tr2)
+
+	// Toggle via ws.Controller
+	mw.SetStopAfterCurrent(nil, true)
+	if !mw.stopAfterCurrent.Load() || !mw.SnapshotState().StopAfterCurrent {
+		t.Fatalf("expected StopAfterCurrent to be true after toggle")
+	}
+	if mw.stopAfterBtn == nil || mw.stopAfterBtn.Text != "Stopping After" {
+		t.Fatalf("expected stopAfterBtn text 'Stopping After', got %v", mw.stopAfterBtn)
+	}
+	if !strings.Contains(mw.nowSubLbl.Text, "Stopping after this song") {
+		t.Fatalf("expected subtitle to indicate stopping after this song, got %q", mw.nowSubLbl.Text)
+	}
+
+	// While armed, RequestsCutIn chat !sr should NOT interrupt current track
+	mw.simulator.Send("viewer2", "subscriber", "!sr rick")
+	if curr := mw.queueMgr.CurrentTrack(); curr == nil || curr.ID != "sa-1" {
+		t.Fatalf("expected current track to remain sa-1 while armed, got %+v", curr)
+	}
+
+	// Simulate natural track completion for current generation -> stops instead of playing next
+	gen := mw.playGen.Load()
+	fyne.DoAndWait(func() {
+		mw.onTrackFinished(gen, tr1)
+	})
+
+	if mw.stopAfterCurrent.Load() {
+		t.Fatalf("expected stopAfterCurrent to disarm after track finish")
+	}
+	if curr := mw.queueMgr.CurrentTrack(); curr != nil {
+		t.Fatalf("expected CurrentTrack to be nil after stopping, got %+v", curr)
+	}
+	snap := mw.queueMgr.Snapshot()
+	if len(snap.History) == 0 || snap.History[0].ID != "sa-1" {
+		t.Fatalf("expected sa-1 to move to history, got %+v", snap.History)
+	}
+	if snap.TotalRequestCount != 2 {
+		t.Fatalf("expected queued tracks to remain untouched (2), got %d", snap.TotalRequestCount)
+	}
+	if mw.stopAfterBtn.Text != "After Song" {
+		t.Fatalf("expected stopAfterBtn text reset to 'After Song', got %q", mw.stopAfterBtn.Text)
+	}
+
+	// Explicit enable then manual stopPlaybackInternal disarms
+	en := true
+	mw.SetStopAfterCurrent(&en, false)
+	if !mw.stopAfterCurrent.Load() {
+		t.Fatalf("expected StopAfterCurrent true after explicit enable")
+	}
+	fyne.DoAndWait(func() {
+		mw.stopPlaybackInternal()
+	})
+	if mw.stopAfterCurrent.Load() {
+		t.Fatalf("expected stopPlaybackInternal to clear stopAfterCurrent")
+	}
+}

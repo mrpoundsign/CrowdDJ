@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +36,15 @@ func (stubResolver) OpenAudioStream(context.Context, string) (io.ReadCloser, err
 }
 func (stubResolver) FetchPlaylist(context.Context, string) ([]*media.Track, error) {
 	return nil, nil
+}
+
+type blockingStubResolver struct {
+	stubResolver
+}
+
+func (blockingStubResolver) OpenAudioStream(ctx context.Context, _ string) (io.ReadCloser, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 func TestCrowdDJPluginManifestUIAndDucking(t *testing.T) {
@@ -713,4 +724,277 @@ func TestCrowdDJPluginManifestVersionMatchesPluginJSON(t *testing.T) {
 	defer func() { _ = p.Shutdown() }()
 
 	require.Equal(t, disk.Version, p.Manifest().GetVersion())
+}
+
+func TestCrowdDJPluginStopAfterCurrentActionAndUI(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	p := NewCrowdDJPlugin(cfg, nil, stubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	man := p.Manifest()
+	var stopAfterAction *pluginv1.ActionDescriptor
+	for _, act := range man.GetActions() {
+		if act.GetId() == "stop_after_current" {
+			stopAfterAction = act
+			break
+		}
+	}
+	require.NotNil(t, stopAfterAction)
+	require.True(t, stopAfterAction.GetHideTitle())
+	require.True(t, strings.HasPrefix(stopAfterAction.GetDefaultImage(), "data:image/svg+xml;utf8,"))
+	require.Len(t, stopAfterAction.GetParamsSchema(), 1)
+	require.Equal(t, "mode", stopAfterAction.GetParamsSchema()[0].GetKey())
+	require.Equal(t, pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT, stopAfterAction.GetParamsSchema()[0].GetType())
+
+	trigIDs := make([]string, 0, len(man.GetTriggers()))
+	for _, tr := range man.GetTriggers() {
+		trigIDs = append(trigIDs, tr.GetId())
+	}
+	require.ElementsMatch(t, []string{
+		TriggerStopAfterCurrentTriggered,
+		TriggerStopAfterCurrentChanged,
+		TriggerTrackStarted,
+		TriggerTrackEnded,
+		TriggerPlaybackStopped,
+	}, trigIDs)
+
+	findStopAfterVisual := func() *pluginv1.ActionVisualState {
+		for _, st := range p.computeActionVisuals() {
+			if st.GetActionId() == "stop_after_current" {
+				return st
+			}
+		}
+		return nil
+	}
+
+	// Initially unarmed
+	require.False(t, p.stopAfterCurrent.Load())
+	vOff := findStopAfterVisual()
+	require.NotNil(t, vOff)
+	require.Equal(t, int32(0), vOff.GetState())
+	require.Equal(t, "Off", vOff.GetSubtitle())
+
+	// Toggle via RunAction -> armed
+	resp, err := p.RunAction(&pluginv1.RunActionRequest{ActionId: "stop_after_current"})
+	require.NoError(t, err)
+	require.True(t, resp.GetContinueChain())
+	require.True(t, p.stopAfterCurrent.Load())
+	require.True(t, resp.GetUpdatedArgs().GetArgs()["stopAfterCurrent"].GetBoolVal())
+
+	vOn := findStopAfterVisual()
+	require.NotNil(t, vOn)
+	require.Equal(t, int32(1), vOn.GetState())
+	require.Equal(t, "ARMED", vOn.GetSubtitle())
+
+	// Set current track and check declarative UI snapshot reflects armed state
+	p.queueMgr.SetCurrentTrack(&media.Track{ID: "t1", Title: "Song One", Artist: "Artist", Duration: 2 * time.Minute, Requester: "viewer"})
+	snap, err := p.RenderView("player")
+	require.NoError(t, err)
+	stopAfterBtn := findUINode(snap.GetRoot(), "stop-after-btn")
+	require.NotNil(t, stopAfterBtn)
+	require.Equal(t, "Stopping After", stopAfterBtn.GetButton().GetLabel())
+	require.Equal(t, pluginv1.ButtonImportance_BUTTON_IMPORTANCE_WARNING, stopAfterBtn.GetButton().GetImportance())
+	nowSub := findUINode(snap.GetRoot(), "now-sub")
+	require.NotNil(t, nowSub)
+	require.Contains(t, nowSub.GetText().GetText(), "Stopping after this song")
+
+	// Explicit mode=disable -> disarmed
+	resp, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "stop_after_current",
+		Args:     pluginsdk.ActionArgsFromMap(map[string]any{"mode": "disable"}),
+	})
+	require.NoError(t, err)
+	require.False(t, p.stopAfterCurrent.Load())
+	require.False(t, resp.GetUpdatedArgs().GetArgs()["stopAfterCurrent"].GetBoolVal())
+
+	// Explicit mode=enable -> armed, then UI button click toggles off
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "stop_after_current",
+		Args:     pluginsdk.ActionArgsFromMap(map[string]any{"mode": "enable"}),
+	})
+	require.NoError(t, err)
+	require.True(t, p.stopAfterCurrent.Load())
+
+	_, err = p.OnUIEvent(&pluginv1.UIEvent{
+		ViewId: "player",
+		NodeId: "stop-after-btn",
+		Kind:   pluginv1.UIEventKind_UI_EVENT_KIND_CLICK,
+	})
+	require.NoError(t, err)
+	require.False(t, p.stopAfterCurrent.Load())
+
+	// Explicit enabled=true via RunAction
+	_, err = p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "stop_after_current",
+		Args:     pluginsdk.ActionArgsFromMap(map[string]any{"enabled": true}),
+	})
+	require.NoError(t, err)
+	require.True(t, p.stopAfterCurrent.Load())
+}
+
+func TestCrowdDJPluginStopAfterCurrentTriggersPipeE2E(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.Autoplay = true
+	cfg.RequestsCutIn = true
+	p := NewCrowdDJPlugin(cfg, nil, blockingStubResolver{})
+
+	hostConn, pluginConn := net.Pipe()
+	defer func() { _ = hostConn.Close() }()
+	defer func() { _ = pluginConn.Close() }()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- pluginsdk.ServeConn(pluginConn, p)
+	}()
+
+	type capturedTrigger struct {
+		id   string
+		args map[string]any
+	}
+	var trigMu sync.Mutex
+	var triggers []capturedTrigger
+	ackCh := make(chan *pluginv1.PluginEnvelope, 16)
+	var writeMu sync.Mutex
+
+	sendToPlugin := func(env *pluginv1.HostEnvelope) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		require.NoError(t, pluginsdk.WriteFrame(hostConn, env))
+	}
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			var pEnv pluginv1.PluginEnvelope
+			if err := pluginsdk.ReadFrame(hostConn, &pEnv); err != nil {
+				return
+			}
+			switch pay := pEnv.Payload.(type) {
+			case *pluginv1.PluginEnvelope_EmitTrigger:
+				trigMu.Lock()
+				triggers = append(triggers, capturedTrigger{
+					id:   pay.EmitTrigger.GetTriggerId(),
+					args: pluginsdk.ActionArgsToMap(pay.EmitTrigger.GetArgs()),
+				})
+				trigMu.Unlock()
+				sendToPlugin(&pluginv1.HostEnvelope{
+					RequestId: pEnv.GetRequestId(),
+					Payload:   &pluginv1.HostEnvelope_HostCallResponse{HostCallResponse: &pluginv1.HostCallResponse{Ok: true}},
+				})
+			case *pluginv1.PluginEnvelope_Log,
+				*pluginv1.PluginEnvelope_GetGlobalSettings,
+				*pluginv1.PluginEnvelope_SaveGlobalSettings,
+				*pluginv1.PluginEnvelope_PushUiSnapshot,
+				*pluginv1.PluginEnvelope_PushUiPatch,
+				*pluginv1.PluginEnvelope_OverlayBroadcast,
+				*pluginv1.PluginEnvelope_UpdateActionVisual:
+				sendToPlugin(&pluginv1.HostEnvelope{
+					RequestId: pEnv.GetRequestId(),
+					Payload:   &pluginv1.HostEnvelope_HostCallResponse{HostCallResponse: &pluginv1.HostCallResponse{Ok: true}},
+				})
+			default:
+				ackCh <- &pEnv
+			}
+		}
+	}()
+
+	sendToPlugin(&pluginv1.HostEnvelope{
+		RequestId: 1,
+		Payload:   &pluginv1.HostEnvelope_Init{Init: &pluginv1.InitRequest{}},
+	})
+	initAck := <-ackCh
+	require.True(t, initAck.GetAck().GetOk())
+
+	t1 := &media.Track{ID: "tr-1", Title: "Song One", Artist: "Artist A", Duration: 180 * time.Second, IsBackup: true, Requester: "Backup Playlist"}
+	t2 := &media.Track{ID: "tr-2", Title: "Song Two", Artist: "Artist B", Duration: 200 * time.Second, Requester: "viewer1"}
+	p.queueMgr.AddStreamerRequest(t2)
+
+	// Start track 1 -> emits crowddj_track_started
+	p.startStreamingTrack(t1)
+	gen := p.playGen.Load()
+
+	// Arm stop after current -> emits crowddj_stop_after_current_changed(enabled=true)
+	sendToPlugin(&pluginv1.HostEnvelope{
+		RequestId: 2,
+		Payload: &pluginv1.HostEnvelope_RunAction{
+			RunAction: &pluginv1.RunActionRequest{
+				ActionId: "stop_after_current",
+				Args:     pluginsdk.ActionArgsFromMap(map[string]any{"mode": "enable"}),
+			},
+		},
+	})
+	raAck := <-ackCh
+	require.True(t, raAck.GetRunActionResponse().GetContinueChain())
+
+	// Incoming !sr with RequestsCutIn=true while armed must NOT cut in ahead of current track
+	require.NoError(t, p.OnEvent(&pluginv1.StreamEvent{
+		Platform: "twitch",
+		Kind:     "message",
+		UserName: "viewer2",
+		Text:     "!sr neon nights",
+	}))
+	require.Equal(t, "tr-1", p.queueMgr.CurrentTrack().ID)
+
+	// Natural completion of track 1 stops playback and fires triggers without starting track 2
+	p.onTrackFinished(gen, t1)
+
+	require.False(t, p.stopAfterCurrent.Load())
+	require.False(t, p.playMode.Load())
+	require.Nil(t, p.queueMgr.CurrentTrack())
+	snap := p.queueMgr.Snapshot()
+	require.Len(t, snap.History, 1)
+	require.Equal(t, "tr-1", snap.History[0].ID)
+	require.Equal(t, 2, snap.TotalRequestCount)
+
+	// Arm again then manually stop -> disarms and emits changed(false) + playback_stopped(manual)
+	p.queueMgr.SetCurrentTrack(t2)
+	p.playMode.Store(true)
+	p.setStopAfterCurrent(true)
+	p.stopPlayback()
+	require.False(t, p.stopAfterCurrent.Load())
+
+	sendToPlugin(&pluginv1.HostEnvelope{
+		RequestId: 3,
+		Payload:   &pluginv1.HostEnvelope_Shutdown{Shutdown: &pluginv1.ShutdownRequest{}},
+	})
+	sdAck := <-ackCh
+	require.True(t, sdAck.GetAck().GetOk())
+	require.NoError(t, <-serveDone)
+	_ = hostConn.Close()
+	<-readerDone
+
+	trigMu.Lock()
+	defer trigMu.Unlock()
+
+	expectedOrder := []string{
+		TriggerTrackStarted,
+		TriggerStopAfterCurrentChanged,
+		TriggerTrackEnded,
+		TriggerStopAfterCurrentChanged,
+		TriggerStopAfterCurrentTriggered,
+		TriggerPlaybackStopped,
+		TriggerStopAfterCurrentChanged,
+		TriggerStopAfterCurrentChanged,
+		TriggerPlaybackStopped,
+	}
+	gotIDs := make([]string, len(triggers))
+	for i, tr := range triggers {
+		gotIDs[i] = tr.id
+	}
+	require.Equal(t, expectedOrder, gotIDs)
+	require.Equal(t, true, triggers[1].args["enabled"])
+	require.Equal(t, "tr-1", triggers[2].args["trackId"])
+	require.Equal(t, true, triggers[2].args["stoppedAfterCurrent"])
+	require.Equal(t, false, triggers[3].args["enabled"])
+	require.Equal(t, "stop_after_current", triggers[4].args["reason"])
+	require.Equal(t, "Song One", triggers[4].args["title"])
+	require.Equal(t, "stop_after_current", triggers[5].args["reason"])
+	require.Equal(t, false, triggers[7].args["enabled"])
+	require.Equal(t, "manual", triggers[8].args["reason"])
 }

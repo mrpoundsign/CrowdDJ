@@ -775,6 +775,8 @@ func (c *realCountingController) StopPlayback() {
 	c.currentTrack = nil
 }
 
+func (c *realCountingController) SetStopAfterCurrent(_ *bool, _ bool) {}
+
 func (c *realCountingController) Skip() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

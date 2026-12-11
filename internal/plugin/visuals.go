@@ -40,6 +40,9 @@ func defaultActionSVG(actionID string) string {
 	case "stop":
 		s, _, _, _ := buildStopSVG(false)
 		return s
+	case "stop_after_current":
+		s, _, _, _, _ := buildStopAfterCurrentSVG(false)
+		return s
 	case "save_backup":
 		s, _, _, _ := buildSaveBackupSVG(false, false)
 		return s
@@ -185,6 +188,23 @@ func buildStopSVG(active bool) (svgURI, title, subtitle, color string) {
 	return renderTileSVG(color, icon, "STOP", subtitle), title, subtitle, color
 }
 
+func buildStopAfterCurrentSVG(armed bool) (svgURI, title, subtitle, color string, state int32) {
+	if armed {
+		color = "#F59E0B"
+		title = "Stop After"
+		subtitle = "ARMED"
+		state = 1
+		icon := `<rect x="42" y="30" width="38" height="38" rx="6" fill="#F59E0B"/><rect x="90" y="28" width="8" height="42" rx="3" fill="#F59E0B"/>`
+		return renderTileSVG(color, icon, "STOP AFTER", subtitle), title, subtitle, color, state
+	}
+	color = "#64748B"
+	title = "Stop After"
+	subtitle = "Off"
+	state = 0
+	icon := `<rect x="42" y="30" width="38" height="38" rx="6" fill="#64748B"/><rect x="90" y="28" width="8" height="42" rx="3" fill="#64748B"/>`
+	return renderTileSVG(color, icon, "STOP AFTER", subtitle), title, subtitle, color, state
+}
+
 func buildSaveBackupSVG(hasCurr, alreadySaved bool) (svgURI, title, subtitle, color string) {
 	color = "#F59E0B"
 	title = "Save"
@@ -229,6 +249,7 @@ func (p *CrowdDJPlugin) computeActionVisuals() []*pluginv1.ActionVisualState {
 	reqImg, reqTitle, reqSub, reqColor, reqState := buildRequestsSVG(accepting, len(snap.RequestQueue))
 	volImg, volTitle, volSub, volColor, volFeedback := buildVolumeSVG(volPct, muted)
 	stopImg, stopTitle, stopSub, stopColor := buildStopSVG(hasCurr || playing || paused)
+	stopAfterImg, stopAfterTitle, stopAfterSub, stopAfterColor, stopAfterState := buildStopAfterCurrentSVG(p.stopAfterCurrent.Load())
 	saveImg, saveTitle, saveSub, saveColor := buildSaveBackupSVG(hasCurr, alreadySaved)
 
 	muteState := int32(0)
@@ -291,6 +312,15 @@ func (p *CrowdDJPlugin) computeActionVisuals() []*pluginv1.ActionVisualState {
 			Color:           stopColor,
 			BackgroundColor: "#0F172A",
 			ImageDataUri:    stopImg,
+		},
+		{
+			ActionId:        "stop_after_current",
+			Title:           stopAfterTitle,
+			Subtitle:        stopAfterSub,
+			Color:           stopAfterColor,
+			BackgroundColor: "#0F172A",
+			ImageDataUri:    stopAfterImg,
+			State:           stopAfterState,
 		},
 		{
 			ActionId:        "save_backup",
