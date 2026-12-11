@@ -548,6 +548,12 @@ const nowPlayingOverlayHTML = `<!DOCTYPE html>
         if (!trackChangeTimer) {
           card.classList.remove('visible');
         }
+      } else if (mode.includes('paused') || mode.includes('stopped')) {
+        if (currentState && currentState.current_track && (isPlaying || currentState.paused)) {
+          card.classList.add('visible');
+        } else {
+          card.classList.remove('visible');
+        }
       } else {
         // Default: "While Playing"
         if (isPlaying && currentState && currentState.current_track) {
@@ -1051,7 +1057,8 @@ const overlayDesignerHTML = `<!DOCTYPE html>
         <div class="form-group">
           <label for="sel-mode">Display Mode</label>
           <select id="sel-mode" onchange="previewStyle()">
-            <option value="While Playing">While Playing (Hides when paused/idle)</option>
+            <option value="While Playing">While Playing (Hides when paused/stopped)</option>
+            <option value="While Playing or Paused">While Playing or Paused (Hides when stopped)</option>
             <option value="On Track Change (10s)">On Track Change (Slides in for 10s)</option>
             <option value="Always Visible">Always Visible</option>
           </select>

@@ -2,7 +2,9 @@ package plugin
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -45,6 +47,74 @@ type blockingStubResolver struct {
 func (blockingStubResolver) OpenAudioStream(ctx context.Context, _ string) (io.ReadCloser, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+type waveBlockingReader struct {
+	ctx    context.Context
+	hdr    []byte
+	pos    int
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newWaveBlockingReader(ctx context.Context) *waveBlockingReader {
+	// 1.5s of 48kHz stereo 16-bit PCM silence (exceeds PlayReader's 1.0s prebuffer cushion)
+	pcmLen := 48000 * 2 * 2 * 3 / 2
+	totalDataLen := uint32(10 * 1024 * 1024)
+	buf := make([]byte, 44+pcmLen)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], 36+totalDataLen)
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], 2)
+	binary.LittleEndian.PutUint32(buf[24:28], 48000)
+	binary.LittleEndian.PutUint32(buf[28:32], 48000*2*2)
+	binary.LittleEndian.PutUint16(buf[32:34], 4)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], totalDataLen)
+	return &waveBlockingReader{
+		ctx:    ctx,
+		hdr:    buf,
+		closed: make(chan struct{}),
+	}
+}
+
+func (r *waveBlockingReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.hdr) {
+		n := copy(p, r.hdr[r.pos:])
+		r.pos += n
+		return n, nil
+	}
+	select {
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	case <-r.closed:
+		return 0, io.EOF
+	}
+}
+
+func (r *waveBlockingReader) Close() error {
+	r.once.Do(func() { close(r.closed) })
+	return nil
+}
+
+type waveBlockingStubResolver struct {
+	stubResolver
+}
+
+func (waveBlockingStubResolver) OpenAudioStream(ctx context.Context, _ string) (io.ReadCloser, error) {
+	return newWaveBlockingReader(ctx), nil
+}
+
+type failingStreamStubResolver struct {
+	stubResolver
+}
+
+func (failingStreamStubResolver) OpenAudioStream(_ context.Context, _ string) (io.ReadCloser, error) {
+	return nil, errors.New("stream open failed")
 }
 
 func TestCrowdDJPluginManifestUIAndDucking(t *testing.T) {
@@ -841,7 +911,7 @@ func TestCrowdDJPluginStopAfterCurrentTriggersPipeE2E(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Autoplay = true
 	cfg.RequestsCutIn = true
-	p := NewCrowdDJPlugin(cfg, nil, blockingStubResolver{})
+	p := NewCrowdDJPlugin(cfg, nil, waveBlockingStubResolver{})
 
 	hostConn, pluginConn := net.Pipe()
 	defer func() { _ = hostConn.Close() }()
@@ -915,9 +985,14 @@ func TestCrowdDJPluginStopAfterCurrentTriggersPipeE2E(t *testing.T) {
 	t2 := &media.Track{ID: "tr-2", Title: "Song Two", Artist: "Artist B", Duration: 200 * time.Second, Requester: "viewer1"}
 	p.queueMgr.AddStreamerRequest(t2)
 
-	// Start track 1 -> emits crowddj_track_started
+	// Start track 1 -> emits crowddj_track_started only after playback actually begins
 	p.startStreamingTrack(t1)
 	gen := p.playGen.Load()
+	require.Eventually(t, func() bool {
+		trigMu.Lock()
+		defer trigMu.Unlock()
+		return len(triggers) >= 1 && triggers[0].id == TriggerTrackStarted
+	}, 3*time.Second, 10*time.Millisecond)
 
 	// Arm stop after current -> emits crowddj_stop_after_current_changed(enabled=true)
 	sendToPlugin(&pluginv1.HostEnvelope{
@@ -997,4 +1072,143 @@ func TestCrowdDJPluginStopAfterCurrentTriggersPipeE2E(t *testing.T) {
 	require.Equal(t, "stop_after_current", triggers[5].args["reason"])
 	require.Equal(t, false, triggers[7].args["enabled"])
 	require.Equal(t, "manual", triggers[8].args["reason"])
+}
+
+func TestCrowdDJPluginPlaybackSessionAndEdgeCases(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	// 1. Stream-open failure must NOT emit TriggerTrackStarted; playback session stays consistent.
+	cfgFail := config.DefaultConfig()
+	cfgFail.Autoplay = false
+	pFail := NewCrowdDJPlugin(cfgFail, nil, failingStreamStubResolver{})
+
+	hostConn, pluginConn := net.Pipe()
+	defer func() { _ = hostConn.Close() }()
+	defer func() { _ = pluginConn.Close() }()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- pluginsdk.ServeConn(pluginConn, pFail)
+	}()
+
+	var trigMu sync.Mutex
+	var trigIDs []string
+	ackCh := make(chan *pluginv1.PluginEnvelope, 16)
+	var writeMu sync.Mutex
+	sendToPlugin := func(env *pluginv1.HostEnvelope) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		require.NoError(t, pluginsdk.WriteFrame(hostConn, env))
+	}
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			var pEnv pluginv1.PluginEnvelope
+			if err := pluginsdk.ReadFrame(hostConn, &pEnv); err != nil {
+				return
+			}
+			switch pay := pEnv.Payload.(type) {
+			case *pluginv1.PluginEnvelope_EmitTrigger:
+				trigMu.Lock()
+				trigIDs = append(trigIDs, pay.EmitTrigger.GetTriggerId())
+				trigMu.Unlock()
+				sendToPlugin(&pluginv1.HostEnvelope{
+					RequestId: pEnv.GetRequestId(),
+					Payload:   &pluginv1.HostEnvelope_HostCallResponse{HostCallResponse: &pluginv1.HostCallResponse{Ok: true}},
+				})
+			case *pluginv1.PluginEnvelope_Log,
+				*pluginv1.PluginEnvelope_GetGlobalSettings,
+				*pluginv1.PluginEnvelope_SaveGlobalSettings,
+				*pluginv1.PluginEnvelope_PushUiSnapshot,
+				*pluginv1.PluginEnvelope_PushUiPatch,
+				*pluginv1.PluginEnvelope_OverlayBroadcast,
+				*pluginv1.PluginEnvelope_UpdateActionVisual:
+				sendToPlugin(&pluginv1.HostEnvelope{
+					RequestId: pEnv.GetRequestId(),
+					Payload:   &pluginv1.HostEnvelope_HostCallResponse{HostCallResponse: &pluginv1.HostCallResponse{Ok: true}},
+				})
+			default:
+				ackCh <- &pEnv
+			}
+		}
+	}()
+
+	sendToPlugin(&pluginv1.HostEnvelope{RequestId: 1, Payload: &pluginv1.HostEnvelope_Init{Init: &pluginv1.InitRequest{}}})
+	require.True(t, (<-ackCh).GetAck().GetOk())
+
+	pFail.startStreamingTrack(&media.Track{ID: "fail-1", Title: "Broken", Artist: "Nobody", Duration: time.Minute})
+	require.Eventually(t, func() bool {
+		trigMu.Lock()
+		defer trigMu.Unlock()
+		return len(trigIDs) >= 1
+	}, 3*time.Second, 10*time.Millisecond)
+
+	sendToPlugin(&pluginv1.HostEnvelope{RequestId: 2, Payload: &pluginv1.HostEnvelope_Shutdown{Shutdown: &pluginv1.ShutdownRequest{}}})
+	require.True(t, (<-ackCh).GetAck().GetOk())
+	require.NoError(t, <-serveDone)
+	_ = hostConn.Close()
+	<-readerDone
+
+	trigMu.Lock()
+	require.NotContains(t, trigIDs, TriggerTrackStarted)
+	require.Contains(t, trigIDs, TriggerPlaybackStopped)
+	trigMu.Unlock()
+
+	// 2. Resuming cued backup track while Stop After is armed must NOT cut in to viewer request.
+	cfg := config.DefaultConfig()
+	cfg.Autoplay = true
+	cfg.RequestsCutIn = true
+	p := NewCrowdDJPlugin(cfg, nil, blockingStubResolver{})
+	require.NoError(t, p.Init(nil))
+	defer func() { _ = p.Shutdown() }()
+
+	backup := &media.Track{ID: "bkp-1", Title: "Backup Cue", Artist: "Bkp", Duration: 2 * time.Minute, IsBackup: true, Requester: "Backup Playlist"}
+	req := &media.Track{ID: "req-1", Title: "Viewer Req", Artist: "Viewer", Duration: 2 * time.Minute, Requester: "viewer1"}
+	p.queueMgr.SetCurrentTrack(backup)
+	p.cuedPaused.Store(true)
+	p.queueMgr.AddStreamerRequest(req)
+	p.setStopAfterCurrent(true)
+
+	p.resumeOrPlay()
+	require.Equal(t, "bkp-1", p.queueMgr.CurrentTrack().ID)
+	require.True(t, p.isPlaying())
+
+	// 3. Stale generation completion cannot consume a newer Stop After arm or stop the current track.
+	staleGen := p.playGen.Load() - 1
+	p.onTrackFinished(staleGen, backup)
+	require.True(t, p.stopAfterCurrent.Load())
+	require.Equal(t, "bkp-1", p.queueMgr.CurrentTrack().ID)
+
+	// 4. Continuous playMode visual stays Playing even when CurrentTrack is momentarily nil between retries.
+	p.queueMgr.DiscardCurrentTrack()
+	p.playMode.Store(true)
+	require.True(t, p.isPlaying())
+	var ppVis *pluginv1.ActionVisualState
+	for _, st := range p.computeActionVisuals() {
+		if st.GetActionId() == "play_pause" {
+			ppVis = st
+			break
+		}
+	}
+	require.NotNil(t, ppVis)
+	require.Equal(t, "Playing", ppVis.GetTitle())
+	require.Equal(t, "#22C55E", ppVis.GetColor())
+
+	// ActionPause clears playMode.
+	p.pausePlayback()
+	require.False(t, p.playMode.Load())
+	require.False(t, p.isPlaying())
+
+	// 5. Overlay display_mode schema & HTML include "While Playing or Paused" (hide when stopped).
+	man := p.Manifest()
+	var modeOpts []string
+	for _, f := range man.GetOverlayWidgets()[0].GetStyleSchema() {
+		if f.GetKey() == "display_mode" {
+			for _, o := range f.GetOptions() {
+				modeOpts = append(modeOpts, o.GetValue())
+			}
+		}
+	}
+	require.Contains(t, modeOpts, "While Playing or Paused")
+	require.Contains(t, string(nowPlayingOverlayHTML), "currentState.paused")
 }

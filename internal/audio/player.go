@@ -358,6 +358,13 @@ func (p *StreamPlayer) DecodedDuration() time.Duration {
 // PlayReader decodes an audio stream (WebM/Opus, Ogg/Opus, or WAV) directly in-process
 // and plays it through the active audio output device without external binaries.
 func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinished func(err error)) error {
+	return p.PlayReaderWithCallbacks(ctx, r, nil, onFinished)
+}
+
+// PlayReaderWithCallbacks decodes an audio stream and invokes onStarted once playback
+// actually begins (jitter buffer filled or short stream decoded with >0 frames), and
+// onFinished when playback drains or fails.
+func (p *StreamPlayer) PlayReaderWithCallbacks(ctx context.Context, r io.ReadCloser, onStarted func(), onFinished func(err error)) error {
 	p.Stop()
 
 	if r == nil {
@@ -391,6 +398,13 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 		const prebufferSamples = SampleRate * Channels * 1     // 1.0s jitter cushion
 		const maxLookaheadSamples = SampleRate * Channels * 15 // 15 seconds lookahead cap
 		var bufferedEnough bool
+		var startedOnce bool
+		notifyStarted := func() {
+			if !startedOnce && onStarted != nil && streamCtx.Err() == nil {
+				startedOnce = true
+				onStarted()
+			}
+		}
 
 		decodeErr = DecodeAudioStream(streamCtx, r, func(samples []float32) error {
 			// Apply backpressure if buffer already holds > 15s of unplayed audio
@@ -409,6 +423,7 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 				time.Sleep(30 * time.Millisecond)
 			}
 
+			var fireStarted bool
 			p.bufMu.Lock()
 			p.buffer = append(p.buffer, samples...)
 			p.totalFrames.Add(int64(len(samples) / Channels))
@@ -416,21 +431,28 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 			if !bufferedEnough && unplayed >= prebufferSamples {
 				bufferedEnough = true
 				p.playing.Store(true)
+				fireStarted = true
 			}
 			p.bufMu.Unlock()
+			if fireStarted {
+				notifyStarted()
+			}
 			return nil
 		})
-
-		// If stream finished before filling the full 1.0s cushion (e.g. short audio/test chime), start playback immediately
-		p.playing.Store(true)
 
 		if streamCtx.Err() != nil {
 			return
 		}
 
 		if decodeErr != nil && p.totalFrames.Load() == 0 {
-			// Early decode failure before playing any frames: do not mark as natural finish
+			// Early decode failure before playing any frames: do not mark as natural finish or started
 			return
+		}
+
+		// If stream finished before filling the full 1.0s cushion (e.g. short audio/test chime), start playback immediately
+		if p.totalFrames.Load() > 0 {
+			p.playing.Store(true)
+			notifyStarted()
 		}
 
 		// In unit tests (where hardware audio device callback is not running), finish immediately
@@ -467,6 +489,12 @@ func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinish
 
 // PlayStream opens an HTTP(S) stream URL or local file path and decodes it in-process.
 func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinished func(err error)) error {
+	return p.PlayStreamWithCallbacks(ctx, audioURL, nil, onFinished)
+}
+
+// PlayStreamWithCallbacks opens an HTTP(S) stream URL or local file path, invokes onStarted
+// once playback actually begins, and invokes onFinished when playback ends or fails.
+func (p *StreamPlayer) PlayStreamWithCallbacks(ctx context.Context, audioURL string, onStarted func(), onFinished func(err error)) error {
 	trimmed := strings.TrimSpace(audioURL)
 	if trimmed == "" {
 		return errors.New("empty audio stream URL")
@@ -485,14 +513,14 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 			_ = resp.Body.Close()
 			return fmt.Errorf("stream url returned HTTP %d", resp.StatusCode)
 		}
-		return p.PlayReader(ctx, resp.Body, onFinished)
+		return p.PlayReaderWithCallbacks(ctx, resp.Body, onStarted, onFinished)
 	}
 
 	f, err := os.Open(trimmed)
 	if err != nil {
 		return fmt.Errorf("open audio file: %w", err)
 	}
-	return p.PlayReader(ctx, f, onFinished)
+	return p.PlayReaderWithCallbacks(ctx, f, onStarted, onFinished)
 }
 
 // Close shuts down the audio device and context.

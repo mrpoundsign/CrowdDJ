@@ -497,6 +497,8 @@
       card.classList.add('visible');
     } else if (mode.includes('track change') || mode.includes('10s')) {
       card.classList.toggle('visible', !!trackChangeTimer && hasTrack);
+    } else if (mode.includes('paused') || mode.includes('stopped')) {
+      card.classList.toggle('visible', !!(hasTrack && currentState && (currentState.playing || currentState.paused)));
     } else {
       card.classList.toggle('visible', !!(hasTrack && currentState && currentState.playing && !currentState.paused));
     }

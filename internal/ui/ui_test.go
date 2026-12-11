@@ -1169,3 +1169,48 @@ func TestMainWindowStopAfterCurrent(t *testing.T) {
 		t.Fatalf("expected stopPlaybackInternal to clear stopAfterCurrent")
 	}
 }
+
+func TestMainWindowResumeAndSessionState(t *testing.T) {
+	t.Setenv("CROWDDJ_CONFIG_DIR", t.TempDir())
+
+	cfg := config.DefaultConfig()
+	cfg.Autoplay = true
+	cfg.RequestsCutIn = true
+
+	mw, err := NewMainWindowWithApp(test.NewApp(), cfg, &blockingMockResolver{MockResolver: media.NewMockResolver()})
+	if err != nil {
+		t.Fatalf("NewMainWindowWithApp: %v", err)
+	}
+	defer mw.Close()
+
+	// 1. Resuming a cued backup track with Stop After armed must NOT cut in to a queued request.
+	backup := &media.Track{ID: "mw-bkp-1", Title: "Backup Track", Artist: "Bkp", Duration: 2 * time.Minute, IsBackup: true, Requester: "Backup Playlist"}
+	req := &media.Track{ID: "mw-req-1", Title: "Viewer Track", Artist: "Viewer", Duration: 2 * time.Minute, Requester: "viewer1"}
+	mw.queueMgr.SetCurrentTrack(backup)
+	mw.cuedPaused.Store(true)
+	mw.queueMgr.AddStreamerRequest(req)
+	en := true
+	mw.SetStopAfterCurrent(&en, false)
+
+	fyne.DoAndWait(func() {
+		mw.resumeOrPlay()
+	})
+	if curr := mw.queueMgr.CurrentTrack(); curr == nil || curr.ID != "mw-bkp-1" {
+		t.Fatalf("expected cued backup track mw-bkp-1 to remain active on resume, got %+v", curr)
+	}
+	if !mw.isPlaying() || !mw.SnapshotState().Playing {
+		t.Fatalf("expected continuous playMode session state to report Playing during stream setup")
+	}
+
+	// 2. Skipping past the last track clears both playMode and stopAfterCurrent when queue becomes empty.
+	mw.queueMgr.ClearRequests()
+	fyne.DoAndWait(func() {
+		mw.skipCurrent()
+	})
+	if mw.stopAfterCurrent.Load() {
+		t.Fatalf("expected stopAfterCurrent to clear when queue becomes empty")
+	}
+	if mw.isPlaying() || mw.playMode.Load() {
+		t.Fatalf("expected playMode to clear when queue becomes empty")
+	}
+}

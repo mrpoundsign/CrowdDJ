@@ -84,9 +84,16 @@ func (p *StreamPlayer) DecodedDuration() time.Duration {
 }
 
 func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinished func(err error)) error {
+	return p.PlayStreamWithCallbacks(ctx, audioURL, nil, onFinished)
+}
+
+func (p *StreamPlayer) PlayStreamWithCallbacks(ctx context.Context, _ string, onStarted func(), onFinished func(err error)) error {
 	p.Stop()
 	p.playing.Store(true)
 	p.paused.Store(false)
+	if onStarted != nil {
+		onStarted()
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -99,12 +106,19 @@ func (p *StreamPlayer) PlayStream(ctx context.Context, audioURL string, onFinish
 }
 
 func (p *StreamPlayer) PlayReader(ctx context.Context, r io.ReadCloser, onFinished func(err error)) error {
+	return p.PlayReaderWithCallbacks(ctx, r, nil, onFinished)
+}
+
+func (p *StreamPlayer) PlayReaderWithCallbacks(ctx context.Context, r io.ReadCloser, onStarted func(), onFinished func(err error)) error {
 	p.Stop()
 	if r != nil {
 		defer r.Close()
 	}
 	p.playing.Store(true)
 	p.paused.Store(false)
+	if onStarted != nil {
+		onStarted()
+	}
 
 	go func() {
 		<-ctx.Done()

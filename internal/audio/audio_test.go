@@ -309,3 +309,79 @@ func TestMatchHexDeviceIDStrings(t *testing.T) {
 		}
 	}
 }
+
+func TestPlayReaderWithCallbacksStartAndFailure(t *testing.T) {
+	player, err := NewStreamPlayer("")
+	if err != nil {
+		t.Fatalf("NewStreamPlayer: %v", err)
+	}
+	defer func() { _ = player.Close() }()
+
+	// 1. Valid short WAV stream invokes onStarted once and completes cleanly.
+	const frames = 2400 // 50ms at 48kHz stereo
+	pcmLen := uint32(frames * 4)
+	wav := make([]byte, 44+pcmLen)
+	copy(wav[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(wav[4:8], 36+pcmLen)
+	copy(wav[8:12], "WAVE")
+	copy(wav[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(wav[16:20], 16)
+	binary.LittleEndian.PutUint16(wav[20:22], 1)
+	binary.LittleEndian.PutUint16(wav[22:24], 2)
+	binary.LittleEndian.PutUint32(wav[24:28], 48000)
+	binary.LittleEndian.PutUint32(wav[28:32], 48000*4)
+	binary.LittleEndian.PutUint16(wav[32:34], 4)
+	binary.LittleEndian.PutUint16(wav[34:36], 16)
+	copy(wav[36:40], "data")
+	binary.LittleEndian.PutUint32(wav[40:44], pcmLen)
+
+	started := make(chan struct{}, 2)
+	finished := make(chan error, 1)
+	if err := player.PlayReaderWithCallbacks(
+		context.Background(),
+		io.NopCloser(bytes.NewReader(wav)),
+		func() { started <- struct{}{} },
+		func(err error) { finished <- err },
+	); err != nil {
+		t.Fatalf("PlayReaderWithCallbacks valid WAV: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected onStarted to fire for valid WAV stream")
+	}
+	select {
+	case finishErr := <-finished:
+		if finishErr != nil {
+			t.Fatalf("unexpected finish error: %v", finishErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for valid WAV stream finish")
+	}
+
+	// 2. Invalid/empty stream invokes onFinished with error and NEVER invokes onStarted.
+	startedBad := make(chan struct{}, 1)
+	finishedBad := make(chan error, 1)
+	if err := player.PlayReaderWithCallbacks(
+		context.Background(),
+		io.NopCloser(bytes.NewReader([]byte("not-audio"))),
+		func() { startedBad <- struct{}{} },
+		func(err error) { finishedBad <- err },
+	); err != nil {
+		t.Fatalf("PlayReaderWithCallbacks invalid stream setup: %v", err)
+	}
+	select {
+	case finishErr := <-finishedBad:
+		if finishErr == nil {
+			t.Fatalf("expected decode error for invalid stream")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for invalid stream error")
+	}
+	select {
+	case <-startedBad:
+		t.Fatalf("expected onStarted NOT to fire on failed stream")
+	default:
+	}
+}
