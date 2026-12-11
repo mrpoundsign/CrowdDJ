@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Stop After Current Song (`internal/ui`, `internal/plugin`, `internal/ws`, `internal/platform`)**:
+  - Added a one-shot **Stop After Current Song** control across the standalone desktop transport bar (`After Song` / `Stopping After`), TownCrier embedded UI (`stop-after-btn`), local WebSocket/HTTP API (`stop_after_current` / `StateSnapshot.stop_after_current`), and moderator chat command (`!stopafter [on|off]`), keeping `RequestsCutIn` from interrupting an armed track and automatically disarming after the song finishes or on manual stop.
+  - Added the TownCrier `stop_after_current` plugin action (with `toggle` / `enable` / `disable` parameter schema and reactive Obsidian Slate SVG deck tile) plus 5 TownCrier Bot Automation triggers (`crowddj_stop_after_current_triggered`, `crowddj_stop_after_current_changed`, `crowddj_track_started`, `crowddj_track_ended`, and `crowddj_playback_stopped`).
 - **Nightly Builds of `main` & Discord Release Notifications (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`)**: Added a scheduled (`23:30 UTC`) and manually dispatchable (`force` override) GitHub Actions workflow that runs lint, race tests, and cross-platform builds (`Windows`, `Linux`, `macOS`) when `main` has new commits, publishing a rolling `nightly` pre-release with consolidated SHA-256 checksums, SLSA OIDC provenance attestation, zero-downtime stale asset cleanup, and `DISCORD_WEBHOOK_URL` embed notifications (with compare/changelog/download links) on both tagged releases and nightly builds.
 
 ---

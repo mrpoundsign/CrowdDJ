@@ -20,6 +20,7 @@ import (
 type StateSnapshot struct {
 	Playing           bool         `json:"playing"`
 	Paused            bool         `json:"paused"`
+	StopAfterCurrent  bool         `json:"stop_after_current"`
 	Volume            float32      `json:"volume"`
 	Muted             bool         `json:"muted"`
 	AcceptingRequests bool         `json:"accepting_requests"`
@@ -37,6 +38,7 @@ type Controller interface {
 	Play()
 	Pause()
 	StopPlayback()
+	SetStopAfterCurrent(enabled *bool, toggle bool)
 	Skip()
 	AdjustVolume(volume *float32, delta *float32, muteToggle bool)
 	SetAcceptingRequests(enabled *bool, toggle bool)
@@ -45,11 +47,11 @@ type Controller interface {
 
 // ControlAction represents a command sent over WebSocket or POST /api/control.
 type ControlAction struct {
-	Action     string   `json:"action"`                // "toggle_play", "play", "pause", "stop", "skip", "volume", "toggle_requests", "clear_queue"
+	Action     string   `json:"action"`                // "toggle_play", "play", "pause", "stop", "stop_after_current", "skip", "volume", "toggle_requests", "clear_queue"
 	Volume     *float32 `json:"volume,omitempty"`      // explicit volume (0.0 - 1.0)
 	Delta      *float32 `json:"delta,omitempty"`       // relative volume change (-0.05, +0.05)
 	MuteToggle bool     `json:"mute_toggle,omitempty"` // toggle mute state
-	Enabled    *bool    `json:"enabled,omitempty"`     // toggle_requests target state
+	Enabled    *bool    `json:"enabled,omitempty"`     // toggle_requests / stop_after_current target state
 }
 
 // OverlayStyle represents styling settings for the OBS overlay.
@@ -321,6 +323,12 @@ func (s *Server) ExecuteControl(action ControlAction) StateSnapshot {
 			ctrl.Pause()
 		case "stop":
 			ctrl.StopPlayback()
+		case "stop_after_current", "stop_after_song", "toggle_stop_after_current":
+			if action.Enabled != nil {
+				ctrl.SetStopAfterCurrent(action.Enabled, false)
+			} else {
+				ctrl.SetStopAfterCurrent(nil, true)
+			}
 		case "skip", "next":
 			ctrl.Skip()
 		case "volume", "vol":

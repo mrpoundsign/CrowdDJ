@@ -33,6 +33,15 @@ const PluginUUID = "com.github.mrpoundsign.crowddj"
 // with plugin.json and overridable at build time via -ldflags.
 var PluginVersion = "0.4.1"
 
+// TownCrier Bot Automation custom trigger IDs emitted by CrowdDJ.
+const (
+	TriggerStopAfterCurrentTriggered = "crowddj_stop_after_current_triggered"
+	TriggerStopAfterCurrentChanged   = "crowddj_stop_after_current_changed"
+	TriggerTrackStarted              = "crowddj_track_started"
+	TriggerTrackEnded                = "crowddj_track_ended"
+	TriggerPlaybackStopped           = "crowddj_playback_stopped"
+)
+
 // CrowdDJPlugin exposes CrowdDJ's music request queue, playback engine, TTS ducking,
 // OBS Now Playing overlay, and Declarative Fyne UI inside TownCrier.
 type CrowdDJPlugin struct {
@@ -56,6 +65,7 @@ type CrowdDJPlugin struct {
 
 	// Playback & UI state
 	cuedPaused        atomic.Bool
+	stopAfterCurrent  atomic.Bool
 	playMode          atomic.Bool
 	playGen           atomic.Uint64
 	consecutiveErrors atomic.Int32
@@ -206,6 +216,27 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 				DefaultImage: defaultActionSVG("stop"),
 			},
 			{
+				Id: "stop_after_current", Name: "Stop After Current Song", Category: "CrowdDJ",
+				Description:  "Toggle, enable, or disable stopping playback automatically when the current song finishes.",
+				Controllers:  []string{"Keypad"},
+				DefaultTitle: "Stop After", DefaultColor: "#F59E0B", HideTitle: true,
+				DefaultImage: defaultActionSVG("stop_after_current"),
+				ParamsSchema: []*pluginv1.SettingField{
+					{
+						Key:     "mode",
+						Label:   "Mode",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
+						Section: "Parameters",
+						Options: []*pluginv1.SelectOption{
+							{Label: "Toggle", Value: "toggle"},
+							{Label: "Enable (Stop After Current Song)", Value: "enable"},
+							{Label: "Disable (Cancel Stop After Current)", Value: "disable"},
+						},
+						DefaultValue: pluginsdk.SetSettingString(nil, "v", "toggle").GetValues()["v"],
+					},
+				},
+			},
+			{
 				Id: "save_backup", Name: "Save to Backup", Category: "CrowdDJ",
 				Description:  "Save the active song to your backup playlist.",
 				Controllers:  []string{"Keypad"},
@@ -239,6 +270,38 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 				Controllers:  []string{"Keypad"},
 				DefaultTitle: "Set Vol", DefaultColor: "#06B6D4", HideTitle: true,
 				DefaultImage: defaultActionSVG("volume"),
+			},
+		},
+		Triggers: []*pluginv1.TriggerDescriptor{
+			{
+				Id:          TriggerStopAfterCurrentTriggered,
+				Name:        "Stopped After Current Song",
+				Category:    "CrowdDJ",
+				Description: "Fires when CrowdDJ finishes (or stops) the current song and halts playback because Stop After Current Song was armed.",
+			},
+			{
+				Id:          TriggerStopAfterCurrentChanged,
+				Name:        "Stop After Current Changed",
+				Category:    "CrowdDJ",
+				Description: "Fires whenever Stop After Current Song is armed or disarmed (args.enabled).",
+			},
+			{
+				Id:          TriggerTrackStarted,
+				Name:        "Track Started",
+				Category:    "CrowdDJ",
+				Description: "Fires when CrowdDJ begins playing a song.",
+			},
+			{
+				Id:          TriggerTrackEnded,
+				Name:        "Track Ended",
+				Category:    "CrowdDJ",
+				Description: "Fires when a song finishes naturally (args.stoppedAfterCurrent indicates whether playback stopped afterward).",
+			},
+			{
+				Id:          TriggerPlaybackStopped,
+				Name:        "Playback Stopped",
+				Category:    "CrowdDJ",
+				Description: "Fires when CrowdDJ playback stops (manual, stop_after_current, queue_empty, autoplay_off, or error).",
 			},
 		},
 		Views: []*pluginv1.ViewDescriptor{
@@ -707,6 +770,26 @@ func (p *CrowdDJPlugin) RunAction(req *pluginv1.RunActionRequest) (*pluginv1.Run
 		p.skipCurrent()
 	case "stop":
 		p.stopPlayback()
+	case "stop_after_current", "stop_after_song", "toggle_stop_after_current":
+		target := !p.stopAfterCurrent.Load()
+		mode := strings.ToLower(strings.TrimSpace(pluginsdk.GetArgString(req.GetArgs(), "mode", "")))
+		switch mode {
+		case "enable", "on", "true", "1":
+			target = true
+		case "disable", "off", "false", "0", "cancel":
+			target = false
+		case "toggle":
+			target = !p.stopAfterCurrent.Load()
+		default:
+			if b, ok := parseActionBool(req.GetArgs(), "enabled"); ok {
+				target = b
+			}
+		}
+		p.setStopAfterCurrent(target)
+		return &pluginv1.RunActionResponse{
+			ContinueChain: true,
+			UpdatedArgs:   pluginsdk.SetArgBool(req.GetArgs(), "stopAfterCurrent", target),
+		}, nil
 	case "toggle_requests":
 		p.cfg.AcceptingRequests = !p.cfg.AcceptingRequests
 		_ = p.cfg.Save()
@@ -888,7 +971,7 @@ func (p *CrowdDJPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 
 	switch res.Action {
 	case platform.ActionPlay:
-		if !p.isPaused() {
+		if !p.isPaused() && (!p.stopAfterCurrent.Load() || p.queueMgr.CurrentTrack() == nil) {
 			p.playNext(true)
 		} else {
 			_ = p.pushFullSnapshot()
@@ -907,6 +990,12 @@ func (p *CrowdDJPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 		_ = p.pushFullSnapshot()
 	case platform.ActionResume:
 		p.resumeOrPlay()
+	case platform.ActionStopAfterCurrent:
+		target := !p.stopAfterCurrent.Load()
+		if res.StopAfterCurrent != nil {
+			target = *res.StopAfterCurrent
+		}
+		p.setStopAfterCurrent(target)
 	case platform.ActionVolume:
 		p.setUserVolume(res.VolumeTarget, false)
 		_ = p.pushFullSnapshot()
@@ -1343,7 +1432,50 @@ func (p *CrowdDJPlugin) resumeOrPlay() {
 	}
 }
 
+func (p *CrowdDJPlugin) emitTrigger(triggerID string, track *media.Track, extra map[string]any) {
+	p.mu.RLock()
+	h := p.host
+	p.mu.RUnlock()
+	if h == nil {
+		return
+	}
+	args := map[string]any{
+		"queueLength": p.queueMgr.Snapshot().TotalRequestCount,
+	}
+	if track != nil {
+		requester := strings.TrimPrefix(strings.TrimSpace(track.Requester), "@")
+		if requester == "" || track.IsBackup {
+			requester = "Backup Playlist"
+		}
+		args["trackId"] = track.ID
+		args["title"] = track.Title
+		args["artist"] = track.Artist
+		args["requester"] = requester
+		args["isBackup"] = track.IsBackup
+		args["durationSec"] = int64(track.Duration.Seconds())
+	}
+	maps.Copy(args, extra)
+	_ = h.EmitTrigger(triggerID, pluginsdk.ActionArgsFromMap(args))
+}
+
+func (p *CrowdDJPlugin) setStopAfterCurrent(enabled bool) {
+	prev := p.stopAfterCurrent.Swap(enabled)
+	if enabled {
+		p.setStatus("Playback will stop after the current song ends")
+	} else if prev {
+		p.setStatus("Canceled stop after current song")
+	}
+	_ = p.pushFullSnapshot()
+	if prev != enabled {
+		p.emitTrigger(TriggerStopAfterCurrentChanged, p.queueMgr.CurrentTrack(), map[string]any{"enabled": enabled})
+	}
+}
+
 func (p *CrowdDJPlugin) stopPlayback() {
+	prevTrack := p.queueMgr.CurrentTrack()
+	wasActive := p.playMode.Load() || p.isPlaying() || p.isPaused() || prevTrack != nil
+	wasArmed := p.stopAfterCurrent.Swap(false)
+
 	p.playMode.Store(false)
 	p.playGen.Add(1)
 	p.mu.Lock()
@@ -1365,6 +1497,12 @@ func (p *CrowdDJPlugin) stopPlayback() {
 	}
 	p.broadcastOverlayIfNeeded(true)
 	_ = p.pushFullSnapshot()
+	if wasArmed {
+		p.emitTrigger(TriggerStopAfterCurrentChanged, prevTrack, map[string]any{"enabled": false})
+	}
+	if wasActive {
+		p.emitTrigger(TriggerPlaybackStopped, prevTrack, map[string]any{"reason": "manual"})
+	}
 }
 
 func (p *CrowdDJPlugin) skipCurrent() {
@@ -1394,6 +1532,10 @@ func (p *CrowdDJPlugin) playNext(forceInterrupt bool) {
 	p.mu.RUnlock()
 
 	if next == nil {
+		prevTrack := p.queueMgr.CurrentTrack()
+		wasActive := p.playMode.Load() || prevTrack != nil
+		wasArmed := p.stopAfterCurrent.Swap(false)
+
 		p.playMode.Store(false)
 		p.cuedPaused.Store(false)
 		p.mu.Lock()
@@ -1408,6 +1550,12 @@ func (p *CrowdDJPlugin) playNext(forceInterrupt bool) {
 		p.queueMgr.SetCurrentTrack(nil)
 		p.broadcastOverlayIfNeeded(true)
 		_ = p.pushFullSnapshot()
+		if wasArmed {
+			p.emitTrigger(TriggerStopAfterCurrentChanged, prevTrack, map[string]any{"enabled": false})
+		}
+		if wasActive {
+			p.emitTrigger(TriggerPlaybackStopped, prevTrack, map[string]any{"reason": "queue_empty"})
+		}
 		return
 	}
 	if !forceInterrupt && !interrupt && pl != nil && pl.IsPlaying() {
@@ -1441,6 +1589,7 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 	p.voteSkip.Reset(next.ID)
 	p.broadcastOverlayIfNeeded(true)
 	_ = p.pushFullSnapshot()
+	p.emitTrigger(TriggerTrackStarted, next, nil)
 
 	if pl == nil {
 		return
@@ -1469,19 +1618,7 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 				p.handleTrackFailure(currentGen, next, ctx, streamErr)
 				return
 			}
-			if p.playGen.Load() != currentGen {
-				return
-			}
-			p.consecutiveErrors.Store(0)
-			if p.cfg.Autoplay {
-				p.playNext(false)
-			} else {
-				p.playMode.Store(false)
-				pl.Stop()
-				p.queueMgr.SetCurrentTrack(nil)
-				p.broadcastOverlayIfNeeded(true)
-				_ = p.pushFullSnapshot()
-			}
+			p.onTrackFinished(currentGen, next)
 		}
 
 		if next.StreamURL != "" {
@@ -1518,6 +1655,50 @@ func (p *CrowdDJPlugin) startStreamingTrack(next *media.Track) {
 	}()
 }
 
+func (p *CrowdDJPlugin) onTrackFinished(currentGen uint64, finished *media.Track) {
+	if p.playGen.Load() != currentGen {
+		return
+	}
+	p.consecutiveErrors.Store(0)
+	stoppedAfter := p.stopAfterCurrent.Swap(false)
+	p.emitTrigger(TriggerTrackEnded, finished, map[string]any{"stoppedAfterCurrent": stoppedAfter})
+
+	p.mu.RLock()
+	pl := p.player
+	p.mu.RUnlock()
+
+	if stoppedAfter {
+		p.playMode.Store(false)
+		if pl != nil {
+			pl.Stop()
+		}
+		p.queueMgr.SetCurrentTrack(nil)
+		if finished != nil {
+			p.setStatus(fmt.Sprintf("Stopped after %q", finished.Title))
+		}
+		p.broadcastOverlayIfNeeded(true)
+		_ = p.pushFullSnapshot()
+		p.emitTrigger(TriggerStopAfterCurrentChanged, finished, map[string]any{"enabled": false})
+		p.emitTrigger(TriggerStopAfterCurrentTriggered, finished, map[string]any{"reason": "stop_after_current"})
+		p.emitTrigger(TriggerPlaybackStopped, finished, map[string]any{"reason": "stop_after_current"})
+		return
+	}
+
+	if p.cfg.Autoplay {
+		p.playNext(false)
+		return
+	}
+
+	p.playMode.Store(false)
+	if pl != nil {
+		pl.Stop()
+	}
+	p.queueMgr.SetCurrentTrack(nil)
+	p.broadcastOverlayIfNeeded(true)
+	_ = p.pushFullSnapshot()
+	p.emitTrigger(TriggerPlaybackStopped, finished, map[string]any{"reason": "autoplay_off"})
+}
+
 func (p *CrowdDJPlugin) handleTrackFailure(currentGen uint64, track *media.Track, ctx context.Context, err error) {
 	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 		return
@@ -1538,13 +1719,25 @@ func (p *CrowdDJPlugin) handleTrackFailure(currentGen uint64, track *media.Track
 	}
 	p.queueMgr.DiscardCurrentTrack()
 	errs := p.consecutiveErrors.Add(1)
-	if errs >= 5 || !p.cfg.Autoplay {
+	stoppedAfter := p.stopAfterCurrent.Swap(false)
+	if stoppedAfter || errs >= 5 || !p.cfg.Autoplay {
 		p.playMode.Store(false)
 		if pl != nil {
 			pl.Stop()
 		}
 		p.broadcastOverlayIfNeeded(true)
 		_ = p.pushFullSnapshot()
+		if stoppedAfter {
+			p.emitTrigger(TriggerStopAfterCurrentChanged, track, map[string]any{"enabled": false})
+			p.emitTrigger(TriggerStopAfterCurrentTriggered, track, map[string]any{"reason": "stop_after_current"})
+			p.emitTrigger(TriggerPlaybackStopped, track, map[string]any{"reason": "stop_after_current"})
+		} else {
+			reason := "autoplay_off"
+			if errs >= 5 {
+				reason = "error"
+			}
+			p.emitTrigger(TriggerPlaybackStopped, track, map[string]any{"reason": reason})
+		}
 		return
 	}
 	time.Sleep(300 * time.Millisecond)

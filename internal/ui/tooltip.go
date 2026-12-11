@@ -55,6 +55,18 @@ func NewTooltipIconButton(icon fyne.Resource, tooltip string, tapped func()) *To
 	return b
 }
 
+// NewTooltipButtonWithIcon creates a labeled button with an icon and hover tooltip.
+func NewTooltipButtonWithIcon(label string, icon fyne.Resource, tooltip string, tapped func()) *TooltipButton {
+	b := &TooltipButton{
+		tooltip: tooltip,
+	}
+	b.Text = label
+	b.Icon = icon
+	b.OnTapped = tapped
+	b.ExtendBaseWidget(b)
+	return b
+}
+
 // SetTooltip updates the button's tooltip text.
 func (b *TooltipButton) SetTooltip(tooltip string) {
 	b.mu.Lock()

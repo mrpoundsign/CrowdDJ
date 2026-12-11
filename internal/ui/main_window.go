@@ -56,6 +56,7 @@ type MainWindow struct {
 	playPauseBtn  *TooltipButton
 	skipBtn       *TooltipButton
 	stopBtn       *TooltipButton
+	stopAfterBtn  *TooltipButton
 	saveBackupBtn *TooltipButton
 	volumeSlide   *widget.Slider
 	muteBtn       *TooltipButton
@@ -77,6 +78,7 @@ type MainWindow struct {
 	cfgMu             sync.RWMutex
 	unplayableStore   *media.UnplayableStore
 	cuedPaused        atomic.Bool
+	stopAfterCurrent  atomic.Bool
 }
 
 // NewMainWindow creates and initializes the CrowdDJ main window.
@@ -135,7 +137,7 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 		fyne.Do(func() {
 			switch res.Action {
 			case platform.ActionPlay:
-				if !mw.isPaused() {
+				if !mw.isPaused() && (!mw.stopAfterCurrent.Load() || mw.queueMgr.CurrentTrack() == nil) {
 					mw.playNext(true)
 				} else {
 					mw.refreshViews()
@@ -150,6 +152,12 @@ func NewMainWindowWithApp(a fyne.App, cfg *config.Config, res media.Resolver) (*
 				mw.refreshViews()
 			case platform.ActionResume:
 				mw.resumeOrPlay()
+			case platform.ActionStopAfterCurrent:
+				target := !mw.stopAfterCurrent.Load()
+				if res.StopAfterCurrent != nil {
+					target = *res.StopAfterCurrent
+				}
+				mw.setStopAfterCurrent(target)
 			case platform.ActionVolume:
 				mw.player.SetVolume(res.VolumeTarget)
 				mw.volumeSlide.SetValue(float64(res.VolumeTarget * 100))
@@ -265,6 +273,10 @@ func (mw *MainWindow) buildUI() {
 		mw.stopPlaybackInternal()
 	})
 
+	mw.stopAfterBtn = NewTooltipButtonWithIcon("After Song", theme.MediaStopIcon(), "Stop playing after this song ends", func() {
+		mw.setStopAfterCurrent(!mw.stopAfterCurrent.Load())
+	})
+
 	mw.saveBackupBtn = NewTooltipIconButton(theme.DocumentSaveIcon(), "Save current track to Backup Playlist", func() {
 		if curr := mw.queueMgr.CurrentTrack(); curr != nil {
 			if err := mw.SaveTrackToBackup(curr); err != nil {
@@ -312,7 +324,7 @@ func (mw *MainWindow) buildUI() {
 		}
 	})
 
-	transportControls := container.NewHBox(mw.playPauseBtn, mw.skipBtn, mw.stopBtn, mw.saveBackupBtn)
+	transportControls := container.NewHBox(mw.playPauseBtn, mw.skipBtn, mw.stopBtn, mw.stopAfterBtn, mw.saveBackupBtn)
 	volBox := container.NewBorder(nil, nil, mw.muteBtn, nil, container.NewHBox(widget.NewLabel("Vol:"), mw.volumeSlide))
 	scrubRow := container.NewBorder(nil, nil, nil, mw.timeLbl, mw.progressSlide)
 
@@ -625,7 +637,16 @@ func (mw *MainWindow) togglePlayPause() {
 	}
 }
 
+func (mw *MainWindow) setStopAfterCurrent(enabled bool) {
+	mw.stopAfterCurrent.Store(enabled)
+	mw.updateTransportUI()
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
 func (mw *MainWindow) stopPlaybackInternal() {
+	mw.stopAfterCurrent.Store(false)
 	mw.playGen.Add(1)
 	if mw.curCancel != nil {
 		mw.curCancel()
@@ -658,6 +679,19 @@ func (mw *MainWindow) updateTransportUI() {
 		}
 	}
 
+	if mw.stopAfterBtn != nil {
+		if mw.stopAfterCurrent.Load() {
+			mw.stopAfterBtn.SetText("Stopping After")
+			mw.stopAfterBtn.Importance = widget.WarningImportance
+			mw.stopAfterBtn.SetTooltip("Armed: playback will stop when this song ends (click to cancel)")
+		} else {
+			mw.stopAfterBtn.SetText("After Song")
+			mw.stopAfterBtn.Importance = widget.MediumImportance
+			mw.stopAfterBtn.SetTooltip("Stop playing after this song ends")
+		}
+		mw.stopAfterBtn.Refresh()
+	}
+
 	if curr == nil {
 		mw.nowTitleLbl.SetText("No track playing")
 		mw.nowSubLbl.SetText("Queue is empty")
@@ -685,6 +719,9 @@ func (mw *MainWindow) updateTransportUI() {
 	}
 	if mw.isPaused() {
 		subText += " (Paused)"
+	}
+	if mw.stopAfterCurrent.Load() {
+		subText += " • Stopping after this song"
 	}
 	mw.nowSubLbl.SetText(subText)
 
@@ -783,21 +820,7 @@ func (mw *MainWindow) startStreamingTrack(next *media.Track) {
 				return
 			}
 			fyne.Do(func() {
-				if mw.playGen.Load() != currentGen {
-					return
-				}
-				mw.consecutiveErrors.Store(0)
-				if mw.cfg.Autoplay {
-					mw.playNext(false)
-				} else {
-					mw.player.Stop()
-					mw.queueMgr.SetCurrentTrack(nil)
-					mw.updateTransportUI()
-					mw.refreshViews()
-					if mw.wsServer != nil {
-						mw.wsServer.BroadcastState()
-					}
-				}
+				mw.onTrackFinished(currentGen, next)
 			})
 		}
 
@@ -879,6 +902,25 @@ func isTransientStreamError(err error) bool {
 	return false
 }
 
+func (mw *MainWindow) onTrackFinished(currentGen uint64, _ *media.Track) {
+	if mw.playGen.Load() != currentGen {
+		return
+	}
+	mw.consecutiveErrors.Store(0)
+	stoppedAfter := mw.stopAfterCurrent.Swap(false)
+	if !stoppedAfter && mw.cfg.Autoplay {
+		mw.playNext(false)
+		return
+	}
+	mw.player.Stop()
+	mw.queueMgr.SetCurrentTrack(nil)
+	mw.updateTransportUI()
+	mw.refreshViews()
+	if mw.wsServer != nil {
+		mw.wsServer.BroadcastState()
+	}
+}
+
 func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, ctx context.Context, err error, midStream bool) {
 	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) {
 		return
@@ -902,7 +944,8 @@ func (mw *MainWindow) handleTrackFailure(currentGen uint64, track *media.Track, 
 		}
 		mw.queueMgr.DiscardCurrentTrack()
 		errs := mw.consecutiveErrors.Add(1)
-		if errs >= 5 || !mw.cfg.Autoplay {
+		stoppedAfter := mw.stopAfterCurrent.Swap(false)
+		if stoppedAfter || errs >= 5 || !mw.cfg.Autoplay {
 			mw.player.Stop()
 			mw.updateTransportUI()
 			mw.refreshViews()
@@ -1129,6 +1172,7 @@ func (mw *MainWindow) SnapshotState() ws.StateSnapshot {
 	return ws.StateSnapshot{
 		Playing:           isPlaying,
 		Paused:            isPaused,
+		StopAfterCurrent:  mw.stopAfterCurrent.Load(),
 		Volume:            vol,
 		Muted:             isMuted,
 		AcceptingRequests: accepting,
@@ -1169,6 +1213,19 @@ func (mw *MainWindow) Pause() {
 func (mw *MainWindow) StopPlayback() {
 	fyne.DoAndWait(func() {
 		mw.stopPlaybackInternal()
+	})
+}
+
+// SetStopAfterCurrent sets or toggles whether playback stops automatically after the current song ends.
+func (mw *MainWindow) SetStopAfterCurrent(enabled *bool, toggle bool) {
+	fyne.DoAndWait(func() {
+		target := mw.stopAfterCurrent.Load()
+		if toggle {
+			target = !target
+		} else if enabled != nil {
+			target = *enabled
+		}
+		mw.setStopAfterCurrent(target)
 	})
 }
 

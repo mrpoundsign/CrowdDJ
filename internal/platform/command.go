@@ -15,24 +15,26 @@ import (
 type CommandAction string
 
 const (
-	ActionNone    CommandAction = "none"
-	ActionPlay    CommandAction = "play"
-	ActionPause   CommandAction = "pause"
-	ActionResume  CommandAction = "resume"
-	ActionSkip    CommandAction = "skip"
-	ActionClear   CommandAction = "clear"
-	ActionAdd     CommandAction = "add"
-	ActionVolume  CommandAction = "volume"
+	ActionNone             CommandAction = "none"
+	ActionPlay             CommandAction = "play"
+	ActionPause            CommandAction = "pause"
+	ActionResume           CommandAction = "resume"
+	ActionSkip             CommandAction = "skip"
+	ActionClear            CommandAction = "clear"
+	ActionAdd              CommandAction = "add"
+	ActionVolume           CommandAction = "volume"
+	ActionStopAfterCurrent CommandAction = "stop_after_current"
 )
 
 // CommandResult represents the outcome of evaluating a stream chat message.
 type CommandResult struct {
-	Handled      bool
-	Command      string
-	Action       CommandAction
-	Reply        string
-	Track        *media.Track
-	VolumeTarget float32
+	Handled          bool
+	Command          string
+	Action           CommandAction
+	Reply            string
+	Track            *media.Track
+	VolumeTarget     float32
+	StopAfterCurrent *bool
 }
 
 // CommandProcessor evaluates inbound chat messages against MediaRequest commands.
@@ -257,6 +259,30 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 			Command: cmd,
 			Action:  ActionResume,
 			Reply:   "Playback resumed.",
+		}
+
+	case "!stopafter":
+		if !isMod {
+			return CommandResult{Handled: false}
+		}
+		var target *bool
+		reply := "Toggled stop after current song."
+		switch strings.ToLower(strings.TrimSpace(args)) {
+		case "on", "true", "1", "enable":
+			v := true
+			target = &v
+			reply = "Playback will stop after the current song ends."
+		case "off", "false", "0", "disable", "cancel":
+			v := false
+			target = &v
+			reply = "Canceled stop after current song."
+		}
+		return CommandResult{
+			Handled:          true,
+			Command:          cmd,
+			Action:           ActionStopAfterCurrent,
+			StopAfterCurrent: target,
+			Reply:            reply,
 		}
 
 	case "!srclear":

@@ -21,6 +21,7 @@ type mockController struct {
 	mu                sync.Mutex
 	playing           bool
 	paused            bool
+	stopAfterCurrent  bool
 	volume            float32
 	muted             bool
 	acceptingRequests bool
@@ -61,6 +62,7 @@ func (m *mockController) SnapshotState() StateSnapshot {
 	return StateSnapshot{
 		Playing:           m.playing,
 		Paused:            m.paused,
+		StopAfterCurrent:  m.stopAfterCurrent,
 		Volume:            m.volume,
 		Muted:             m.muted,
 		AcceptingRequests: m.acceptingRequests,
@@ -105,6 +107,18 @@ func (m *mockController) StopPlayback() {
 	m.lastAction = "stop"
 	m.playing = false
 	m.paused = false
+	m.stopAfterCurrent = false
+}
+
+func (m *mockController) SetStopAfterCurrent(enabled *bool, toggle bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastAction = "set_stop_after_current"
+	if toggle {
+		m.stopAfterCurrent = !m.stopAfterCurrent
+	} else if enabled != nil {
+		m.stopAfterCurrent = *enabled
+	}
 }
 
 func (m *mockController) Skip() {
@@ -233,14 +247,19 @@ func TestApiStatusAndControl(t *testing.T) {
 	// POST /api/control actions
 	boolPtr := func(b bool) *bool { return &b }
 	actions := []struct {
-		payload       string
-		expectLast    string
-		checkRequests *bool
+		payload        string
+		expectLast     string
+		checkRequests  *bool
+		checkStopAfter *bool
 	}{
 		{payload: `{"action": "toggle_play"}`, expectLast: "play_pause_toggle"},
 		{payload: `{"action": "pause"}`, expectLast: "pause"},
 		{payload: `{"action": "play"}`, expectLast: "play"},
 		{payload: `{"action": "stop"}`, expectLast: "stop"},
+		{payload: `{"action": "stop_after_current"}`, expectLast: "set_stop_after_current", checkStopAfter: boolPtr(true)},
+		{payload: `{"action": "stop_after_current"}`, expectLast: "set_stop_after_current", checkStopAfter: boolPtr(false)},
+		{payload: `{"action": "stop_after_current", "enabled": true}`, expectLast: "set_stop_after_current", checkStopAfter: boolPtr(true)},
+		{payload: `{"action": "stop_after_current", "enabled": false}`, expectLast: "set_stop_after_current", checkStopAfter: boolPtr(false)},
 		{payload: `{"action": "skip"}`, expectLast: "skip"},
 		{payload: `{"action": "volume", "volume": 0.5}`, expectLast: "adjust_volume"},
 		{payload: `{"action": "volume", "delta": 0.1, "mute_toggle": true}`, expectLast: "adjust_volume"},
@@ -270,6 +289,7 @@ func TestApiStatusAndControl(t *testing.T) {
 		ctrl.mu.Lock()
 		last := ctrl.lastAction
 		acc := ctrl.acceptingRequests
+		stopAfter := ctrl.stopAfterCurrent
 		ctrl.mu.Unlock()
 		if last != tc.expectLast {
 			t.Errorf("for payload %s expected action %q, got %q", tc.payload, tc.expectLast, last)
@@ -280,6 +300,14 @@ func TestApiStatusAndControl(t *testing.T) {
 			}
 			if snap.AcceptingRequests != *tc.checkRequests {
 				t.Errorf("for payload %s expected snapshot accepting_requests=%v, got %v", tc.payload, *tc.checkRequests, snap.AcceptingRequests)
+			}
+		}
+		if tc.checkStopAfter != nil {
+			if stopAfter != *tc.checkStopAfter {
+				t.Errorf("for payload %s expected ctrl.stopAfterCurrent=%v, got %v", tc.payload, *tc.checkStopAfter, stopAfter)
+			}
+			if snap.StopAfterCurrent != *tc.checkStopAfter {
+				t.Errorf("for payload %s expected snapshot stop_after_current=%v, got %v", tc.payload, *tc.checkStopAfter, snap.StopAfterCurrent)
 			}
 		}
 	}
