@@ -30,7 +30,7 @@ jobs:
       prev_sha: ${{ steps.meta.outputs.prev_sha }}
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
@@ -80,12 +80,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -126,12 +126,12 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -151,7 +151,7 @@ jobs:
           ./build.sh package
 
       - name: Upload Windows Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-windows
           path: dist/
@@ -165,12 +165,12 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -189,7 +189,7 @@ jobs:
           ./build.sh package-linux
 
       - name: Upload Linux Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux
           path: dist/
@@ -198,17 +198,23 @@ jobs:
     name: Build & Package Desktop GUI (macOS)
     needs: [meta, test]
     if: needs.meta.outputs.should_build == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -219,15 +225,66 @@ jobs:
           ./build.sh package-mac
 
       - name: Upload macOS Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos
           path: dist/
 
+  build-macos-fallback:
+    name: Build & Package Desktop GUI (macOS Fallback)
+    needs: [meta, test, build-macos]
+    if: >-
+      !cancelled() &&
+      needs.meta.outputs.should_build == 'true' &&
+      needs.test.result == 'success' &&
+      needs.build-macos.result != 'success' &&
+      needs.build-macos.outputs.runner_acquired != 'true'
+    runs-on: macos-26
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Build & Package macOS Distribution
+        run: |
+          chmod +x ./build.sh
+          ./build.sh package-mac
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos-fallback
+          path: dist/
+
   publish:
     name: Consolidate Artifacts, Attest & Publish Nightly
-    needs: [meta, test, build-windows, build-linux, build-macos]
-    if: needs.meta.outputs.should_build == 'true'
+    needs: [meta, test, build-windows, build-linux, build-macos, build-macos-fallback]
+    if: >-
+      !cancelled() &&
+      needs.meta.outputs.should_build == 'true' &&
+      needs.test.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (
+        needs.build-macos.result == 'success' ||
+        needs.build-macos-fallback.result == 'success' ||
+        (needs.build-macos.outputs.runner_acquired != 'true' && needs.build-macos-fallback.outputs.runner_acquired != 'true')
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -235,13 +292,13 @@ jobs:
       attestations: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.meta.outputs.sha }}
           fetch-depth: 0
 
       - name: Download Build Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
@@ -277,6 +334,7 @@ jobs:
           NIGHTLY_SHA: ${{ needs.meta.outputs.sha }}
           NIGHTLY_SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
           PREV_NIGHTLY_SHA: ${{ needs.meta.outputs.prev_sha }}
+          MACOS_SKIPPED: ${{ needs.build-macos.result != 'success' && needs.build-macos-fallback.result != 'success' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -305,6 +363,10 @@ jobs:
 
           {
             echo "Automated nightly build of \`main\` (\`${NIGHTLY_SHORT_SHA}\`, version \`v${NIGHTLY_VERSION}\`)."
+            if [ "${MACOS_SKIPPED:-false}" = "true" ]; then
+              echo ""
+              echo "> **Note:** macOS build was skipped for this nightly because GitHub Actions hosted macOS arm64 runners were unavailable (acquisition timeout on both \`macos-15\` and \`macos-26\`)."
+            fi
             echo ""
             echo "### ${RANGE_LABEL}"
             if [ -n "$COMMITS" ]; then
