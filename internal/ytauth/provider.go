@@ -3,12 +3,15 @@ package ytauth
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +56,44 @@ type SessionProvider interface {
 // full-length, BotGuard/PO-Token-signed audio-only stream URLs via an embedded browser.
 type StreamURLProvider interface {
 	ExtractAudioStreamURL(ctx context.Context, videoID string) (streamURL string, userAgent string, err error)
+}
+
+// SABRFormat describes an adaptive audio format entry available in a SABR session.
+type SABRFormat struct {
+	Itag             int32  `json:"itag"`
+	LastModified     uint64 `json:"last_modified"`
+	XTags            string `json:"xtags,omitempty"`
+	MimeType         string `json:"mime_type"`
+	Bitrate          int    `json:"bitrate"`
+	ContentLength    int64  `json:"content_length"`
+	ApproxDurationMs int64  `json:"approx_duration_ms"`
+	AudioTrackID     string `json:"audio_track_id,omitempty"`
+	IsDRC            bool   `json:"is_drc,omitempty"`
+	IsVB             bool   `json:"is_vb,omitempty"`
+}
+
+// SABRSession carries the browser-minted SABR streaming parameters and PO token
+// needed to stream audio-only UMP segments directly from Go.
+type SABRSession struct {
+	VideoID           string       `json:"video_id"`
+	ServerURL         string       `json:"server_url"`
+	UstreamerConfig   []byte       `json:"ustreamer_config,omitempty"`
+	InitialABRRequest []byte       `json:"initial_abr_request,omitempty"`
+	UserAgent         string       `json:"user_agent,omitempty"`
+	AudioFormats      []SABRFormat `json:"audio_formats,omitempty"`
+}
+
+// AudioStreamResult holds either a direct non-SABR audio URL or a captured SABR session.
+type AudioStreamResult struct {
+	DirectURL string
+	UserAgent string
+	SABR      *SABRSession
+}
+
+// SABRStreamProvider is an optional interface for SessionProviders that can resolve
+// either a direct audio URL or a live SABR streaming session via an embedded browser.
+type SABRStreamProvider interface {
+	ExtractAudioStream(ctx context.Context, videoID string) (*AudioStreamResult, error)
 }
 
 // StoredCookie is a JSON-serializable representation of an HTTP cookie for keyring storage.
@@ -440,4 +481,395 @@ func stripQueryParams(rawQuery string, dropKeys ...string) string {
 		kept = append(kept, part)
 	}
 	return strings.Join(kept, "&")
+}
+
+type streamExtractDiagnostics struct {
+	expectedID           string
+	totalReqs            int
+	optionsReqs          int
+	methods              map[string]int
+	sabrCount            int
+	umpCount             int
+	missingMimeCount     int
+	mimes                map[string]int
+	itags                map[string]int
+	rejectedNonAudio     int
+	rejectedAdOrMismatch int
+	sabrCaptures         int
+	sabrHasPoToken       bool
+	lastActiveVideoID    string
+	lastPageState        string
+}
+
+func newStreamExtractDiagnostics(expectedID string) *streamExtractDiagnostics {
+	return &streamExtractDiagnostics{
+		expectedID: sanitizeDiagText(expectedID, 32),
+		methods:    make(map[string]int),
+		mimes:      make(map[string]int),
+		itags:      make(map[string]int),
+	}
+}
+
+func (d *streamExtractDiagnostics) recordRequest(method, rawURI string) {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		m = "UNKNOWN"
+	}
+	if m == http.MethodOptions {
+		d.optionsReqs++
+		return
+	}
+	d.totalReqs++
+	d.methods[m]++
+
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return
+	}
+	q := u.Query()
+	if q.Get("sabr") == "1" {
+		d.sabrCount++
+	}
+	if q.Get("ump") == "1" {
+		d.umpCount++
+	}
+	mime := strings.ToLower(strings.TrimSpace(q.Get("mime")))
+	if mime == "" {
+		d.missingMimeCount++
+	} else if len(mime) <= 64 {
+		if _, exists := d.mimes[mime]; exists || len(d.mimes) < 8 {
+			d.mimes[mime]++
+		}
+	}
+	itag := strings.TrimSpace(q.Get("itag"))
+	if isShortDigits(itag, 6) {
+		if _, exists := d.itags[itag]; exists || len(d.itags) < 8 {
+			d.itags[itag]++
+		}
+	}
+}
+
+func (d *streamExtractDiagnostics) recordRejectedNonAudio() {
+	d.rejectedNonAudio++
+}
+
+func (d *streamExtractDiagnostics) recordRejectedAdOrMismatch() {
+	d.rejectedAdOrMismatch++
+}
+
+func (d *streamExtractDiagnostics) recordSABRCapture(hasPoToken bool) {
+	d.sabrCaptures++
+	if hasPoToken {
+		d.sabrHasPoToken = true
+	}
+}
+
+func (d *streamExtractDiagnostics) setActiveVideoID(id string) {
+	d.lastActiveVideoID = sanitizeDiagText(id, 32)
+}
+
+func (d *streamExtractDiagnostics) setPageState(state string) {
+	d.lastPageState = sanitizeDiagText(state, 320)
+}
+
+func (d *streamExtractDiagnostics) summary() string {
+	expected := d.expectedID
+	if expected == "" {
+		expected = "none"
+	}
+	active := d.lastActiveVideoID
+	if active == "" {
+		active = "none"
+	}
+	pageState := d.lastPageState
+	if pageState == "" {
+		pageState = "none"
+	}
+	return fmt.Sprintf(
+		"expected=%s active=%s reqs=%d options=%d methods=[%s] sabr=%d ump=%d noMime=%d mimes=[%s] itags=[%s] rejNonAudio=%d rejAdOrVid=%d sabrCap=%d sabrPoT=%t pageState=%q",
+		expected,
+		active,
+		d.totalReqs,
+		d.optionsReqs,
+		formatCountMap(d.methods),
+		d.sabrCount,
+		d.umpCount,
+		d.missingMimeCount,
+		formatCountMap(d.mimes),
+		formatCountMap(d.itags),
+		d.rejectedNonAudio,
+		d.rejectedAdOrMismatch,
+		d.sabrCaptures,
+		d.sabrHasPoToken,
+		pageState,
+	)
+}
+
+func isShortDigits(s string, maxLen int) bool {
+	if s == "" || len(s) > maxLen {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeDiagText(s string, maxLen int) string {
+	if s == "" {
+		return ""
+	}
+	cleaned := strings.Join(strings.Fields(s), " ")
+	if maxLen <= 0 || len(cleaned) <= maxLen {
+		return cleaned
+	}
+	cut := 0
+	for i := range cleaned {
+		if i > maxLen {
+			break
+		}
+		cut = i
+	}
+	if cut == 0 {
+		return cleaned[:maxLen]
+	}
+	return cleaned[:cut]
+}
+
+func formatCountMap(m map[string]int) string {
+	if len(m) == 0 {
+		return "none"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+":"+strconv.Itoa(m[k]))
+	}
+	return strings.Join(parts, ",")
+}
+
+type sabrCaptureFormatJSON struct {
+	Itag             int32           `json:"itag"`
+	LastModified     json.RawMessage `json:"last_modified"`
+	XTags            string          `json:"xtags"`
+	MimeType         string          `json:"mime_type"`
+	Bitrate          int             `json:"bitrate"`
+	ContentLength    int64           `json:"content_length"`
+	ApproxDurationMs int64           `json:"approx_duration_ms"`
+	AudioTrackID     string          `json:"audio_track_id"`
+	IsDRC            bool            `json:"is_drc"`
+	IsVB             bool            `json:"is_vb"`
+}
+
+type sabrCapturePayloadJSON struct {
+	VideoID           string                 `json:"video_id"`
+	ServerURL         string                 `json:"server_url"`
+	InitialABRReqB64  string                 `json:"initial_abr_request_b64"`
+	UstreamerCfgB64   string                 `json:"ustreamer_config_b64"`
+	UserAgent         string                 `json:"user_agent"`
+	AudioFormats      []sabrCaptureFormatJSON `json:"audio_formats"`
+}
+
+func parseJSONUint64(raw json.RawMessage) uint64 {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	if strings.HasPrefix(trimmed, `"`) && strings.HasSuffix(trimmed, `"`) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0
+		}
+		v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return 0
+		}
+		return v
+	}
+	v, err := strconv.ParseUint(trimmed, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil, nil
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(trimmed); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64 payload")
+}
+
+func parseSABRCaptureMessage(payload, expectedID string) (*SABRSession, bool) {
+	var raw sabrCapturePayloadJSON
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+		return nil, false
+	}
+
+	u, err := url.Parse(strings.TrimSpace(raw.ServerURL))
+	if err != nil {
+		return nil, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") ||
+		!strings.Contains(strings.ToLower(u.Host), "googlevideo.com") ||
+		!strings.Contains(u.Path, "/videoplayback") ||
+		u.Query().Get("sabr") != "1" {
+		return nil, false
+	}
+	u.RawQuery = stripQueryParams(u.RawQuery, "rn")
+
+	vid := strings.TrimSpace(raw.VideoID)
+	exp := strings.TrimSpace(expectedID)
+	if exp != "" && vid != "" && vid != exp {
+		return nil, false
+	}
+	if vid == "" {
+		vid = exp
+	}
+
+	initReq, err := decodeBase64Flexible(raw.InitialABRReqB64)
+	if err != nil {
+		return nil, false
+	}
+	ustreamerCfg, err := decodeBase64Flexible(raw.UstreamerCfgB64)
+	if err != nil {
+		return nil, false
+	}
+	if len(initReq) == 0 && len(ustreamerCfg) == 0 {
+		return nil, false
+	}
+
+	formats := make([]SABRFormat, 0, len(raw.AudioFormats))
+	for _, af := range raw.AudioFormats {
+		if af.Itag <= 0 || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(af.MimeType)), "audio/") {
+			continue
+		}
+		formats = append(formats, SABRFormat{
+			Itag:             af.Itag,
+			LastModified:     parseJSONUint64(af.LastModified),
+			XTags:            af.XTags,
+			MimeType:         af.MimeType,
+			Bitrate:          af.Bitrate,
+			ContentLength:    af.ContentLength,
+			ApproxDurationMs: af.ApproxDurationMs,
+			AudioTrackID:     af.AudioTrackID,
+			IsDRC:            af.IsDRC,
+			IsVB:             af.IsVB,
+		})
+	}
+
+	return &SABRSession{
+		VideoID:           vid,
+		ServerURL:         u.String(),
+		UstreamerConfig:   ustreamerCfg,
+		InitialABRRequest: initReq,
+		UserAgent:         strings.TrimSpace(raw.UserAgent),
+		AudioFormats:      formats,
+	}, true
+}
+
+func readProtoVarintRaw(b []byte) (uint64, int, bool) {
+	var v uint64
+	for i := 0; i < len(b) && i < 10; i++ {
+		c := b[i]
+		v |= uint64(c&0x7F) << (7 * i)
+		if c&0x80 == 0 {
+			return v, i + 1, true
+		}
+	}
+	return 0, 0, false
+}
+
+func skipProtoField(b []byte, wireType uint8) (int, bool) {
+	switch wireType {
+	case 0:
+		_, n, ok := readProtoVarintRaw(b)
+		return n, ok
+	case 1:
+		if len(b) < 8 {
+			return 0, false
+		}
+		return 8, true
+	case 2:
+		l, n, ok := readProtoVarintRaw(b)
+		if !ok || l > uint64(len(b)-n) {
+			return 0, false
+		}
+		return n + int(l), true
+	case 5:
+		if len(b) < 4 {
+			return 0, false
+		}
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
+func abrRequestHasPoToken(raw []byte) bool {
+	off := 0
+	for off < len(raw) {
+		tag, n, ok := readProtoVarintRaw(raw[off:])
+		if !ok {
+			return false
+		}
+		off += n
+		fieldNum := tag >> 3
+		wireType := uint8(tag & 0x07)
+		if fieldNum == 19 && wireType == 2 {
+			l, ln, lok := readProtoVarintRaw(raw[off:])
+			if !lok || l > uint64(len(raw)-off-ln) {
+				return false
+			}
+			sc := raw[off+ln : off+ln+int(l)]
+			scOff := 0
+			for scOff < len(sc) {
+				scTag, sn, sok := readProtoVarintRaw(sc[scOff:])
+				if !sok {
+					break
+				}
+				scOff += sn
+				scField := scTag >> 3
+				scWire := uint8(scTag & 0x07)
+				if scField == 2 && scWire == 2 {
+					ptLen, pn, pok := readProtoVarintRaw(sc[scOff:])
+					if pok && ptLen > 0 && ptLen <= uint64(len(sc)-scOff-pn) {
+						return true
+					}
+					return false
+				}
+				step, sk := skipProtoField(sc[scOff:], scWire)
+				if !sk {
+					break
+				}
+				scOff += step
+			}
+			off += ln + int(l)
+			continue
+		}
+		step, sk := skipProtoField(raw[off:], wireType)
+		if !sk {
+			return false
+		}
+		off += step
+	}
+	return false
 }

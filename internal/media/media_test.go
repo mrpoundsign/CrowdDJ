@@ -1637,3 +1637,49 @@ func TestLiveFetchYTMusicPlaylist(t *testing.T) {
 		t.Fatalf("expected non-empty track list from live YouTube Music playlist")
 	}
 }
+
+func TestMetaInterceptTransportFixesInnerTubeClientName(t *testing.T) {
+	cases := []struct {
+		name      string
+		ua        string
+		cver      string
+		wantCName string
+	}{
+		{"tvhtml5", "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version", "7.20261201.10.00", "7"},
+		{"web_embedded", "Mozilla/5.0 Chrome/91.0", "1.19700101", "56"},
+		{"web", "Mozilla/5.0 Chrome/131.0", "2.20261201.00.00", "1"},
+		{"android_preserved", "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip", "20.10.38", "3"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotCName string
+			tr := newMetaInterceptTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				gotCName = req.Header.Get("X-Youtube-Client-Name")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("{}")),
+					Header:     make(http.Header),
+				}, nil
+			}))
+
+			req, err := http.NewRequest(http.MethodPost, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", strings.NewReader("{}"))
+			if err != nil {
+				t.Fatalf("NewRequest failed: %v", err)
+			}
+			req.Header.Set("User-Agent", tc.ua)
+			req.Header.Set("X-Youtube-Client-Name", "3")
+			req.Header.Set("X-Youtube-Client-Version", tc.cver)
+
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("RoundTrip failed: %v", err)
+			}
+			_ = resp.Body.Close()
+
+			if gotCName != tc.wantCName {
+				t.Errorf("X-Youtube-Client-Name mismatch: got %q, want %q", gotCName, tc.wantCName)
+			}
+		})
+	}
+}
