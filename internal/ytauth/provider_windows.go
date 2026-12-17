@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -136,9 +137,23 @@ func (p *windowsSessionProvider) AuthHeaders(origin string) http.Header {
 // ExtractAudioStreamURL loads the track in a hidden WebView2 instance using the persistent
 // session profile and intercepts the BotGuard/PO-Token-signed audio-only googlevideo.com URL.
 func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, videoID string) (string, string, error) {
+	res, err := p.ExtractAudioStream(ctx, videoID)
+	if err != nil {
+		return "", "", err
+	}
+	if res.DirectURL != "" {
+		return res.DirectURL, res.UserAgent, nil
+	}
+	return "", "", errors.New("track uses SABR streaming; use ExtractAudioStream")
+}
+
+// ExtractAudioStream loads the track in a hidden WebView2 instance using the persistent
+// session profile and intercepts either a direct audio-only googlevideo.com URL or a
+// live SABR streaming session (POST VideoPlaybackAbrRequest + PO-Token + adaptiveFormats).
+func (p *windowsSessionProvider) ExtractAudioStream(ctx context.Context, videoID string) (*AudioStreamResult, error) {
 	trimmed := strings.TrimSpace(videoID)
 	if trimmed == "" {
-		return "", "", errors.New("empty video ID")
+		return nil, errors.New("empty video ID")
 	}
 
 	p.opMu.Lock()
@@ -146,7 +161,7 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 
 	dataDir, err := webViewDataDir()
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	expectedID := trimmed
@@ -160,7 +175,7 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		}
 	}
 
-	var foundURL, foundUA string
+	var result *AudioStreamResult
 	err = runOnSTAThread(func() error {
 		hInstRaw, _, _ := procGetModuleHandleW.Call(0)
 		hInst := windows.Handle(hInstRaw)
@@ -207,40 +222,109 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 
 		var foundOnce sync.Once
 		var activeVideoID string
+		var pendingMu sync.Mutex
+		var pendingSABR *SABRSession
+		var pendingHasPoT bool
+		var fallbackTimer *time.Timer
+		defer func() {
+			pendingMu.Lock()
+			if fallbackTimer != nil {
+				fallbackTimer.Stop()
+				fallbackTimer = nil
+			}
+			pendingMu.Unlock()
+		}()
+		diag := newStreamExtractDiagnostics(expectedID)
 
-		acceptURL := func(u, ua string) {
+		acceptResult := func(res *AudioStreamResult) {
+			if res == nil {
+				return
+			}
 			foundOnce.Do(func() {
-				foundURL = u
-				foundUA = ua
+				pendingMu.Lock()
+				if fallbackTimer != nil {
+					fallbackTimer.Stop()
+					fallbackTimer = nil
+				}
+				pendingMu.Unlock()
+				result = res
 				st.succeeded.Store(true)
 				_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
 			})
 		}
 
 		chromium.MessageCallback = func(message string, _ *edge.ICoreWebView2, _ *edge.ICoreWebView2WebMessageReceivedEventArgs) {
-			if !strings.HasPrefix(message, "vid:") {
-				return
+			switch {
+			case strings.HasPrefix(message, "vid:"):
+				activeVideoID = strings.TrimPrefix(message, "vid:")
+				diag.setActiveVideoID(activeVideoID)
+			case strings.HasPrefix(message, "diag:"):
+				diag.setPageState(strings.TrimPrefix(message, "diag:"))
+			case strings.HasPrefix(message, "sabr:"):
+				if activeVideoID == "AD" || (expectedID != "" && activeVideoID != "" && activeVideoID != expectedID) {
+					return
+				}
+				sess, ok := parseSABRCaptureMessage(strings.TrimPrefix(message, "sabr:"), expectedID)
+				if !ok {
+					return
+				}
+				hasPoT := abrRequestHasPoToken(sess.InitialABRRequest) || strings.Contains(sess.ServerURL, "pot=")
+				diag.recordSABRCapture(hasPoT)
+				if len(sess.AudioFormats) > 0 && hasPoT {
+					acceptResult(&AudioStreamResult{
+						SABR:      sess,
+						UserAgent: sess.UserAgent,
+					})
+					return
+				}
+				pendingMu.Lock()
+				shouldReplace := pendingSABR == nil ||
+					(!pendingHasPoT && hasPoT) ||
+					(hasPoT == pendingHasPoT && len(sess.AudioFormats) > len(pendingSABR.AudioFormats))
+				if shouldReplace {
+					pendingSABR = sess
+					pendingHasPoT = hasPoT
+				}
+				if fallbackTimer == nil {
+					fallbackTimer = time.AfterFunc(2500*time.Millisecond, func() {
+						pendingMu.Lock()
+						s := pendingSABR
+						pendingMu.Unlock()
+						if s != nil {
+							acceptResult(&AudioStreamResult{
+								SABR:      s,
+								UserAgent: s.UserAgent,
+							})
+						}
+					})
+				}
+				pendingMu.Unlock()
 			}
-			activeVideoID = strings.TrimPrefix(message, "vid:")
 		}
 
 		chromium.WebResourceRequestedCallback = func(request *edge.ICoreWebView2WebResourceRequest, _ *edge.ICoreWebView2WebResourceRequestedEventArgs) {
 			if request == nil {
 				return
 			}
-			if method, mErr := request.GetMethod(); mErr == nil && strings.EqualFold(method, "OPTIONS") {
+			method, mErr := request.GetMethod()
+			rawURI, uriErr := request.GetUri()
+			if uriErr == nil && rawURI != "" {
+				diag.recordRequest(method, rawURI)
+			}
+			if mErr == nil && strings.EqualFold(method, http.MethodOptions) {
 				return
 			}
-			rawURI, uriErr := request.GetUri()
 			if uriErr != nil || rawURI == "" {
 				return
 			}
 			cleanURL, ok := cleanGoogleVideoAudioURL(rawURI)
 			if !ok {
+				diag.recordRejectedNonAudio()
 				return
 			}
 			// Reject audio streams from ads or a mismatched video ID.
 			if activeVideoID == "AD" || (expectedID != "" && activeVideoID != "" && activeVideoID != expectedID) {
+				diag.recordRejectedAdOrMismatch()
 				return
 			}
 			var ua string
@@ -248,7 +332,10 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 				ua, _ = hdrs.GetHeader("User-Agent")
 				_ = hdrs.Release()
 			}
-			acceptURL(cleanURL, ua)
+			acceptResult(&AudioStreamResult{
+				DirectURL: cleanURL,
+				UserAgent: ua,
+			})
 		}
 
 		chromium.SetErrorCallback(func(cbErr error) {
@@ -264,21 +351,162 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		_ = chromium.Hide()
 		chromium.Resize()
 		chromium.AddWebResourceRequestedFilter("*googlevideo.com/videoplayback*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0))
-		// Mute media elements, report active video_id/ad state to Go, auto-confirm age/content warnings, and ensure playback starts.
+		// Mute media elements, capture SABR POST sessions, report active video_id/ad state to Go, auto-confirm age/content warnings, and ensure playback starts.
 		initScript := fmt.Sprintf(`(function(){
 			const expectedID = %q;
 			let lastSent = null;
+			let lastDiag = null;
+			let sabrEmitCount = 0;
+			const isSabrUrl = (rawUrl) => {
+				try {
+					const u = new URL(String(rawUrl || ''), window.location.href);
+					return u.hostname.toLowerCase().includes('googlevideo.com') &&
+						u.pathname.includes('/videoplayback') &&
+						u.searchParams.get('sabr') === '1';
+				} catch (_) {
+					return false;
+				}
+			};
+			const u8ToB64 = (u8) => {
+				if (!u8 || !u8.length) return '';
+				const parts = [];
+				for (let i = 0; i < u8.length; i += 4096) {
+					parts.push(String.fromCharCode.apply(null, u8.subarray(i, i + 4096)));
+				}
+				return btoa(parts.join(''));
+			};
+			const collectSabrMeta = () => {
+				const mp = document.getElementById('movie_player');
+				const isAd = !!(mp && mp.classList && mp.classList.contains('ad-showing'));
+				const urlVid = new URLSearchParams(window.location.search).get('v') || '';
+				let vid = '';
+				let ustreamerConfigB64 = '';
+				const audioFormats = [];
+				try {
+					if (mp && typeof mp.getVideoData === 'function') {
+						const vd = mp.getVideoData();
+						if (vd && vd.video_id) vid = vd.video_id;
+					}
+					const pr = (mp && typeof mp.getPlayerResponse === 'function' ? mp.getPlayerResponse() : null) || window.ytInitialPlayerResponse;
+					if (pr) {
+						if (pr.videoDetails && pr.videoDetails.videoId) {
+							vid = String(pr.videoDetails.videoId);
+						}
+						if (pr.playerConfig && pr.playerConfig.mediaCommonConfig && pr.playerConfig.mediaCommonConfig.mediaUstreamerRequestConfig && pr.playerConfig.mediaCommonConfig.mediaUstreamerRequestConfig.videoPlaybackUstreamerConfig) {
+							ustreamerConfigB64 = String(pr.playerConfig.mediaCommonConfig.mediaUstreamerRequestConfig.videoPlaybackUstreamerConfig);
+						}
+						const af = pr.streamingData && Array.isArray(pr.streamingData.adaptiveFormats) ? pr.streamingData.adaptiveFormats : [];
+						for (let i = 0; i < af.length; i++) {
+							const f = af[i];
+							if (!f || typeof f.mimeType !== 'string') continue;
+							if (!f.mimeType.toLowerCase().startsWith('audio/')) continue;
+							audioFormats.push({
+								itag: Number(f.itag || 0),
+								last_modified: String(f.lastModified || '0'),
+								xtags: String(f.xtags || ''),
+								mime_type: String(f.mimeType || ''),
+								bitrate: Number(f.bitrate || 0),
+								content_length: Number(f.contentLength || 0),
+								approx_duration_ms: Number(f.approxDurationMs || 0),
+								audio_track_id: String((f.audioTrack && f.audioTrack.id) || ''),
+								is_drc: Boolean(f.isDrc),
+								is_vb: Boolean(f.isVb)
+							});
+						}
+					}
+				} catch (_) {}
+				return {
+					isAd: isAd,
+					videoId: vid || urlVid,
+					ustreamerConfigB64: ustreamerConfigB64,
+					audioFormats: audioFormats
+				};
+			};
+			const emitSabr = (rawUrl, u8) => {
+				try {
+					if (sabrEmitCount >= 6 || !window.chrome || !window.chrome.webview) return;
+					const meta = collectSabrMeta();
+					if (meta.isAd) return;
+					if (expectedID && meta.videoId && meta.videoId !== expectedID) return;
+					const absUrl = new URL(String(rawUrl || ''), window.location.href).toString();
+					const reqB64 = u8ToB64(u8);
+					if (!reqB64 && !meta.ustreamerConfigB64) return;
+					sabrEmitCount++;
+					window.chrome.webview.postMessage('sabr:' + JSON.stringify({
+						video_id: meta.videoId,
+						server_url: absUrl,
+						initial_abr_request_b64: reqB64,
+						ustreamer_config_b64: meta.ustreamerConfigB64,
+						user_agent: navigator.userAgent || '',
+						audio_formats: meta.audioFormats
+					}));
+				} catch (_) {}
+			};
+			const extractBodyBytes = (body, cb) => {
+				if (!body) return;
+				if (body instanceof Uint8Array) { cb(body); return; }
+				if (body instanceof ArrayBuffer) { cb(new Uint8Array(body)); return; }
+				if (ArrayBuffer.isView(body)) { cb(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)); return; }
+				if (typeof Blob !== 'undefined' && body instanceof Blob) {
+					body.arrayBuffer().then(ab => cb(new Uint8Array(ab))).catch(()=>{});
+				}
+			};
+			if (typeof window.fetch === 'function') {
+				const origFetch = window.fetch;
+				window.fetch = function(input, init) {
+					try {
+						const reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
+						const reqMethod = String((init && init.method) || (typeof Request !== 'undefined' && input instanceof Request && input.method) || 'GET').toUpperCase();
+						if (reqMethod === 'POST' && isSabrUrl(reqUrl)) {
+							if (init && init.body) {
+								extractBodyBytes(init.body, (u8) => emitSabr(reqUrl, u8));
+							} else if (typeof Request !== 'undefined' && input instanceof Request) {
+								input.clone().arrayBuffer().then(ab => emitSabr(reqUrl, new Uint8Array(ab))).catch(()=>{});
+							}
+						}
+					} catch (_) {}
+					return origFetch.apply(this, arguments);
+				};
+			}
+			if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
+				const origOpen = XMLHttpRequest.prototype.open;
+				const origSend = XMLHttpRequest.prototype.send;
+				XMLHttpRequest.prototype.open = function(method, url) {
+					this.__cdjMethod = method;
+					this.__cdjUrl = url;
+					return origOpen.apply(this, arguments);
+				};
+				XMLHttpRequest.prototype.send = function(body) {
+					try {
+						if (String(this.__cdjMethod || '').toUpperCase() === 'POST' && isSabrUrl(this.__cdjUrl)) {
+							const targetUrl = this.__cdjUrl;
+							extractBodyBytes(body, (u8) => emitSabr(targetUrl, u8));
+						}
+					} catch (_) {}
+					return origSend.apply(this, arguments);
+				};
+			}
 			const report = (val) => {
 				if (val !== lastSent && window.chrome && window.chrome.webview) {
 					lastSent = val;
 					window.chrome.webview.postMessage('vid:' + val);
 				}
 			};
+			const reportDiag = (val) => {
+				if (val !== lastDiag && window.chrome && window.chrome.webview) {
+					lastDiag = val;
+					window.chrome.webview.postMessage('diag:' + val);
+				}
+			};
 			const tick = () => {
 				const mp = document.getElementById('movie_player');
 				const isAd = !!(mp && mp.classList && mp.classList.contains('ad-showing'));
 				let vid = '';
+				let mpState = 'none';
 				try {
+					if (mp) {
+						mpState = typeof mp.getPlayerState === 'function' ? String(mp.getPlayerState()) : 'noFn';
+					}
 					if (mp && typeof mp.getVideoData === 'function') {
 						const vd = mp.getVideoData();
 						if (vd && vd.video_id) vid = vd.video_id;
@@ -295,7 +523,8 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 				const effectiveVid = vid || urlVid;
 				const isTarget = !isAd && (!expectedID || !effectiveVid || effectiveVid === expectedID);
 				let anyPaused = false;
-				document.querySelectorAll('video,audio').forEach(m => {
+				const mediaEls = document.querySelectorAll('video,audio');
+				mediaEls.forEach(m => {
 					m.muted = true;
 					m.volume = 0;
 					if (isTarget && m.paused) {
@@ -309,6 +538,58 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 				}
 				const btn = document.querySelector('yt-button-renderer#confirm-button button, #confirm-button button, .yt-player-error-message-renderer button');
 				if (btn) { btn.click(); }
+
+				let mediaSummary = String(mediaEls.length);
+				if (mediaEls.length > 0) {
+					const m0 = mediaEls[0];
+					const rawSrc = m0.currentSrc || m0.src || '';
+					let srcScheme = 'other';
+					if (!rawSrc) {
+						srcScheme = 'empty';
+					} else if (rawSrc.startsWith('blob:')) {
+						srcScheme = 'blob';
+					} else if (rawSrc.startsWith('http://') || rawSrc.startsWith('https://')) {
+						srcScheme = 'http';
+					}
+					const errCode = m0.error && typeof m0.error.code === 'number' ? m0.error.code : 0;
+					mediaSummary += ':rs=' + m0.readyState + ',paused=' + (m0.paused ? '1' : '0') + ',played=' + (m0.currentTime > 0 ? '1' : '0') + ',err=' + errCode + ',src=' + srcScheme;
+				}
+				let playability = 'none';
+				let hasSabrUrl = false;
+				let fmtUrl = 0;
+				let fmtCipher = 0;
+				let fmtNone = 0;
+				try {
+					const pr = (mp && typeof mp.getPlayerResponse === 'function' ? mp.getPlayerResponse() : null) || window.ytInitialPlayerResponse;
+					if (pr && pr.playabilityStatus && pr.playabilityStatus.status) {
+						playability = String(pr.playabilityStatus.status);
+					}
+					if (pr && pr.streamingData) {
+						hasSabrUrl = Boolean(pr.streamingData.serverAbrStreamingUrl);
+						const af = Array.isArray(pr.streamingData.adaptiveFormats) ? pr.streamingData.adaptiveFormats : [];
+						for (let i = 0; i < af.length; i++) {
+							const f = af[i];
+							if (!f || typeof f.mimeType !== 'string') continue;
+							if (!f.mimeType.toLowerCase().startsWith('audio/')) continue;
+							if (f.url) {
+								fmtUrl++;
+							} else if (f.signatureCipher || f.cipher) {
+								fmtCipher++;
+							} else {
+								fmtNone++;
+							}
+						}
+					}
+				} catch (_) {}
+				let errTxt = '';
+				try {
+					const errEl = document.querySelector('.yt-player-error-message-renderer, yt-playability-error-supported-renderers');
+					if (errEl && errEl.textContent) {
+						errTxt = errEl.textContent.replace(/\s+/g, ' ').trim().slice(0, 80);
+					}
+				} catch (_) {}
+				const loc = window.location.origin + window.location.pathname + (urlVid ? '?v=' + urlVid : '');
+				reportDiag('loc=' + loc + ' mp=' + mpState + ' ad=' + (isAd ? '1' : '0') + ' media=' + mediaSummary + ' pr=' + playability + ' sabrUrl=' + (hasSabrUrl ? '1' : '0') + ' audioFmts=' + fmtUrl + '/' + fmtCipher + '/' + fmtNone + (errTxt ? ' err=' + errTxt : ''));
 			};
 			setInterval(tick, 200);
 		})();`, expectedID)
@@ -337,8 +618,15 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 
 		chromium.ShuttingDown()
 
-		if st.succeeded.Load() && foundURL != "" {
+		if st.succeeded.Load() && result != nil {
 			return nil
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			logID := expectedID
+			if logID == "" {
+				logID = trimmed
+			}
+			log.Printf("[WebView2] ExtractAudioStream(%s) diagnostic: %s", logID, diag.summary())
 		}
 		if err := st.getErr(); err != nil {
 			return err
@@ -346,12 +634,12 @@ func (p *windowsSessionProvider) ExtractAudioStreamURL(ctx context.Context, vide
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("timed out waiting for audio stream URL")
+		return errors.New("timed out waiting for audio stream")
 	})
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	return foundURL, foundUA, nil
+	return result, nil
 }
 
 func webViewDataDir() (string, error) {

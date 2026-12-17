@@ -76,30 +76,56 @@ func (t *metaInterceptTransport) RoundTrip(req *http.Request) (*http.Response, e
 	sp := t.sessionProvider
 	t.mu.RUnlock()
 
-	if sp != nil && req != nil && req.URL != nil {
+	if req != nil && req.URL != nil {
 		host := strings.ToLower(req.URL.Hostname())
 		if host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") {
 			ua := strings.ToLower(req.Header.Get("User-Agent"))
 			isMobileClient := strings.Contains(ua, "com.google.android.youtube") ||
 				strings.Contains(ua, "com.google.ios.youtube") ||
 				strings.Contains(ua, "android")
-			if !isMobileClient {
+
+			var reqCopy *http.Request
+			ensureCopy := func() *http.Request {
+				if reqCopy == nil {
+					reqCopy = req.Clone(req.Context())
+				}
+				return reqCopy
+			}
+
+			// kkdai/youtube/v2 hardcodes X-Youtube-Client-Name: 3 (ANDROID) for all clients;
+			// align it with non-mobile clients so InnerTube does not reject with HTTP 400.
+			if !isMobileClient && strings.Contains(req.URL.Path, "/youtubei/v1/") && req.Header.Get("X-Youtube-Client-Name") == "3" {
+				cver := strings.TrimSpace(req.Header.Get("X-Youtube-Client-Version"))
+				clientID := "1"
+				switch {
+				case strings.Contains(ua, "cobalt") || strings.HasPrefix(cver, "7."):
+					clientID = "7"
+				case strings.HasPrefix(cver, "1.1970"):
+					clientID = "56"
+				}
+				ensureCopy().Header.Set("X-Youtube-Client-Name", clientID)
+			}
+
+			if sp != nil && !isMobileClient {
 				if cookies, err := sp.Cookies(req.Context()); err == nil && len(cookies) > 0 {
-					reqCopy := req.Clone(req.Context())
-					if reqCopy.Header.Get("Cookie") == "" {
-						reqCopy.Header.Set("Cookie", ytauth.FormatCookieHeaderForHost(cookies, host))
+					rc := ensureCopy()
+					if rc.Header.Get("Cookie") == "" {
+						rc.Header.Set("Cookie", ytauth.FormatCookieHeaderForHost(cookies, host))
 					}
 					origin := "https://www.youtube.com"
 					if host == "music.youtube.com" {
 						origin = "https://music.youtube.com"
 					}
 					for k, vals := range sp.AuthHeaders(origin) {
-						if reqCopy.Header.Get(k) == "" && len(vals) > 0 {
-							reqCopy.Header.Set(k, vals[0])
+						if rc.Header.Get(k) == "" && len(vals) > 0 {
+							rc.Header.Set(k, vals[0])
 						}
 					}
-					req = reqCopy
 				}
+			}
+
+			if reqCopy != nil {
+				req = reqCopy
 			}
 		}
 	}
@@ -246,7 +272,7 @@ func (r *NativeResolver) isSignedIn() bool {
 func tvHTML5ClientInfo() youtube.ClientInfo {
 	return youtube.ClientInfo{
 		Name:      "TVHTML5",
-		Version:   "7.20250101.10.00",
+		Version:   "7.20261201.10.00",
 		Key:       youtube.WebClient.Key,
 		UserAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
 	}
@@ -436,6 +462,19 @@ func (r *NativeResolver) streamURLProvider() ytauth.StreamURLProvider {
 	return nil
 }
 
+func (r *NativeResolver) sabrStreamProvider() ytauth.SABRStreamProvider {
+	if r.transport == nil {
+		return nil
+	}
+	r.transport.mu.RLock()
+	sp := r.transport.sessionProvider
+	r.transport.mu.RUnlock()
+	if p, ok := sp.(ytauth.SABRStreamProvider); ok {
+		return p
+	}
+	return nil
+}
+
 // GetAudioStreamURL extracts the direct audio stream URL for a given video ID or URL.
 func (r *NativeResolver) GetAudioStreamURL(ctx context.Context, videoIDOrURL string) (string, error) {
 	trimmed := strings.TrimSpace(videoIDOrURL)
@@ -489,8 +528,56 @@ func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL strin
 		return nil, errors.New("empty video ID or URL")
 	}
 
+	sabrSup := r.sabrStreamProvider()
 	sup := r.streamURLProvider()
-	if sup != nil {
+	if sabrSup != nil {
+		extractCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		res, err := sabrSup.ExtractAudioStream(extractCtx, trimmed)
+		cancel()
+		if err != nil {
+			log.Printf("WebView2 ExtractAudioStream(%s) failed: %v", trimmed, err)
+		} else if res != nil {
+			switch {
+			case res.DirectURL != "":
+				body, openErr := openHTTPStream(ctx, r.streamClient, openStreamOpts{
+					url:       res.DirectURL,
+					userAgent: res.UserAgent,
+					origin:    "https://music.youtube.com",
+					referer:   "https://music.youtube.com/",
+					chunkSize: 0,
+					refreshURL: func(rCtx context.Context) (string, string, error) {
+						refreshed, rErr := sabrSup.ExtractAudioStream(rCtx, trimmed)
+						if rErr != nil {
+							return "", "", rErr
+						}
+						if refreshed == nil || refreshed.DirectURL == "" {
+							return "", "", errors.New("refreshed stream did not return direct URL")
+						}
+						return refreshed.DirectURL, refreshed.UserAgent, nil
+					},
+				})
+				if openErr == nil {
+					return body, nil
+				}
+				log.Printf("WebView2 stream open(%s) failed: %v", trimmed, openErr)
+			case res.SABR != nil:
+				body, openErr := openSABRAudioStream(ctx, r.streamClient, res.SABR, func(rCtx context.Context) (*ytauth.SABRSession, error) {
+					refreshed, rErr := sabrSup.ExtractAudioStream(rCtx, trimmed)
+					if rErr != nil {
+						return nil, rErr
+					}
+					if refreshed == nil || refreshed.SABR == nil {
+						return nil, errors.New("refreshed stream did not return SABR session")
+					}
+					return refreshed.SABR, nil
+				})
+				if openErr == nil {
+					return body, nil
+				}
+				log.Printf("WebView2 SABR stream open(%s) failed: %v", trimmed, openErr)
+			}
+		}
+	} else if sup != nil {
 		extractCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		streamURL, ua, err := sup.ExtractAudioStreamURL(extractCtx, trimmed)
 		cancel()
@@ -516,7 +603,7 @@ func (r *NativeResolver) OpenAudioStream(ctx context.Context, videoIDOrURL strin
 
 	tvClient := tvHTML5ClientInfo()
 	candidates := []youtube.ClientInfo{youtube.AndroidClient, tvClient, youtube.EmbeddedClient, youtube.WebClient}
-	if sup == nil && r.isSignedIn() {
+	if sabrSup == nil && sup == nil && r.isSignedIn() {
 		candidates = []youtube.ClientInfo{youtube.WebClient, youtube.AndroidClient, tvClient, youtube.EmbeddedClient}
 	}
 

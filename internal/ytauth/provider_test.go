@@ -2,6 +2,7 @@ package ytauth
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"os"
 	"strings"
@@ -212,5 +213,125 @@ func TestCleanGoogleVideoAudioURL(t *testing.T) {
 		if got, ok := cleanGoogleVideoAudioURL(tc.url); ok {
 			t.Errorf("%s: expected rejection, got ok=true url=%q", tc.name, got)
 		}
+	}
+}
+
+func TestStreamExtractDiagnostics(t *testing.T) {
+	diag := newStreamExtractDiagnostics("ZhMVOUpU-OE")
+	diag.recordRequest("OPTIONS", "https://rr1---sn-abcd.googlevideo.com/videoplayback?sabr=1&pot=SECRET_POT")
+	diag.recordRequest("POST", "https://rr1---sn-abcd.googlevideo.com/videoplayback?expire=1700&sabr=1&ump=1&pot=SECRET_POT&sig=SECRET_SIG&n=SECRET_N")
+	diag.recordRequest("POST", "https://rr1---sn-abcd.googlevideo.com/videoplayback?expire=1700&sabr=1&ump=1&pot=SECRET_POT&sig=SECRET_SIG")
+	diag.recordRequest("GET", "https://rr1---sn-abcd.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=137")
+	diag.recordRejectedNonAudio()
+	diag.recordRequest("GET", "https://rr1---sn-abcd.googlevideo.com/videoplayback?mime=audio%2Fwebm&itag=251")
+	diag.recordRejectedAdOrMismatch()
+	diag.recordSABRCapture(true)
+	diag.setActiveVideoID("ZhMVOUpU-OE")
+	diag.setPageState("loc=https://music.youtube.com/watch?v=ZhMVOUpU-OE\n\tmp=1\tsabrUrl=1")
+
+	summary := diag.summary()
+	for _, want := range []string{
+		"expected=ZhMVOUpU-OE",
+		"active=ZhMVOUpU-OE",
+		"reqs=4",
+		"options=1",
+		"methods=[GET:2,POST:2]",
+		"sabr=2",
+		"ump=2",
+		"noMime=2",
+		"mimes=[audio/webm:1,video/mp4:1]",
+		"itags=[137:1,251:1]",
+		"rejNonAudio=1",
+		"rejAdOrVid=1",
+		"sabrCap=1",
+		"sabrPoT=true",
+		`pageState="loc=https://music.youtube.com/watch?v=ZhMVOUpU-OE mp=1 sabrUrl=1"`,
+	} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("summary missing %q:\n%s", want, summary)
+		}
+	}
+
+	for _, secret := range []string{"SECRET_POT", "SECRET_SIG", "SECRET_N", "pot=", "sig="} {
+		if strings.Contains(summary, secret) {
+			t.Errorf("summary leaked sensitive token %q:\n%s", secret, summary)
+		}
+	}
+
+	longDiag := newStreamExtractDiagnostics("abc123")
+	longDiag.setPageState(strings.Repeat("x", 400))
+	if got := len(longDiag.lastPageState); got > 320 {
+		t.Errorf("expected pageState truncated to <= 320 bytes, got %d", got)
+	}
+}
+
+func TestParseSABRCaptureMessage(t *testing.T) {
+	reqB64 := base64.StdEncoding.EncodeToString([]byte{0x08, 0x01})
+	cfgB64 := base64.StdEncoding.EncodeToString([]byte{0xaa, 0xbb})
+	payload := `{
+		"video_id": "IRSSW7bDWBA",
+		"server_url": "https://rr1---sn-abcd.googlevideo.com/videoplayback?expire=1700&sabr=1&rn=0&sig=ABC%2B123&pot=POT1",
+		"initial_abr_request_b64": "` + reqB64 + `",
+		"ustreamer_config_b64": "` + cfgB64 + `",
+		"user_agent": "Mozilla/5.0 Test",
+		"audio_formats": [
+			{"itag": 251, "last_modified": "1700000000000000", "xtags": "acont=original", "mime_type": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "content_length": 345678, "approx_duration_ms": 180000},
+			{"itag": 137, "last_modified": "1700000000000000", "mime_type": "video/mp4; codecs=\"avc1\"", "bitrate": 1000000}
+		]
+	}`
+
+	sess, ok := parseSABRCaptureMessage(payload, "IRSSW7bDWBA")
+	if !ok {
+		t.Fatalf("expected valid SABR capture to parse")
+	}
+	wantURL := "https://rr1---sn-abcd.googlevideo.com/videoplayback?expire=1700&sabr=1&sig=ABC%2B123&pot=POT1"
+	if sess.ServerURL != wantURL {
+		t.Errorf("ServerURL mismatch:\ngot:  %s\nwant: %s", sess.ServerURL, wantURL)
+	}
+	if sess.VideoID != "IRSSW7bDWBA" || sess.UserAgent != "Mozilla/5.0 Test" {
+		t.Errorf("unexpected session metadata: %+v", sess)
+	}
+	if len(sess.AudioFormats) != 1 || sess.AudioFormats[0].Itag != 251 || sess.AudioFormats[0].LastModified != 1700000000000000 {
+		t.Errorf("unexpected audio formats: %+v", sess.AudioFormats)
+	}
+
+	// Mismatched video ID rejected
+	if _, ok := parseSABRCaptureMessage(payload, "DIFFERENT_ID"); ok {
+		t.Errorf("expected mismatched video ID to be rejected")
+	}
+
+	// Non-googlevideo or non-sabr URLs rejected
+	badHost := strings.ReplaceAll(payload, "googlevideo.com", "example.com")
+	if _, ok := parseSABRCaptureMessage(badHost, "IRSSW7bDWBA"); ok {
+		t.Errorf("expected non-googlevideo host to be rejected")
+	}
+	noSabr := strings.ReplaceAll(payload, "&sabr=1", "")
+	if _, ok := parseSABRCaptureMessage(noSabr, "IRSSW7bDWBA"); ok {
+		t.Errorf("expected non-sabr URL to be rejected")
+	}
+}
+
+func TestABRRequestHasPoToken(t *testing.T) {
+	// StreamerContext (field 19, wire type 2 = 0x9a 0x01) -> po_token (field 2, wire type 2 = 0x12)
+	withPoT := []byte{
+		0x0a, 0x02, 0x08, 0x01, // field 1: client_abr_state
+		0x9a, 0x01, 0x05, // field 19, len 5
+		0x12, 0x03, 'p', 'o', 't', // field 2: po_token="pot"
+	}
+	if !abrRequestHasPoToken(withPoT) {
+		t.Errorf("expected abrRequestHasPoToken=true when po_token is present")
+	}
+
+	withoutPoT := []byte{
+		0x0a, 0x02, 0x08, 0x01,
+		0x9a, 0x01, 0x02,
+		0x08, 0x01, // client_info varint placeholder (not po_token)
+	}
+	if abrRequestHasPoToken(withoutPoT) {
+		t.Errorf("expected abrRequestHasPoToken=false when po_token is absent")
+	}
+
+	if abrRequestHasPoToken([]byte{0xff, 0xff}) {
+		t.Errorf("expected abrRequestHasPoToken=false on malformed protobuf")
 	}
 }
