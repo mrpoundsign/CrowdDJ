@@ -46,10 +46,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -89,10 +89,10 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -112,7 +112,7 @@ jobs:
           ./build.sh package
 
       - name: Upload Windows Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-windows
           path: dist/
@@ -125,10 +125,10 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -147,7 +147,7 @@ jobs:
           ./build.sh package-linux
 
       - name: Upload Linux Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux
           path: dist/
@@ -155,15 +155,21 @@ jobs:
   build-macos:
     name: Build & Package Desktop GUI (macOS)
     needs: meta
-    runs-on: macos-latest
+    runs-on: macos-15
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -174,14 +180,59 @@ jobs:
           ./build.sh package-mac
 
       - name: Upload macOS Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos
           path: dist/
 
+  build-macos-fallback:
+    name: Build & Package Desktop GUI (macOS Fallback)
+    needs: [meta, build-macos]
+    if: >-
+      !cancelled() &&
+      needs.meta.result == 'success' &&
+      needs.build-macos.result != 'success' &&
+      needs.build-macos.outputs.runner_acquired != 'true'
+    runs-on: macos-26
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Build & Package macOS Distribution
+        run: |
+          chmod +x ./build.sh
+          ./build.sh package-mac
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos-fallback
+          path: dist/
+
   release:
     name: Consolidate Artifacts & Publish Release
-    needs: [meta, test, build-windows, build-linux, build-macos]
+    needs: [meta, test, build-windows, build-linux, build-macos, build-macos-fallback]
+    if: >-
+      !cancelled() &&
+      needs.meta.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -189,7 +240,7 @@ jobs:
       attestations: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -199,7 +250,7 @@ jobs:
           test -z "$(git status --porcelain)" || (echo "Dirty git state detected:" && git status && exit 1)
 
       - name: Download Build Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: release-assets
