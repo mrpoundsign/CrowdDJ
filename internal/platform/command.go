@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -35,6 +36,19 @@ type CommandResult struct {
 	Track            *media.Track
 	VolumeTarget     float32
 	StopAfterCurrent *bool
+	Status           string
+	Outcome          string
+	Position         int
+	NeedsApproval    bool
+	Rejected         bool
+	Reason           string
+	Query            string
+	Votes            int
+	VotesNeeded      int
+	VotePassed       bool
+	Removed          bool
+	ClearedCount     int
+	WaitMinutes      int
 }
 
 // CommandProcessor evaluates inbound chat messages against MediaRequest commands.
@@ -55,6 +69,10 @@ func NewCommandProcessor(cfg *config.Config, qm *queue.Manager, vs *queue.VoteSk
 	}
 }
 
+// RequestSong resolves, filters, and enqueues a song request directly from a plugin action or chat command.
+func (p *CommandProcessor) RequestSong(ctx context.Context, username string, roles []string, query string, isPaid bool) CommandResult {
+	return p.handleSongRequest(ctx, username, roles, strings.TrimSpace(query), isPaid)
+}
 // ProcessMessage checks if text is a MediaRequest command and executes it.
 func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, roles []string, text string, isChannelPointsRedemption bool) CommandResult {
 	cleanText := strings.TrimSpace(text)
@@ -153,10 +171,12 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 		}
 		mins := int(wait.Minutes())
 		return CommandResult{
-			Handled: true,
-			Command: cmd,
-			Reply:   fmt.Sprintf("@%s Your song %q is #%d in queue (~%d minutes).", username, track.Title, pos, mins),
-			Track:   track,
+			Handled:     true,
+			Command:     cmd,
+			Reply:       fmt.Sprintf("@%s Your song %q is #%d in queue (~%d minutes).", username, track.Title, pos, mins),
+			Track:       track,
+			Position:    pos,
+			WaitMinutes: mins,
 		}
 
 	case "!wrongsong":
@@ -173,6 +193,7 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 			Command: cmd,
 			Reply:   fmt.Sprintf("@%s Removed your last requested song: %q.", username, removed.Title),
 			Track:   removed,
+			Removed: true,
 		}
 
 	case "!voteskip", "!skipsong":
@@ -194,16 +215,23 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 		votes, needed, triggered := p.voteSkip.CastVote(curr.ID, username, p.cfg.VotesRequired)
 		if triggered {
 			return CommandResult{
-				Handled: true,
-				Command: cmd,
-				Action:  ActionSkip,
-				Reply:   fmt.Sprintf("Vote skip passed (%d/%d votes)! Skipping %q.", votes, needed, curr.Title),
+				Handled:     true,
+				Command:     cmd,
+				Action:      ActionSkip,
+				Reply:       fmt.Sprintf("Vote skip passed (%d/%d votes)! Skipping %q.", votes, needed, curr.Title),
+				Track:       curr,
+				Votes:       votes,
+				VotesNeeded: needed,
+				VotePassed:  true,
 			}
 		}
 		return CommandResult{
-			Handled: true,
-			Command: cmd,
-			Reply:   fmt.Sprintf("@%s voted to skip the current song (%d/%d votes required).", username, votes, needed),
+			Handled:     true,
+			Command:     cmd,
+			Reply:       fmt.Sprintf("@%s voted to skip the current song (%d/%d votes required).", username, votes, needed),
+			Track:       curr,
+			Votes:       votes,
+			VotesNeeded: needed,
 		}
 
 	case "!volume":
@@ -237,6 +265,7 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 			Command: cmd,
 			Action:  ActionSkip,
 			Reply:   "Song skipped by moderator.",
+			Track:   p.queueMgr.CurrentTrack(),
 		}
 
 	case "!pause":
@@ -291,10 +320,11 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 		}
 		cleared := p.queueMgr.ClearRequests()
 		return CommandResult{
-			Handled: true,
-			Command: cmd,
-			Action:  ActionClear,
-			Reply:   fmt.Sprintf("Cleared %d songs from the media request queue.", cleared),
+			Handled:      true,
+			Command:      cmd,
+			Action:       ActionClear,
+			Reply:        fmt.Sprintf("Cleared %d songs from the media request queue.", cleared),
+			ClearedCount: cleared,
 		}
 
 	case "!songqueue", "!queue":
@@ -332,6 +362,7 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 				Command: cmd,
 				Reply:   fmt.Sprintf("Removed %q from the queue.", removed.Title),
 				Track:   removed,
+				Removed: true,
 			}
 		}
 		return CommandResult{
@@ -347,9 +378,13 @@ func (p *CommandProcessor) ProcessMessage(ctx context.Context, username string, 
 func (p *CommandProcessor) handleSongRequest(ctx context.Context, username string, roles []string, query string, isPaid bool) CommandResult {
 	if query == "" {
 		return CommandResult{
-			Handled: true,
-			Command: "!sr",
-			Reply:   fmt.Sprintf("@%s Usage: !sr <song title, artist, or YouTube URL>", username),
+			Handled:  true,
+			Command:  "!sr",
+			Reply:    fmt.Sprintf("@%s Usage: !sr <song title, artist, or YouTube URL>", username),
+			Status:   "rejected",
+			Outcome:  "missing_query",
+			Rejected: true,
+			Reason:   "missing song query",
 		}
 	}
 
@@ -358,9 +393,14 @@ func (p *CommandProcessor) handleSongRequest(ctx context.Context, username strin
 	track, err := p.resolver.Resolve(resolveCtx, query)
 	if err != nil {
 		return CommandResult{
-			Handled: true,
-			Command: "!sr",
-			Reply:   fmt.Sprintf("@%s Sorry, could not find or resolve that song (%v).", username, err),
+			Handled:  true,
+			Command:  "!sr",
+			Reply:    fmt.Sprintf("@%s Sorry, could not find or resolve that song (%v).", username, err),
+			Status:   "not_found",
+			Outcome:  "not_found",
+			Rejected: true,
+			Reason:   err.Error(),
+			Query:    query,
 		}
 	}
 
@@ -369,14 +409,21 @@ func (p *CommandProcessor) handleSongRequest(ctx context.Context, username strin
 		track.RequesterRole = roles[0]
 	}
 	track.Paid = isPaid
+	track.RequestQuery = query
 
 	// 2. Evaluate filters
 	eval := media.EvaluateTrack(track, p.cfg)
 	if !eval.Allowed {
 		return CommandResult{
-			Handled: true,
-			Command: "!sr",
-			Reply:   fmt.Sprintf("@%s Song rejected: %s", username, eval.Reason),
+			Handled:  true,
+			Command:  "!sr",
+			Reply:    fmt.Sprintf("@%s Song rejected: %s", username, eval.Reason),
+			Track:    track,
+			Status:   "rejected",
+			Outcome:  "filtered",
+			Rejected: true,
+			Reason:   eval.Reason,
+			Query:    query,
 		}
 	}
 
@@ -384,18 +431,29 @@ func (p *CommandProcessor) handleSongRequest(ctx context.Context, username strin
 	pos, needsApproval, err := p.queueMgr.AddRequest(track, roles)
 	if err != nil {
 		return CommandResult{
-			Handled: true,
-			Command: "!sr",
-			Reply:   fmt.Sprintf("@%s Request failed: %v", username, err),
+			Handled:  true,
+			Command:  "!sr",
+			Reply:    fmt.Sprintf("@%s Request failed: %v", username, err),
+			Track:    track,
+			Status:   "rejected",
+			Outcome:  queueErrorOutcome(err),
+			Rejected: true,
+			Reason:   err.Error(),
+			Query:    query,
 		}
 	}
 
 	if needsApproval {
 		return CommandResult{
-			Handled: true,
-			Command: "!sr",
-			Reply:   fmt.Sprintf("@%s %q (%s) has been submitted for streamer approval.", username, track.Title, track.DurationString()),
-			Track:   track,
+			Handled:       true,
+			Command:       "!sr",
+			Reply:         fmt.Sprintf("@%s %q (%s) has been submitted for streamer approval.", username, track.Title, track.DurationString()),
+			Track:         track,
+			Status:        "pending",
+			Outcome:       "pending_approval",
+			Position:      pos,
+			NeedsApproval: true,
+			Query:         query,
 		}
 	}
 
@@ -406,11 +464,30 @@ func (p *CommandProcessor) handleSongRequest(ctx context.Context, username strin
 	}
 
 	return CommandResult{
-		Handled: true,
-		Command: "!sr",
-		Action:  action,
-		Reply:   fmt.Sprintf("@%s %q by %s [%s] was added to the queue at position #%d.", username, track.Title, track.Artist, track.DurationString(), pos),
-		Track:   track,
+		Handled:  true,
+		Command:  "!sr",
+		Action:   action,
+		Reply:    fmt.Sprintf("@%s %q by %s [%s] was added to the queue at position #%d.", username, track.Title, track.Artist, track.DurationString(), pos),
+		Track:    track,
+		Status:   "queued",
+		Outcome:  "queued",
+		Position: pos,
+		Query:    query,
+	}
+}
+
+func queueErrorOutcome(err error) string {
+	switch {
+	case errors.Is(err, queue.ErrRequestsDisabled):
+		return "requests_closed"
+	case errors.Is(err, queue.ErrUserLevelTooLow):
+		return "level_too_low"
+	case errors.Is(err, queue.ErrQueueFull):
+		return "queue_full"
+	case errors.Is(err, queue.ErrUserLimitReached):
+		return "user_limit"
+	default:
+		return "error"
 	}
 }
 

@@ -660,6 +660,7 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		), nil
 
 	case "toggle-requests", "set-accepting":
+		prev := p.cfg.AcceptingRequests
 		if nodeID == "set-accepting" {
 			p.cfg.AcceptingRequests = ev.GetBoolValue()
 		} else {
@@ -667,6 +668,9 @@ func (p *CrowdDJPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatch,
 		}
 		_ = p.cfg.Save()
 		_ = p.pushFullSnapshot()
+		if p.cfg.AcceptingRequests != prev {
+			p.emitRequestsToggledTrigger()
+		}
 
 	case "approve-check", "set-approve":
 		p.cfg.ApproveRequestsFirst = ev.GetBoolValue()
@@ -889,13 +893,20 @@ func (p *CrowdDJPlugin) handleRowAction(cmd string) error {
 
 	switch action {
 	case "appr-ok":
-		_, _ = p.queueMgr.Approve(id)
+		if tr, err := p.queueMgr.Approve(id); err == nil && tr != nil {
+			after := p.queueMgr.Snapshot()
+			p.emitTrigger(TriggerRequestApproved, tr, map[string]any{
+				"queuePosition": after.TotalRequestCount,
+			})
+		}
 		_ = p.pushFullSnapshot()
 		if p.queueMgr.CurrentTrack() == nil {
 			p.playNext(false)
 		}
 	case "appr-no":
-		_, _ = p.queueMgr.Reject(id)
+		if tr, err := p.queueMgr.Reject(id); err == nil && tr != nil {
+			p.emitTrigger(TriggerRequestDenied, tr, nil)
+		}
 		_ = p.pushFullSnapshot()
 	case "req-play":
 		if tr, err := p.queueMgr.RemoveRequest(id); err == nil && tr != nil {
@@ -914,7 +925,12 @@ func (p *CrowdDJPlugin) handleRowAction(cmd string) error {
 		}
 		_ = p.pushFullSnapshot()
 	case "req-del":
-		_, _ = p.queueMgr.RemoveRequest(id)
+		if tr, err := p.queueMgr.RemoveRequest(id); err == nil && tr != nil {
+			p.emitTrigger(TriggerRequestRemoved, tr, map[string]any{
+				"removedBy": "Streamer",
+				"reason":    "streamer",
+			})
+		}
 		_ = p.pushFullSnapshot()
 	case "bkp-play":
 		for _, t := range snap.BackupQueue {
@@ -997,12 +1013,24 @@ func (p *CrowdDJPlugin) handleQuickAddAsync() {
 		track.Requester = "Streamer"
 		track.RequesterRole = config.UserLevelBroadcaster
 		track.Paid = true
+		track.RequestQuery = query
 		pos := p.queueMgr.AddStreamerRequest(track)
 		p.mu.Lock()
 		p.quickAddText = ""
 		p.addStatus = fmt.Sprintf("Added %q (#%d)", track.Title, pos)
 		p.mu.Unlock()
 		_ = p.pushFullSnapshot()
+		extra := map[string]any{
+			"source":        "ui",
+			"paid":          true,
+			"status":        "queued",
+			"outcome":       "queued",
+			"success":       true,
+			"queuePosition": pos,
+			"query":         query,
+		}
+		p.emitTrigger(TriggerSongRequest, track, extra)
+		p.emitTrigger(TriggerSongRequested, track, extra)
 		if p.queueMgr.CurrentTrack() == nil {
 			p.playNext(false)
 		}

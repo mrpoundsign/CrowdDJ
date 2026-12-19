@@ -24,6 +24,17 @@ type Track struct {
 	LikeCount     int64         `json:"like_count"`
 	Tags          []string      `json:"tags"`
 	AddedAt       time.Time     `json:"added_at"`
+
+	// Optional TownCrier origin metadata for deferred plugin triggers (approval, start, skip, fail).
+	OriginPlatform     string `json:"origin_platform,omitempty"`
+	OriginChannel      string `json:"origin_channel,omitempty"`
+	OriginUserID       string `json:"origin_user_id,omitempty"`
+	OriginDisplayName  string `json:"origin_display_name,omitempty"`
+	OriginMessageID    string `json:"origin_message_id,omitempty"`
+	OriginRewardID     string `json:"origin_reward_id,omitempty"`
+	OriginRewardTitle  string `json:"origin_reward_title,omitempty"`
+	OriginRedemptionID string `json:"origin_redemption_id,omitempty"`
+	RequestQuery       string `json:"request_query,omitempty"`
 }
 
 // DurationString formats the track duration as MM:SS or HH:MM:SS.
