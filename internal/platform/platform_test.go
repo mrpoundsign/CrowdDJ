@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -122,5 +123,85 @@ func TestSimulator(t *testing.T) {
 	}
 	if lastAction.Track == nil || lastAction.Track.Title != "Bohemian Rhapsody" {
 		t.Fatalf("action callback was not invoked")
+	}
+}
+
+func TestCommandResultStructuredFields(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ApproveRequestsFirst = true
+	cfg.EnableSkipVoting = true
+	cfg.VotesRequired = 2
+	cfg.MaxFreeDurationMinutes = 0
+	cfg.MaxFreeDurationSeconds = 60
+
+	qm := queue.NewManager(cfg)
+	vs := queue.NewVoteSkip()
+	res := media.NewMockResolver()
+	proc := NewCommandProcessor(cfg, qm, vs, res)
+	ctx := context.Background()
+
+	// Empty query -> rejected / missing_query
+	r := proc.ProcessMessage(ctx, "viewer1", nil, "!sr", false)
+	if !r.Handled || !r.Rejected || r.Status != "rejected" || r.Outcome != "missing_query" || r.Reason == "" {
+		t.Fatalf("unexpected empty !sr result: %+v", r)
+	}
+
+	// Not found -> status=not_found, outcome=not_found
+	res.Err = errors.New("no matching track")
+	r = proc.ProcessMessage(ctx, "viewer1", nil, "!sr unknown_xyz_missing", false)
+	res.Err = nil
+	if !r.Handled || !r.Rejected || r.Status != "not_found" || r.Outcome != "not_found" || r.Query != "unknown_xyz_missing" {
+		t.Fatalf("unexpected not_found result: %+v", r)
+	}
+
+	// Duration filter rejection -> status=rejected, outcome=filtered, keeps Track
+	r = proc.ProcessMessage(ctx, "viewer1", nil, "!sr bohemian", false)
+	if !r.Handled || !r.Rejected || r.Status != "rejected" || r.Outcome != "filtered" || r.Track == nil || r.Reason == "" {
+		t.Fatalf("unexpected filtered result: %+v", r)
+	}
+
+	// Requests closed -> status=rejected, outcome=requests_closed
+	cfg.AcceptingRequests = false
+	cfg.MaxFreeDurationMinutes = 10
+	cfg.MaxFreeDurationSeconds = 0
+	r = proc.ProcessMessage(ctx, "viewer1", nil, "!sr rick", false)
+	if !r.Handled || !r.Rejected || r.Status != "rejected" || r.Outcome != "requests_closed" {
+		t.Fatalf("unexpected requests_closed result: %+v", r)
+	}
+	cfg.AcceptingRequests = true
+
+	// Approval queue -> status=pending, outcome=pending_approval, NeedsApproval, Position=1
+	r = proc.ProcessMessage(ctx, "viewer1", nil, "!sr rick", false)
+	if !r.Handled || !r.NeedsApproval || r.Status != "pending" || r.Outcome != "pending_approval" || r.Position != 1 {
+		t.Fatalf("unexpected pending result: %+v", r)
+	}
+
+	// Paid redemption bypasses approval -> status=queued, outcome=queued, Position=1
+	r = proc.ProcessMessage(ctx, "viewer2", nil, "rick", true)
+	if !r.Handled || r.NeedsApproval || r.Status != "queued" || r.Outcome != "queued" || r.Position != 1 || r.Action != ActionAdd || r.Track == nil {
+		t.Fatalf("unexpected queued result: %+v", r)
+	}
+
+	// !wrongsong -> Removed
+	r = proc.ProcessMessage(ctx, "viewer2", nil, "!wrongsong", false)
+	if !r.Handled || !r.Removed || r.Track == nil {
+		t.Fatalf("expected !wrongsong Removed=true, got %+v", r)
+	}
+
+	// Play track, vote skip twice -> Votes/VotesNeeded/VotePassed
+	r = proc.ProcessMessage(ctx, "viewer2", nil, "!sr rick", true)
+	if !r.Handled || r.Track == nil {
+		t.Fatalf("expected second paid request, got %+v", r)
+	}
+	next, _ := qm.NextTrack()
+	qm.SetCurrentTrack(next)
+
+	r = proc.ProcessMessage(ctx, "viewer1", nil, "!voteskip", false)
+	if !r.Handled || r.Votes != 1 || r.VotesNeeded != 2 || r.VotePassed || r.Track == nil {
+		t.Fatalf("unexpected first voteskip stats: %+v", r)
+	}
+	r = proc.ProcessMessage(ctx, "viewer2", nil, "!voteskip", false)
+	if !r.Handled || r.Votes != 2 || r.VotesNeeded != 2 || !r.VotePassed || r.Action != ActionSkip || r.Track == nil {
+		t.Fatalf("unexpected passed voteskip stats: %+v", r)
 	}
 }
