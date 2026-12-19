@@ -33,15 +33,6 @@ const PluginUUID = "com.github.mrpoundsign.crowddj"
 // with plugin.json and overridable at build time via -ldflags.
 var PluginVersion = "0.4.1"
 
-// TownCrier Bot Automation custom trigger IDs emitted by CrowdDJ.
-const (
-	TriggerStopAfterCurrentTriggered = "crowddj_stop_after_current_triggered"
-	TriggerStopAfterCurrentChanged   = "crowddj_stop_after_current_changed"
-	TriggerTrackStarted              = "crowddj_track_started"
-	TriggerTrackEnded                = "crowddj_track_ended"
-	TriggerPlaybackStopped           = "crowddj_playback_stopped"
-)
-
 // CrowdDJPlugin exposes CrowdDJ's music request queue, playback engine, TTS ducking,
 // OBS Now Playing overlay, and Declarative Fyne UI inside TownCrier.
 type CrowdDJPlugin struct {
@@ -174,7 +165,7 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 		Description:          "Stream song requests, backup playlists, YouTube Music playback, TTS & mic audio ducking, and OBS Now Playing overlay.",
 		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 1, Patch: 0, MinHostMinor: 1},
 		RequiredCapabilities: []string{"core.v1", "events.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1", "bot.actions.v1"},
-		SubscribedEvents:     []string{"message", "redemption", "tts_lifecycle", "mic_activity"},
+		SubscribedEvents:     []string{"tts_lifecycle", "mic_activity"},
 		Permissions: &pluginv1.Permissions{
 			ReadEvents:       true,
 			OverlayBroadcast: true,
@@ -272,39 +263,102 @@ func (p *CrowdDJPlugin) Manifest() *pluginv1.Manifest {
 				DefaultTitle: "Set Vol", DefaultColor: "#06B6D4", HideTitle: true,
 				DefaultImage: defaultActionSVG("volume"),
 			},
+			{
+				Id: "request_song", Name: "Request Song", Category: "CrowdDJ",
+				Description: "Resolve and enqueue a song request (sets status, outcome, success, reason, reply, queuePosition, and track fields, and emits crowddj_song_request).",
+				ParamsSchema: []*pluginv1.SettingField{
+					{
+						Key:         "query",
+						Label:       "Song Query or URL",
+						Type:        pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+						Section:     "Parameters",
+						Placeholder: "%rawInput%",
+						Help:        "Song title, artist, or YouTube URL (leave blank to use %rawInput% or %message%).",
+					},
+					{
+						Key:          "paid",
+						Label:        "Paid / Priority Request",
+						Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+						Section:      "Parameters",
+						DefaultValue: pluginsdk.SetSettingBool(nil, "v", false).GetValues()["v"],
+						Help:         "Treat as a paid/priority request (bypasses approval queue and free per-user limits; defaults to true for Channel Point redemptions).",
+					},
+				},
+			},
+			{
+				Id: "current_song", Name: "Get Current Song", Category: "CrowdDJ",
+				Description: "Return the currently playing song (sets hasTrack, reply, title, artist, duration, url, requester, credit).",
+			},
+			{
+				Id: "next_song", Name: "Get Next Song", Category: "CrowdDJ",
+				Description: "Return the next queued song (sets hasTrack, reply, queueLength, title, artist, duration, url, requester, credit).",
+			},
+			{
+				Id: "queue_info", Name: "Get Queue Summary", Category: "CrowdDJ",
+				Description: "Return a summary of the current request queue (sets queueLength and reply).",
+			},
+			{
+				Id: "when_song", Name: "Check User Queue Wait Time", Category: "CrowdDJ",
+				Description: "Check queue position and estimated wait time for a user (sets found, queuePosition, waitMinutes, reply, and track fields).",
+				ParamsSchema: []*pluginv1.SettingField{
+					{
+						Key:         "user",
+						Label:       "Username",
+						Type:        pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+						Section:     "Parameters",
+						Placeholder: "%user%",
+						Help:        "Viewer username (leave blank to use triggering %user%).",
+					},
+				},
+			},
+			{
+				Id: "remove_user_song", Name: "Remove User's Last Request", Category: "CrowdDJ",
+				Description: "Remove a user's most recent queued song (!wrongsong) and emit crowddj_request_removed.",
+				ParamsSchema: []*pluginv1.SettingField{
+					{
+						Key:         "user",
+						Label:       "Username",
+						Type:        pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+						Section:     "Parameters",
+						Placeholder: "%user%",
+						Help:        "Viewer username (leave blank to use triggering %user%).",
+					},
+				},
+			},
+			{
+				Id: "remove_song", Name: "Remove Song from Queue", Category: "CrowdDJ",
+				Description: "Remove a queued song by position (#1), @username, or video ID and emit crowddj_request_removed.",
+				ParamsSchema: []*pluginv1.SettingField{
+					{
+						Key:         "target",
+						Label:       "Target (#pos, @user, or ID)",
+						Type:        pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+						Section:     "Parameters",
+						Placeholder: "%rawInput%",
+						Help:        "Position (#1), @username, or YouTube video ID (leave blank to use %rawInput%).",
+					},
+				},
+			},
+			{
+				Id: "clear_queue", Name: "Clear Request Queue", Category: "CrowdDJ",
+				Description: "Clear all queued song requests (sets clearedCount and reply).",
+			},
+			{
+				Id: "vote_skip", Name: "Vote to Skip Current Song", Category: "CrowdDJ",
+				Description: "Cast a skip vote for the current song and emit crowddj_vote_skip (skips automatically if vote threshold passes).",
+				ParamsSchema: []*pluginv1.SettingField{
+					{
+						Key:         "user",
+						Label:       "Username",
+						Type:        pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+						Section:     "Parameters",
+						Placeholder: "%user%",
+						Help:        "Voter username (leave blank to use triggering %user%).",
+					},
+				},
+			},
 		},
-		Triggers: []*pluginv1.TriggerDescriptor{
-			{
-				Id:          TriggerStopAfterCurrentTriggered,
-				Name:        "Stopped After Current Song",
-				Category:    "CrowdDJ",
-				Description: "Fires when CrowdDJ finishes (or stops) the current song and halts playback because Stop After Current Song was armed.",
-			},
-			{
-				Id:          TriggerStopAfterCurrentChanged,
-				Name:        "Stop After Current Changed",
-				Category:    "CrowdDJ",
-				Description: "Fires whenever Stop After Current Song is armed or disarmed (args.enabled).",
-			},
-			{
-				Id:          TriggerTrackStarted,
-				Name:        "Track Started",
-				Category:    "CrowdDJ",
-				Description: "Fires when CrowdDJ begins playing a song.",
-			},
-			{
-				Id:          TriggerTrackEnded,
-				Name:        "Track Ended",
-				Category:    "CrowdDJ",
-				Description: "Fires when a song finishes naturally (args.stoppedAfterCurrent indicates whether playback stopped afterward).",
-			},
-			{
-				Id:          TriggerPlaybackStopped,
-				Name:        "Playback Stopped",
-				Category:    "CrowdDJ",
-				Description: "Fires when CrowdDJ playback stops (manual, stop_after_current, queue_empty, autoplay_off, or error).",
-			},
-		},
+		Triggers: manifestTriggers(),
 		Views: []*pluginv1.ViewDescriptor{
 			{
 				Id:        "player",
@@ -769,7 +823,12 @@ func (p *CrowdDJPlugin) RunAction(req *pluginv1.RunActionRequest) (*pluginv1.Run
 	case "play_pause", "play", "pause":
 		p.togglePlayPause()
 	case "skip", "next":
-		p.skipCurrent()
+		ev, user, _ := streamEventFromActionArgs(req.GetArgs())
+		if user == "" {
+			user = "Action"
+			ev = nil
+		}
+		p.skipCurrentWithMeta("action", user, ev, "")
 	case "stop":
 		p.stopPlayback()
 	case "stop_after_current", "stop_after_song", "toggle_stop_after_current":
@@ -796,6 +855,7 @@ func (p *CrowdDJPlugin) RunAction(req *pluginv1.RunActionRequest) (*pluginv1.Run
 		p.cfg.AcceptingRequests = !p.cfg.AcceptingRequests
 		_ = p.cfg.Save()
 		_ = p.pushFullSnapshot()
+		p.emitRequestsToggledTrigger()
 	case "save_backup":
 		if curr := p.queueMgr.CurrentTrack(); curr != nil {
 			if err := p.saveTrackToBackup(curr); err != nil {
@@ -832,6 +892,24 @@ func (p *CrowdDJPlugin) RunAction(req *pluginv1.RunActionRequest) (*pluginv1.Run
 		} else {
 			p.toggleMuteAction()
 		}
+	case "request_song":
+		return p.runRequestSongAction(req.GetArgs()), nil
+	case "current_song":
+		return p.runCommandQueryAction("!song", req.GetArgs()), nil
+	case "next_song":
+		return p.runCommandQueryAction("!next", req.GetArgs()), nil
+	case "queue_info":
+		return p.runCommandQueryAction("!queue", req.GetArgs()), nil
+	case "when_song":
+		return p.runWhenSongAction(req.GetArgs()), nil
+	case "remove_user_song":
+		return p.runRemoveUserSongAction(req.GetArgs()), nil
+	case "remove_song":
+		return p.runRemoveSongAction(req.GetArgs()), nil
+	case "clear_queue":
+		return p.runClearQueueAction(req.GetArgs()), nil
+	case "vote_skip":
+		return p.runVoteSkipAction(req.GetArgs()), nil
 	default:
 		return &pluginv1.RunActionResponse{
 			ContinueChain: false,
@@ -928,48 +1006,49 @@ func parseActionBool(args *pluginv1.ActionArgs, key string) (bool, bool) {
 	}
 }
 
-// OnEvent routes TownCrier Twitch/YouTube/Kick/TikTok chat & redemption events into CrowdDJ's CommandProcessor.
-func (p *CrowdDJPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
-	if ev == nil {
-		return nil
-	}
-	kind := strings.ToLower(strings.TrimSpace(ev.GetKind()))
-	if kind != "message" && kind != "redemption" {
-		return nil
-	}
+// OnEvent is intentionally a no-op for stream messages and redemptions because TownCrier
+// owns all stream chat commands and Channel Point handling when CrowdDJ runs as a plugin
+// and invokes CrowdDJ explicitly via Bot Automation Plugin Actions (request_song, etc.).
+func (p *CrowdDJPlugin) OnEvent(_ *pluginv1.StreamEvent) error {
+	return nil
+}
 
-	isRedemption := kind == "redemption"
-	if isRedemption && p.cfg.Twitch.RewardOnly && strings.TrimSpace(p.cfg.Twitch.RewardTitle) != "" {
-		if !strings.EqualFold(strings.TrimSpace(ev.GetRewardTitle()), strings.TrimSpace(p.cfg.Twitch.RewardTitle)) {
-			return nil
-		}
-	}
-
-	text := strings.TrimSpace(ev.GetText())
-	if text == "" {
-		return nil
-	}
-	user := strings.TrimSpace(ev.GetUserName())
+func (p *CrowdDJPlugin) runRequestSongAction(args *pluginv1.ActionArgs) *pluginv1.RunActionResponse {
+	ev, user, roles := streamEventFromActionArgs(args)
 	if user == "" {
-		user = strings.TrimSpace(ev.GetDisplayName())
+		user = "Streamer"
+	}
+
+	query := strings.TrimSpace(pluginsdk.GetArgString(args, "query", ""))
+	if query == "" {
+		query = strings.TrimSpace(pluginsdk.GetArgString(args, "rawInput", ""))
+	}
+	if query == "" {
+		query = strings.TrimSpace(pluginsdk.GetArgString(args, "message", ""))
+	}
+
+	isRedemption := strings.EqualFold(ev.GetKind(), "redemption") || pluginsdk.GetArgString(args, "redemptionId", "") != ""
+	paid, hasPaid := parseActionBool(args, "paid")
+	if !hasPaid {
+		paid = isRedemption
+	}
+
+	source := "action"
+	switch {
+	case isRedemption:
+		source = "redemption"
+	case ev.GetPlatform() != "":
+		source = "chat"
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	res := p.processor.ProcessMessage(ctx, user, ev.GetRoles(), text, isRedemption)
-	if !res.Handled {
-		return nil
+	res := p.processor.RequestSong(ctx, user, roles, query, paid)
+	if res.Track != nil {
+		attachStreamOrigin(res.Track, ev, res.Query)
 	}
-
-	if res.Reply != "" {
-		p.mu.RLock()
-		h := p.host
-		p.mu.RUnlock()
-		if h != nil {
-			h.Logf("[Chat %s] %s", res.Command, res.Reply)
-		}
-	}
+	p.emitSongRequestTriggers(ev, source, paid, res)
 
 	switch res.Action {
 	case platform.ActionPlay:
@@ -978,27 +1057,171 @@ func (p *CrowdDJPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 		} else {
 			_ = p.pushFullSnapshot()
 		}
-	case platform.ActionAdd, platform.ActionClear:
-		_ = p.pushFullSnapshot()
-	case platform.ActionSkip:
-		p.skipCurrent()
-	case platform.ActionPause:
-		p.pausePlayback()
-	case platform.ActionResume:
-		p.resumeOrPlay()
-	case platform.ActionStopAfterCurrent:
-		target := !p.stopAfterCurrent.Load()
-		if res.StopAfterCurrent != nil {
-			target = *res.StopAfterCurrent
-		}
-		p.setStopAfterCurrent(target)
-	case platform.ActionVolume:
-		p.setUserVolume(res.VolumeTarget, false)
-		_ = p.pushFullSnapshot()
 	default:
 		_ = p.pushFullSnapshot()
 	}
-	return nil
+
+	out := p.buildSongRequestExtra(source, paid, res)
+	if res.Track != nil {
+		populateTrackArgs(out, res.Track)
+	}
+	return &pluginv1.RunActionResponse{
+		ContinueChain: true,
+		UpdatedArgs:   mergeActionArgs(args, out),
+	}
+}
+
+func (p *CrowdDJPlugin) runCommandQueryAction(cmd string, args *pluginv1.ActionArgs) *pluginv1.RunActionResponse {
+	_, user, _ := streamEventFromActionArgs(args)
+	res := p.processor.ProcessMessage(context.Background(), user, nil, cmd, false)
+	out := map[string]any{
+		"reply":       res.Reply,
+		"hasTrack":    res.Track != nil,
+		"queueLength": p.queueMgr.Snapshot().TotalRequestCount,
+	}
+	if res.Track != nil {
+		populateTrackArgs(out, res.Track)
+	}
+	return &pluginv1.RunActionResponse{
+		ContinueChain: true,
+		UpdatedArgs:   mergeActionArgs(args, out),
+	}
+}
+
+func (p *CrowdDJPlugin) runWhenSongAction(args *pluginv1.ActionArgs) *pluginv1.RunActionResponse {
+	_, user, _ := streamEventFromActionArgs(args)
+	if explicit := strings.TrimPrefix(strings.TrimSpace(pluginsdk.GetArgString(args, "user", "")), "@"); explicit != "" {
+		user = explicit
+	}
+	res := p.processor.ProcessMessage(context.Background(), user, nil, "!when", false)
+	out := map[string]any{
+		"reply":       res.Reply,
+		"found":       res.Track != nil,
+		"queueLength": p.queueMgr.Snapshot().TotalRequestCount,
+	}
+	if res.Track != nil {
+		out["queuePosition"] = res.Position
+		out["waitMinutes"] = res.WaitMinutes
+		populateTrackArgs(out, res.Track)
+	}
+	return &pluginv1.RunActionResponse{
+		ContinueChain: true,
+		UpdatedArgs:   mergeActionArgs(args, out),
+	}
+}
+
+func (p *CrowdDJPlugin) runRemoveUserSongAction(args *pluginv1.ActionArgs) *pluginv1.RunActionResponse {
+	ev, user, _ := streamEventFromActionArgs(args)
+	if explicit := strings.TrimPrefix(strings.TrimSpace(pluginsdk.GetArgString(args, "user", "")), "@"); explicit != "" {
+		user = explicit
+	}
+	res := p.processor.ProcessMessage(context.Background(), user, nil, "!wrongsong", false)
+	out := map[string]any{
+		"reply":       res.Reply,
+		"removed":     res.Removed,
+		"queueLength": p.queueMgr.Snapshot().TotalRequestCount,
+	}
+	if res.Removed && res.Track != nil {
+		populateTrackArgs(out, res.Track)
+		p.emitTriggerWithEvent(TriggerRequestRemoved, ev, res.Track, map[string]any{
+			"removedBy": user,
+			"reason":    "wrongsong",
+			"reply":     res.Reply,
+		})
+	}
+	_ = p.pushFullSnapshot()
+	return &pluginv1.RunActionResponse{
+		ContinueChain: true,
+		UpdatedArgs:   mergeActionArgs(args, out),
+	}
+}
+
+func (p *CrowdDJPlugin) runRemoveSongAction(args *pluginv1.ActionArgs) *pluginv1.RunActionResponse {
+	ev, user, _ := streamEventFromActionArgs(args)
+	target := strings.TrimSpace(pluginsdk.GetArgString(args, "target", ""))
+	if target == "" {
+		target = strings.TrimSpace(pluginsdk.GetArgString(args, "rawInput", ""))
+	}
+	if user == "" {
+		user = "Moderator"
+	}
+	var res platform.CommandResult
+	if target != "" {
+		res = p.processor.ProcessMessage(context.Background(), user, []string{config.UserLevelModerator}, "!removesong "+target, false)
+	} else {
+		res = platform.CommandResult{Reply: "No target specified to remove."}
+	}
+	out := map[string]any{
+		"reply":       res.Reply,
+		"removed":     res.Removed,
+		"queueLength": p.queueMgr.Snapshot().TotalRequestCount,
+	}
+	if res.Removed && res.Track != nil {
+		populateTrackArgs(out, res.Track)
+		p.emitTriggerWithEvent(TriggerRequestRemoved, ev, res.Track, map[string]any{
+			"removedBy": user,
+			"reason":    "moderator",
+			"reply":     res.Reply,
+		})
+	}
+	_ = p.pushFullSnapshot()
+	return &pluginv1.RunActionResponse{
+		ContinueChain: true,
+		UpdatedArgs:   mergeActionArgs(args, out),
+	}
+}
+
+func (p *CrowdDJPlugin) runClearQueueAction(args *pluginv1.ActionArgs) *pluginv1.RunActionResponse {
+	_, user, _ := streamEventFromActionArgs(args)
+	if user == "" {
+		user = "Moderator"
+	}
+	res := p.processor.ProcessMessage(context.Background(), user, []string{config.UserLevelModerator}, "!srclear", false)
+	_ = p.pushFullSnapshot()
+	return &pluginv1.RunActionResponse{
+		ContinueChain: true,
+		UpdatedArgs: mergeActionArgs(args, map[string]any{
+			"reply":        res.Reply,
+			"clearedCount": res.ClearedCount,
+			"queueLength":  0,
+		}),
+	}
+}
+
+func (p *CrowdDJPlugin) runVoteSkipAction(args *pluginv1.ActionArgs) *pluginv1.RunActionResponse {
+	ev, user, _ := streamEventFromActionArgs(args)
+	if explicit := strings.TrimPrefix(strings.TrimSpace(pluginsdk.GetArgString(args, "user", "")), "@"); explicit != "" {
+		user = explicit
+	}
+	if user == "" {
+		user = "viewer"
+	}
+	res := p.processor.ProcessMessage(context.Background(), user, nil, "!voteskip", false)
+	out := map[string]any{
+		"reply":       res.Reply,
+		"votes":       res.Votes,
+		"votesNeeded": res.VotesNeeded,
+		"passed":      res.VotePassed,
+		"queueLength": p.queueMgr.Snapshot().TotalRequestCount,
+	}
+	if res.Track != nil {
+		populateTrackArgs(out, res.Track)
+	}
+	if res.VotesNeeded > 0 {
+		p.emitTriggerWithEvent(TriggerVoteSkip, ev, res.Track, map[string]any{
+			"votes":       res.Votes,
+			"votesNeeded": res.VotesNeeded,
+			"passed":      res.VotePassed,
+			"reply":       res.Reply,
+		})
+	}
+	if res.Action == platform.ActionSkip {
+		p.skipCurrentWithMeta("vote_skip", user, ev, res.Reply)
+	}
+	return &pluginv1.RunActionResponse{
+		ContinueChain: true,
+		UpdatedArgs:   mergeActionArgs(args, out),
+	}
 }
 
 // OnTTSLifecycle smoothly ducks CrowdDJ playback while TownCrier TTS audio is speaking.
@@ -1470,32 +1693,6 @@ func (p *CrowdDJPlugin) resumeOrPlay() {
 	}
 }
 
-func (p *CrowdDJPlugin) emitTrigger(triggerID string, track *media.Track, extra map[string]any) {
-	p.mu.RLock()
-	h := p.host
-	p.mu.RUnlock()
-	if h == nil {
-		return
-	}
-	args := map[string]any{
-		"queueLength": p.queueMgr.Snapshot().TotalRequestCount,
-	}
-	if track != nil {
-		requester := strings.TrimPrefix(strings.TrimSpace(track.Requester), "@")
-		if requester == "" || track.IsBackup {
-			requester = "Backup Playlist"
-		}
-		args["trackId"] = track.ID
-		args["title"] = track.Title
-		args["artist"] = track.Artist
-		args["requester"] = requester
-		args["isBackup"] = track.IsBackup
-		args["durationSec"] = int64(track.Duration.Seconds())
-	}
-	maps.Copy(args, extra)
-	_ = h.EmitTrigger(triggerID, pluginsdk.ActionArgsFromMap(args))
-}
-
 func (p *CrowdDJPlugin) setStopAfterCurrent(enabled bool) {
 	prev := p.stopAfterCurrent.Swap(enabled)
 	if enabled {
@@ -1550,7 +1747,12 @@ func (p *CrowdDJPlugin) stopPlayback() {
 }
 
 func (p *CrowdDJPlugin) skipCurrent() {
+	p.skipCurrentWithMeta("streamer", "Streamer", nil, "")
+}
+
+func (p *CrowdDJPlugin) skipCurrentWithMeta(reason, skippedBy string, ev *pluginv1.StreamEvent, reply string) {
 	p.playMu.Lock()
+	curr := p.queueMgr.CurrentTrack()
 	p.consecutiveErrors.Store(0)
 	p.playGen.Add(1)
 	p.mu.Lock()
@@ -1568,6 +1770,16 @@ func (p *CrowdDJPlugin) skipCurrent() {
 		pl.Stop()
 	}
 	p.playMu.Unlock()
+	if curr != nil {
+		extra := map[string]any{
+			"reason":    reason,
+			"skippedBy": skippedBy,
+		}
+		if reply != "" {
+			extra["reply"] = reply
+		}
+		p.emitTriggerWithEvent(TriggerTrackSkipped, ev, curr, extra)
+	}
 	p.playNext(true)
 }
 
@@ -1833,11 +2045,21 @@ func (p *CrowdDJPlugin) handleTrackFailure(currentGen uint64, track *media.Track
 			}
 			p.emitTrigger(TriggerPlaybackStopped, track, map[string]any{"reason": reason})
 		}
+		if track != nil {
+			p.emitTrigger(TriggerTrackFailed, track, map[string]any{
+				"reason": media.FormatPlaybackErrorReason(err),
+			})
+		}
 		return
 	}
 
 	p.broadcastOverlayIfNeeded(true)
 	_ = p.pushFullSnapshot()
+	if track != nil {
+		p.emitTrigger(TriggerTrackFailed, track, map[string]any{
+			"reason": media.FormatPlaybackErrorReason(err),
+		})
+	}
 	time.Sleep(300 * time.Millisecond)
 
 	p.playMu.Lock()

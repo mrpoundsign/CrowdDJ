@@ -233,13 +233,27 @@ func TestCrowdDJPluginManifestUIAndDucking(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Chat !sr command adds requested track cleanly
+	// Passive OnEvent does NOT intercept chat messages or redemptions in plugin mode (TownCrier owns stream chat).
 	require.NoError(t, p.OnEvent(&pluginv1.StreamEvent{
 		Platform: "twitch",
 		Kind:     "message",
 		UserName: "viewer1",
 		Text:     "!sr synthwave mix",
 	}))
+	require.Empty(t, p.queueMgr.Snapshot().RequestQueue)
+
+	// TownCrier invokes CrowdDJ via RunAction("request_song")
+	reqResp, err := p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "request_song",
+		Args: pluginsdk.ActionArgsFromMap(map[string]any{
+			"platform": "twitch",
+			"user":     "viewer1",
+			"rawInput": "synthwave mix",
+		}),
+	})
+	require.NoError(t, err)
+	require.True(t, reqResp.GetContinueChain())
+	require.Equal(t, "queued", reqResp.GetUpdatedArgs().GetArgs()["status"].GetStringVal())
 	qSnap := p.queueMgr.Snapshot()
 	require.Len(t, qSnap.RequestQueue, 1)
 	require.Equal(t, "viewer1", qSnap.RequestQueue[0].Requester)
@@ -628,6 +642,9 @@ func TestCrowdDJPluginMicActivityDucking(t *testing.T) {
 
 	man := p.Manifest()
 	require.Contains(t, man.GetSubscribedEvents(), "mic_activity")
+	require.Contains(t, man.GetSubscribedEvents(), "tts_lifecycle")
+	require.NotContains(t, man.GetSubscribedEvents(), "message")
+	require.NotContains(t, man.GetSubscribedEvents(), "redemption")
 	schemaKeys := make(map[string]*pluginv1.SettingField, len(man.GetGlobalSettingsSchema()))
 	for _, f := range man.GetGlobalSettingsSchema() {
 		schemaKeys[f.GetKey()] = f
@@ -823,13 +840,19 @@ func TestCrowdDJPluginStopAfterCurrentActionAndUI(t *testing.T) {
 	for _, tr := range man.GetTriggers() {
 		trigIDs = append(trigIDs, tr.GetId())
 	}
-	require.ElementsMatch(t, []string{
+	for _, want := range []string{
 		TriggerStopAfterCurrentTriggered,
 		TriggerStopAfterCurrentChanged,
 		TriggerTrackStarted,
 		TriggerTrackEnded,
 		TriggerPlaybackStopped,
-	}, trigIDs)
+		TriggerSongRequest,
+		TriggerSongRequested,
+		TriggerRequestPending,
+		TriggerRequestRejected,
+	} {
+		require.Contains(t, trigIDs, want)
+	}
 
 	findStopAfterVisual := func() *pluginv1.ActionVisualState {
 		for _, st := range p.computeActionVisuals() {
@@ -1007,13 +1030,17 @@ func TestCrowdDJPluginStopAfterCurrentTriggersPipeE2E(t *testing.T) {
 	raAck := <-ackCh
 	require.True(t, raAck.GetRunActionResponse().GetContinueChain())
 
-	// Incoming !sr with RequestsCutIn=true while armed must NOT cut in ahead of current track
-	require.NoError(t, p.OnEvent(&pluginv1.StreamEvent{
-		Platform: "twitch",
-		Kind:     "message",
-		UserName: "viewer2",
-		Text:     "!sr neon nights",
-	}))
+	// Incoming request_song with RequestsCutIn=true while armed must NOT cut in ahead of current track
+	reqResp, err := p.RunAction(&pluginv1.RunActionRequest{
+		ActionId: "request_song",
+		Args: pluginsdk.ActionArgsFromMap(map[string]any{
+			"platform": "twitch",
+			"user":     "viewer2",
+			"query":    "neon nights",
+		}),
+	})
+	require.NoError(t, err)
+	require.True(t, reqResp.GetContinueChain())
 	require.Equal(t, "tr-1", p.queueMgr.CurrentTrack().ID)
 
 	// Natural completion of track 1 stops playback and fires triggers without starting track 2
@@ -1050,6 +1077,8 @@ func TestCrowdDJPluginStopAfterCurrentTriggersPipeE2E(t *testing.T) {
 	expectedOrder := []string{
 		TriggerTrackStarted,
 		TriggerStopAfterCurrentChanged,
+		TriggerSongRequest,
+		TriggerSongRequested,
 		TriggerTrackEnded,
 		TriggerStopAfterCurrentChanged,
 		TriggerStopAfterCurrentTriggered,
@@ -1064,14 +1093,14 @@ func TestCrowdDJPluginStopAfterCurrentTriggersPipeE2E(t *testing.T) {
 	}
 	require.Equal(t, expectedOrder, gotIDs)
 	require.Equal(t, true, triggers[1].args["enabled"])
-	require.Equal(t, "tr-1", triggers[2].args["trackId"])
-	require.Equal(t, true, triggers[2].args["stoppedAfterCurrent"])
-	require.Equal(t, false, triggers[3].args["enabled"])
-	require.Equal(t, "stop_after_current", triggers[4].args["reason"])
-	require.Equal(t, "Song One", triggers[4].args["title"])
-	require.Equal(t, "stop_after_current", triggers[5].args["reason"])
-	require.Equal(t, false, triggers[7].args["enabled"])
-	require.Equal(t, "manual", triggers[8].args["reason"])
+	require.Equal(t, "tr-1", triggers[4].args["trackId"])
+	require.Equal(t, true, triggers[4].args["stoppedAfterCurrent"])
+	require.Equal(t, false, triggers[5].args["enabled"])
+	require.Equal(t, "stop_after_current", triggers[6].args["reason"])
+	require.Equal(t, "Song One", triggers[6].args["title"])
+	require.Equal(t, "stop_after_current", triggers[7].args["reason"])
+	require.Equal(t, false, triggers[9].args["enabled"])
+	require.Equal(t, "manual", triggers[10].args["reason"])
 }
 
 func TestCrowdDJPluginPlaybackSessionAndEdgeCases(t *testing.T) {
