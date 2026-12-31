@@ -7,7 +7,7 @@
 ## v0.5.1 — 2026-12-31
 
 ### Changed
-- **Broader macOS Platform Support**: Lowered the macOS deployment target from `15.0` (Sequoia) to **`14.0` (Sonoma+)** (`MACOSX_DEPLOYMENT_TARGET=14.0` and `Info.plist` `LSMinimumSystemVersion`), while promoting `macos-26` to the primary CI/release runner with `macos-15` fallback (#15).
+- **macOS 26 SDK Build (macOS 15+ Compatible)**: Promoted `macos-26` to the primary CI/release runner with `macos-15` fallback (#15). Verified the compiled binary targets `minos=15.0.0` (`sdk=26.5.0`), supporting macOS 15 (Sequoia) and macOS 26 (Tahoe).
 - **CI Cleanup**: Removed legacy Go lint and test gates from CI workflows now that CrowdDJ is fully rewritten in Blood `v0.0.28`, keeping Go setup strictly for packaging `CrowdDJ-Setup.exe` (#15).
 
 ### Fixed

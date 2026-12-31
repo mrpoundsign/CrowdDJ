@@ -111,7 +111,7 @@ jobs:
     outputs:
       runner_acquired: ${{ steps.runner.outputs.acquired }}
     env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Mark runner acquired
         id: runner
@@ -147,7 +147,7 @@ jobs:
     outputs:
       runner_acquired: ${{ steps.runner.outputs.acquired }}
     env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Mark runner acquired
         id: runner
