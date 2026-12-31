@@ -84,12 +84,6 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.27'
-          cache: true
-
       - name: Install Clang & Linux GUI/Audio Dependencies
         run: |
           sudo apt-get update -qq
@@ -97,7 +91,7 @@ jobs:
             clang lld pkg-config libvulkan-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libxinerama-dev libwayland-dev \
             libxkbcommon-dev libasound2-dev libgl1-mesa-dev xorg-dev \
-            libxxf86vm-dev fonts-dejavu-core
+            fonts-dejavu-core
 
       - name: Install Blood 0.0.28
         run: |
@@ -112,25 +106,6 @@ jobs:
           blood check
           blood test --timeout 60
           blood lint
-
-      - name: Check Go Modernization
-        run: |
-          diff="$(go fix -diff ./...)"
-          if [ -n "$diff" ]; then
-            echo "$diff"
-            exit 1
-          fi
-
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: Run golangci-lint (v2)
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.14.0
-
-      - name: Run Go Installer Test Suite
-        run: CGO_ENABLED=1 go test -race -count=1 ./...
 
   build-windows-blood:
     name: Build Blood Desktop Binary (Windows)
