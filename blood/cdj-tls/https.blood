@@ -1,0 +1,1207 @@
+namespace cdj_tls
+
+// Pure-Blood HTTP/1.1 + HTTPS/1.1 client over OS-native TlsStream (TLS 1.2/1.3)
+// and PlainStream (std.sys.Net), with arbitrary request headers, redirect following
+// (up to 5 hops with RFC 9110 method preservation), bulk + incremental chunked transfer
+// decoding, streaming Range downloads, and YouTube ALR redirect detection.
+
+pub const DEFAULT_HTTP_TIMEOUT_MS: i32 = 15000
+pub const MAX_REDIRECT_HOPS: u64 = 5u64
+pub const ALR_PROBE_LIMIT: u64 = 8192u64
+
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub is_tls: bool
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+fn find_first_delim(s: str) -> u64 {
+    let best = s.len()
+    let si = s.find("/") catch { NotFound => s.len() }
+    if (si < best) { best = si }
+    let qi = s.find("?") catch { NotFound => s.len() }
+    if (qi < best) { best = qi }
+    let hi = s.find("#") catch { NotFound => s.len() }
+    if (hi < best) { best = hi }
+    best
+}
+
+fn strip_fragment(path: str) -> str {
+    let hi = path.find("#") catch { NotFound => return path.clone() }
+    let trimmed = path[0..hi].clone()
+    if (trimmed.is_empty()) { "/" } else { trimmed }
+}
+
+pub fn parse_url(raw: str) -> Option<ParsedUrl> {
+    let u = raw.trim()
+    let is_tls = false
+    let rest = ""
+    let def_port: u16 = 80u16
+    if (u.starts_with("https://")) {
+        is_tls = true
+        rest = u[8..u.len()].clone()
+        def_port = 443u16
+    } else if (u.starts_with("http://")) {
+        is_tls = false
+        rest = u[7..u.len()].clone()
+        def_port = 80u16
+    } else {
+        return .None
+    }
+
+    let delim = find_first_delim(rest)
+    let host_port = rest[0..delim].clone()
+    let raw_path = if (delim < rest.len()) {
+        let tail = rest[delim..rest.len()].clone()
+        if (tail.starts_with("?")) {
+            "/${tail}"
+        } else if (tail.starts_with("#")) {
+            "/"
+        } else {
+            tail
+        }
+    } else {
+        "/"
+    }
+    let path = strip_fragment(raw_path)
+    if (host_port.is_empty()) {
+        return .None
+    }
+
+    if (host_port.starts_with("[")) {
+        let close_b = host_port.find("]") catch { NotFound => return .None }
+        let host = host_port[1..close_b].clone()
+        if (host.is_empty()) {
+            return .None
+        }
+        let port = if (close_b + 1u64 < host_port.len()) {
+            if (host_port.byte(close_b + 1u64) != ':') {
+                return .None
+            }
+            let ps = host_port[(close_b + 2u64)..host_port.len()].clone()
+            let p = std.num.parse_u64(ps) ?? 0u64
+            if (p == 0u64 || p > 65535u64) {
+                return .None
+            }
+            p.to_u16()
+        } else {
+            def_port
+        }
+        return .Some(ParsedUrl { is_tls: is_tls, host: host, port: port, path: path })
+    }
+
+    let colon_idx = host_port.find(":") catch { NotFound => host_port.len() }
+    let host = host_port[0..colon_idx].clone()
+    if (host.is_empty()) {
+        return .None
+    }
+    let port = if (colon_idx < host_port.len()) {
+        let ps = host_port[(colon_idx + 1u64)..host_port.len()].clone()
+        let p = std.num.parse_u64(ps) ?? 0u64
+        if (p == 0u64 || p > 65535u64) {
+            return .None
+        }
+        p.to_u16()
+    } else {
+        def_port
+    }
+    .Some(ParsedUrl { is_tls: is_tls, host: host, port: port, path: path })
+}
+
+pub fn format_host_header(u: ParsedUrl) -> str {
+    let default_port = (u.is_tls && u.port == 443u16) || (!u.is_tls && u.port == 80u16)
+    let is_ipv6 = u.host.contains(":")
+    let host_disp = if (is_ipv6) { "[${u.host}]" } else { u.host.clone() }
+    if (default_port) {
+        host_disp
+    } else {
+        "${host_disp}:${u.port}"
+    }
+}
+
+pub fn format_url_origin(u: ParsedUrl) -> str {
+    let scheme = if (u.is_tls) { "https" } else { "http" }
+    "${scheme}://${format_host_header(u)}"
+}
+
+@derive(Eq, Show)
+pub struct ParsedHeaders {
+    pub status: i32
+    pub content_length: i64
+    pub chunked: bool
+    pub location: str
+    pub content_type: str
+    pub content_range: str
+    pub accept_ranges: str
+    pub headers: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct HttpsResponse {
+    pub status: i32
+    pub body: str
+    pub location: str = ""
+    pub content_type: str = ""
+    pub content_length: i64 = -1
+    pub final_url: str = ""
+    pub headers: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub struct HttpsBytesResponse {
+    pub status: i32
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+    pub location: str = ""
+    pub content_length: i64 = -1
+    pub final_url: str = ""
+    pub headers: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub struct StreamResponse {
+    pub status: i32
+    pub content_type: str = ""
+    pub content_length: i64 = -1
+    pub content_range: str = ""
+    pub accept_ranges: str = ""
+    pub final_url: str = ""
+    pub bytes_read: u64 = 0u64
+    pub headers: Vec<(str, str)> = []
+}
+
+pub fn find_header_value(headers: [(str, str)], name: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(name.trim())
+    for (k, v) in headers {
+        if (std.text.ascii_lower_str(k.trim()) == target) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+fn has_header(headers: [(str, str)], name: str) -> bool {
+    find_header_value(headers, name) is .Some(_)
+}
+
+pub fn HttpsResponse.header(r: HttpsResponse, name: str) -> Option<str> {
+    find_header_value(r.headers.view_of(), name)
+}
+
+pub fn HttpsBytesResponse.header(r: HttpsBytesResponse, name: str) -> Option<str> {
+    find_header_value(r.headers.view_of(), name)
+}
+
+pub fn StreamResponse.header(r: StreamResponse, name: str) -> Option<str> {
+    find_header_value(r.headers.view_of(), name)
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if (buf.len() < 4u64) {
+        return .None
+    }
+    for i in 0..(buf.len() - 3u64) {
+        if (buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8) {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+pub fn parse_response_headers(hdr_str: str) -> ParsedHeaders {
+    let status: i32 = 0
+    let content_len: i64 = -1
+    let chunked = false
+    let location = ""
+    let content_type = ""
+    let content_range = ""
+    let accept_ranges = ""
+    let headers: Vec<(str, str)> = []
+    let lines = hdr_str.split("\r\n")
+    for idx in 0..lines.len() {
+        let ln = lines[idx].trim()
+        if (ln.is_empty()) {
+            continue
+        }
+        if (idx == 0u64) {
+            let sp = ln.split(" ")
+            if (sp.len() >= 2u64) {
+                status = (std.num.parse_u64(sp[1].trim()) ?? 0u64).to_i32()
+            }
+            continue
+        }
+        let colon = ln.find(":") catch { NotFound => continue }
+        let raw_k = ln[0..colon].trim()
+        let k = std.text.ascii_lower_str(raw_k)
+        let v = ln[(colon + 1u64)..ln.len()].trim()
+        headers.push((k.clone(), v.clone()))
+        if (k == "content-length") {
+            let parsed_cl = std.num.parse_u64(v) ?? 0u64
+            content_len = parsed_cl.to_i64()
+        } else if (k == "transfer-encoding" && std.text.ascii_lower_str(v).contains("chunked")) {
+            chunked = true
+        } else if (k == "location") {
+            location = v.clone()
+        } else if (k == "content-type") {
+            content_type = v.clone()
+        } else if (k == "content-range") {
+            content_range = v.clone()
+        } else if (k == "accept-ranges") {
+            accept_ranges = v.clone()
+        }
+    }
+    ParsedHeaders {
+        status: status
+        content_length: content_len
+        chunked: chunked
+        location: location
+        content_type: content_type
+        content_range: content_range
+        accept_ranges: accept_ranges
+        headers: headers
+    }
+}
+
+pub fn parse_status_headers_ct(hdr_str: str) -> (i32, i64, bool, str, str) {
+    let p = parse_response_headers(hdr_str)
+    (p.status, p.content_length, p.chunked, p.location, p.content_type)
+}
+
+fn decode_hex_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if (t.is_empty()) {
+        return .None
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b >= '0' && b <= '9') {
+            val = val * 16u64 + (b - '0').to_u64()
+            digits += 1u64
+        } else if (b >= 'a' && b <= 'f') {
+            val = val * 16u64 + (b - 'a').to_u64() + 10u64
+            digits += 1u64
+        } else if (b >= 'A' && b <= 'F') {
+            val = val * 16u64 + (b - 'A').to_u64() + 10u64
+            digits += 1u64
+        } else if (b == ';' || b == ' ' || b == '\t') {
+            break
+        } else {
+            return .None
+        }
+    }
+    if (digits == 0u64) { .None } else { .Some(val) }
+}
+
+pub fn slice_to_str(sl: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(sl.len())
+    for i in 0..sl.len() {
+        b.push_byte(sl[i])
+    }
+    try { .Some(b.to_str()?) } catch { std.Malformed => .None }
+}
+
+fn drop_prefix(v: Vec<u8>, count: u64) -> Vec<u8> {
+    if (count >= v.len()) {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(v.len() - count)
+    for i in count..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+fn find_crlf(buf: [u8], start: u64) -> Option<u64> {
+    if (buf.len() < start + 2u64) {
+        return .None
+    }
+    for i in start..(buf.len() - 1u64) {
+        if (buf[i] == 13u8 && buf[i + 1u64] == 10u8) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Incremental RFC 9112 chunked transfer-encoding decoder for streaming responses.
+// States: 0 = read size line, 1 = read chunk payload bytes, 2 = consume trailing CRLF,
+// 3 = consume trailer lines until empty line, 4 = done.
+pub struct ChunkedDecoder {
+    priv state: i32
+    priv remaining: u64
+    priv buf: Vec<u8>
+}
+
+pub fn ChunkedDecoder.new() -> ChunkedDecoder {
+    ChunkedDecoder {
+        state: 0
+        remaining: 0u64
+        buf: []
+    }
+}
+
+pub fn ChunkedDecoder.is_done(d: ChunkedDecoder) -> bool {
+    d.state == 4
+}
+
+pub fn ChunkedDecoder.feed(
+    mut d: ChunkedDecoder,
+    chunk: [u8],
+    on_data: [u8] -> bool,
+) -> Result<bool, str> {
+    for i in 0..chunk.len() {
+        d.buf.push(chunk[i])
+    }
+    let aborted = false
+    loop {
+        if (d.state == 4) {
+            return .Ok(true)
+        }
+        if (d.state == 0) {
+            let .Some(crlf) = find_crlf(d.buf.view_of(), 0u64) else {
+                return .Ok(false)
+            }
+            let sz_line = slice_to_str(d.buf.view_of()[0..crlf]) ?? ""
+            let .Some(sz) = decode_hex_u64(sz_line) else {
+                return .Err("invalid chunk size: ${sz_line}")
+            }
+            d.buf = drop_prefix(d.buf, crlf + 2u64)
+            if (sz == 0u64) {
+                d.state = 3
+            } else {
+                d.remaining = sz
+                d.state = 1
+            }
+            continue
+        }
+        if (d.state == 1) {
+            let avail = d.buf.len()
+            if (avail == 0u64) {
+                return .Ok(false)
+            }
+            let take = std.num.min<u64>(avail, d.remaining)
+            let ok = on_data(d.buf.view_of()[0..take])
+            d.buf = drop_prefix(d.buf, take)
+            d.remaining -= take
+            if (d.remaining == 0u64) {
+                d.state = 2
+            }
+            if (!ok) {
+                aborted = true
+                break
+            }
+            continue
+        }
+        if (d.state == 2) {
+            if (d.buf.len() < 2u64) {
+                return .Ok(false)
+            }
+            if (d.buf[0] == 13u8 && d.buf[1] == 10u8) {
+                d.buf = drop_prefix(d.buf, 2u64)
+                d.state = 0
+                continue
+            }
+            return .Err("missing CRLF after chunk data")
+        }
+        if (d.state == 3) {
+            let .Some(crlf) = find_crlf(d.buf.view_of(), 0u64) else {
+                return .Ok(false)
+            }
+            d.buf = drop_prefix(d.buf, crlf + 2u64)
+            if (crlf == 0u64) {
+                d.state = 4
+                return .Ok(true)
+            }
+            continue
+        }
+        break
+    }
+    if (aborted) {
+        return .Ok(true)
+    }
+    .Ok(d.state == 4)
+}
+
+pub fn ChunkedDecoder.feed_into(
+    mut d: ChunkedDecoder,
+    chunk: [u8],
+    mut out: std.bytes.Bytes,
+) -> Result<bool, str> {
+    for i in 0..chunk.len() {
+        d.buf.push(chunk[i])
+    }
+    loop {
+        if (d.state == 4) {
+            return .Ok(true)
+        }
+        if (d.state == 0) {
+            let .Some(crlf) = find_crlf(d.buf.view_of(), 0u64) else {
+                return .Ok(false)
+            }
+            let sz_line = slice_to_str(d.buf.view_of()[0..crlf]) ?? ""
+            let .Some(sz) = decode_hex_u64(sz_line) else {
+                return .Err("invalid chunk size: ${sz_line}")
+            }
+            d.buf = drop_prefix(d.buf, crlf + 2u64)
+            if (sz == 0u64) {
+                d.state = 3
+            } else {
+                d.remaining = sz
+                d.state = 1
+            }
+            continue
+        }
+        if (d.state == 1) {
+            let avail = d.buf.len()
+            if (avail == 0u64) {
+                return .Ok(false)
+            }
+            let take = std.num.min<u64>(avail, d.remaining)
+            out.push_bytes(d.buf.view_of()[0..take])
+            d.buf = drop_prefix(d.buf, take)
+            d.remaining -= take
+            if (d.remaining == 0u64) {
+                d.state = 2
+            }
+            continue
+        }
+        if (d.state == 2) {
+            if (d.buf.len() < 2u64) {
+                return .Ok(false)
+            }
+            if (d.buf[0] == 13u8 && d.buf[1] == 10u8) {
+                d.buf = drop_prefix(d.buf, 2u64)
+                d.state = 0
+                continue
+            }
+            return .Err("missing CRLF after chunk data")
+        }
+        if (d.state == 3) {
+            let .Some(crlf) = find_crlf(d.buf.view_of(), 0u64) else {
+                return .Ok(false)
+            }
+            d.buf = drop_prefix(d.buf, crlf + 2u64)
+            if (crlf == 0u64) {
+                d.state = 4
+                return .Ok(true)
+            }
+            continue
+        }
+        break
+    }
+    .Ok(d.state == 4)
+}
+
+pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
+    let dec = ChunkedDecoder.new()
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let _ = dec.feed_into(raw, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn is_redirect_status(status: i32) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+pub fn resolve_redirect(base: ParsedUrl, loc: str) -> str {
+    let t = loc.trim()
+    if (t.starts_with("https://") || t.starts_with("http://")) {
+        return t
+    }
+    let scheme = if (base.is_tls) { "https" } else { "http" }
+    if (t.starts_with("//")) {
+        return "${scheme}:${t}"
+    }
+    let origin = format_url_origin(base)
+    if (t.starts_with("/")) {
+        return "${origin}${t}"
+    }
+    if (t.starts_with("?")) {
+        let base_path = base.path
+        let qi = base_path.find("?") catch { NotFound => base_path.len() }
+        let stem = base_path[0..qi].clone()
+        return "${origin}${stem}${t}"
+    }
+    let base_no_q = base.path
+    let qi = base_no_q.find("?") catch { NotFound => base_no_q.len() }
+    let p_only = base_no_q[0..qi].clone()
+    let last_slash: u64 = 0u64
+    let found = false
+    for i in 0..p_only.len() {
+        if (p_only.byte(i) == '/') {
+            last_slash = i
+            found = true
+        }
+    }
+    let dir = if (found) { p_only[0..(last_slash + 1u64)].clone() } else { "/" }
+    "${origin}${dir}${t}"
+}
+
+// RFC 9110 redirect method and body preservation rules.
+pub fn redirect_method_and_body(status: i32, method: str, body: str) -> (str, str) {
+    let m = std.text.ascii_upper_str(method.trim())
+    if (status == 307 || status == 308) {
+        return (m, body.clone())
+    }
+    if (status == 303) {
+        if (m == "HEAD") {
+            return ("HEAD", "")
+        }
+        return ("GET", "")
+    }
+    if ((status == 301 || status == 302) && m == "POST") {
+        return ("GET", "")
+    }
+    (m, body.clone())
+}
+
+// Strips Authorization/Cookie when crossing origins during redirects.
+pub fn filter_headers_for_redirect(headers: [(str, str)], from: ParsedUrl, to: ParsedUrl) -> Vec<(str, str)> {
+    let same_origin = from.is_tls == to.is_tls
+        && std.text.eq_ignore_ascii_case(from.host, to.host)
+        && from.port == to.port
+    let out: Vec<(str, str)> = []
+    for (k, v) in headers {
+        let low = std.text.ascii_lower_str(k.trim())
+        if (!same_origin && (low == "authorization" || low == "cookie")) {
+            continue
+        }
+        out.push((k.clone(), v.clone()))
+    }
+    out
+}
+
+// Detects YouTube ALR (Application-Level Redirect) responses where googlevideo.com
+// replies 200/206 with a plain-text redirect URL body (https://... or http://...).
+pub fn detect_alr_redirect(status: i32, content_type: str, body: [u8]) -> Option<str> {
+    if (status != 200 && status != 206) {
+        return .None
+    }
+    if (body.len() == 0u64 || body.len() > ALR_PROBE_LIMIT) {
+        return .None
+    }
+    let ct = std.text.ascii_lower_str(content_type.trim())
+    let is_text = ct.starts_with("text/plain")
+    let maybe_str = slice_to_str(body) ?? ""
+    let trimmed = maybe_str.trim()
+    let looks_like_url = trimmed.starts_with("https://") || trimmed.starts_with("http://")
+    if (!looks_like_url) {
+        return .None
+    }
+    // Reject multi-line text bodies unless it's strictly a single redirect URL.
+    if (trimmed.contains("\n") || trimmed.contains("\r") || trimmed.contains(" ")) {
+        return .None
+    }
+    if (!is_text && !ct.is_empty()) {
+        // Non-text binary content-type (e.g. audio/webm) must never be misread as ALR.
+        return .None
+    }
+    if (parse_url(trimmed) is .Some(_)) {
+        return .Some(trimmed)
+    }
+    .None
+}
+
+pub fn build_http_request_head(method: str, u: ParsedUrl, headers: [(str, str)], body_len: u64) -> str {
+    let req = "${method} ${u.path} HTTP/1.1\r\n"
+    if (!has_header(headers, "host")) {
+        req.push("Host: ${format_host_header(u)}\r\n")
+    }
+    if (!has_header(headers, "user-agent")) {
+        req.push("User-Agent: CrowdDJ/0.4\r\n")
+    }
+    if (!has_header(headers, "accept-encoding")) {
+        req.push("Accept-Encoding: identity\r\n")
+    }
+    if (!has_header(headers, "connection")) {
+        req.push("Connection: close\r\n")
+    }
+    for (k, v) in headers {
+        let kt = k.trim()
+        if (!kt.is_empty()) {
+            req.push("${kt}: ${v}\r\n")
+        }
+    }
+    if (!has_header(headers, "content-length")) {
+        let is_get_head = method == "GET" || method == "HEAD"
+        if (body_len > 0u64 || !is_get_head) {
+            req.push("Content-Length: ${body_len}\r\n")
+        }
+    }
+    req.push("\r\n")
+    req
+}
+
+pub fn build_http_request(method: str, u: ParsedUrl, headers: [(str, str)], body: str) -> str {
+    let req = build_http_request_head(method, u, headers, body.len())
+    req.push(body)
+    req
+}
+
+fn copy_vec(sl: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(sl.len())
+    for i in 0..sl.len() {
+        v.push(sl[i])
+    }
+    v
+}
+
+/// Performs an HTTP/1.1 or HTTPS/1.1 request sending a raw binary body without UTF-8
+/// conversion, returning raw binary response bytes, with cooperative `stop_flag` abort
+/// and bounded 250 ms read-slice timeout enforcement.
+pub fn http_request_raw_bytes_abortable(
+    method_in: str,
+    url_in: str,
+    headers_in: [(str, str)],
+    body_bytes: [u8],
+    timeout_ms: i32,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<HttpsBytesResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    let eff_timeout = if (timeout_ms > 0) { timeout_ms } else { DEFAULT_HTTP_TIMEOUT_MS }
+    let slice_ms = std.num.max<i32>(std.num.min<i32>(eff_timeout, 250), 50)
+    let method = std.text.ascii_upper_str(method_in.trim())
+    let url = url_in.clone()
+    let body_vec = copy_vec(body_bytes)
+    let headers: Vec<(str, str)> = []
+    for (k, v) in headers_in {
+        headers.push((k.clone(), v.clone()))
+    }
+
+    for _hop in 0..MAX_REDIRECT_HOPS {
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let .Some(u) = parse_url(url) else {
+            return .Err("invalid URL: ${url}")
+        }
+        let s = NetStream.connect(u.is_tls, u.host, u.port, eff_timeout)?
+        if (stop_flag.load(.Acquire)) {
+            NetStream.close(move s)
+            return .Err("aborted")
+        }
+        let head = build_http_request_head(method, u, headers.view_of(), body_vec.len())
+        if (!s.write_str(head)) {
+            NetStream.close(move s)
+            return .Err("HTTP write failed")
+        }
+        if (body_vec.len() > 0u64 && !s.write_all(body_vec.view_of())) {
+            NetStream.close(move s)
+            return .Err("HTTP body write failed")
+        }
+        let raw = std.bytes.Bytes.with_capacity(8192u64)
+        let chunked_out = std.bytes.Bytes.with_capacity(8192u64)
+        let dec = ChunkedDecoder.new()
+        let scratch: Vec<u8> = Vec.filled(16384u64, 0u8)
+        let hdr_end_opt: Option<u64> = .None
+        let parsed_opt: Option<ParsedHeaders> = .None
+        let cur_status: i32 = 0
+        let cur_chunked = false
+        let cur_clen: i64 = -1i64
+        let idle_ms: i32 = 0
+        let loops: u64 = 0u64
+        while (loops < 200000u64) {
+            loops += 1u64
+            if (stop_flag.load(.Acquire)) {
+                NetStream.close(move s)
+                return .Err("aborted")
+            }
+            let n = s.read_bytes_into(mut scratch, slice_ms)
+            if (n < 0) {
+                break
+            }
+            if (n == 0) {
+                idle_ms += slice_ms
+                if (idle_ms >= eff_timeout) {
+                    let hdr_done = hdr_end_opt is .Some(_)
+                    let got_bytes = if (cur_chunked) {
+                        chunked_out.len()
+                    } else if (hdr_end_opt is .Some(he) && raw.len() >= he) {
+                        raw.len() - he
+                    } else {
+                        raw.len()
+                    }
+                    NetStream.close(move s)
+                    return .Err("HTTP read timeout (hdr=${hdr_done}, status=${cur_status}, chunked=${cur_chunked}, clen=${cur_clen}, bytes=${got_bytes})")
+                }
+                continue
+            }
+            idle_ms = 0
+            if (hdr_end_opt is .None) {
+                for i in 0..n.to_u64() {
+                    raw.push_byte(scratch[i])
+                }
+                let slice = raw.view_of()
+                if (find_header_end(slice) is .Some(he)) {
+                    hdr_end_opt = .Some(he)
+                    let hdr_s = slice_to_str(slice[0..he]) ?? ""
+                    let p = parse_response_headers(hdr_s)
+                    cur_status = p.status
+                    cur_chunked = p.chunked
+                    cur_clen = p.content_length
+                    let no_body = method == "HEAD" || cur_status == 204 || cur_status == 304 || (cur_status >= 100 && cur_status < 200)
+                    parsed_opt = .Some(p)
+                    if (no_body) {
+                        break
+                    }
+                    if (cur_chunked) {
+                        if (he < slice.len()) {
+                            let feed_res = dec.feed_into(slice[he..slice.len()], mut chunked_out)
+                            if (feed_res is .Err(e)) {
+                                NetStream.close(move s)
+                                return .Err(e)
+                            }
+                        }
+                        if (dec.is_done()) {
+                            break
+                        }
+                    } else if (cur_clen >= 0 && raw.len() >= he + cur_clen.to_u64()) {
+                        break
+                    }
+                }
+            } else if (hdr_end_opt is .Some(he)) {
+                if (cur_chunked) {
+                    let feed_res = dec.feed_into(scratch.view_of()[0..n.to_u64()], mut chunked_out)
+                    if (feed_res is .Err(e)) {
+                        NetStream.close(move s)
+                        return .Err(e)
+                    }
+                    if (dec.is_done()) {
+                        break
+                    }
+                } else {
+                    for i in 0..n.to_u64() {
+                        raw.push_byte(scratch[i])
+                    }
+                    if (cur_clen >= 0 && raw.len() >= he + cur_clen.to_u64()) {
+                        break
+                    }
+                }
+            }
+        }
+        NetStream.close(move s)
+        let .Some(he) = hdr_end_opt else {
+            return .Err("empty or truncated HTTP response")
+        }
+        let .Some(p) = parsed_opt else {
+            return .Err("failed parsing HTTP response headers")
+        }
+        if (is_redirect_status(p.status) && !p.location.is_empty()) {
+            let next_url = resolve_redirect(u, p.location)
+            let .Some(next_u) = parse_url(next_url) else {
+                return .Err("invalid redirect URL: ${next_url}")
+            }
+            let (nm, _ignored) = redirect_method_and_body(p.status, method, "")
+            if (p.status == 303 || ((p.status == 301 || p.status == 302) && method == "POST")) {
+                body_vec = []
+            }
+            headers = filter_headers_for_redirect(headers.view_of(), u, next_u)
+            method = nm
+            url = next_url
+            continue
+        }
+        let all_bytes = std.bytes.Bytes.into_vec(move raw)
+        let body_slice = all_bytes.view_of()[he..all_bytes.len()]
+        let final_body = if (method == "HEAD") {
+            []
+        } else if (p.chunked) {
+            std.bytes.Bytes.into_vec(move chunked_out)
+        } else if (p.content_length >= 0 && he + p.content_length.to_u64() <= all_bytes.len()) {
+            copy_vec(body_slice[0..p.content_length.to_u64()])
+        } else {
+            copy_vec(body_slice)
+        }
+        return .Ok(HttpsBytesResponse {
+            status: p.status
+            content_type: p.content_type
+            body: final_body
+            location: p.location
+            content_length: p.content_length
+            final_url: url
+            headers: p.headers
+        })
+    }
+    .Err("too many redirects")
+}
+
+/// Convenience wrapper for raw binary HTTP requests without cancellation flag.
+pub fn http_request_raw_bytes_with_timeout(
+    method: str,
+    url: str,
+    headers: [(str, str)],
+    body_bytes: [u8],
+    timeout_ms: i32,
+) -> Result<HttpsBytesResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    let never_stop = std.sync.Atomic.new(false)
+    http_request_raw_bytes_abortable(method, url, headers, body_bytes, timeout_ms, never_stop)
+}
+
+/// Performs an HTTP/1.1 or HTTPS/1.1 request returning raw binary bytes.
+pub fn http_request_bytes_with_timeout(
+    method_in: str,
+    url_in: str,
+    headers_in: [(str, str)],
+    body_in: str,
+    timeout_ms: i32,
+) -> Result<HttpsBytesResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    let never_stop = std.sync.Atomic.new(false)
+    http_request_raw_bytes_abortable(
+        method_in,
+        url_in,
+        headers_in,
+        std.bytes.of_str(body_in).view_of(),
+        timeout_ms,
+        never_stop,
+    )
+}
+
+/// Convenience wrapper with default timeout.
+pub fn http_request_bytes(
+    method: str,
+    url: str,
+    headers: [(str, str)],
+    body: str,
+) -> Result<HttpsBytesResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    http_request_bytes_with_timeout(method, url, headers, body, DEFAULT_HTTP_TIMEOUT_MS)
+}
+
+/// Performs an HTTP/1.1 or HTTPS/1.1 request returning a UTF-8 body string.
+pub fn http_request_with_timeout(
+    method: str,
+    url: str,
+    headers: [(str, str)],
+    body: str,
+    timeout_ms: i32,
+) -> Result<HttpsResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    let r = http_request_bytes_with_timeout(method, url, headers, body, timeout_ms)?
+    let out_str = slice_to_str(r.body.view_of()) ?? ""
+    .Ok(HttpsResponse {
+        status: r.status
+        body: out_str
+        location: r.location
+        content_type: r.content_type
+        content_length: r.content_length
+        final_url: r.final_url
+        headers: r.headers
+    })
+}
+
+/// Convenience wrapper with default timeout.
+pub fn http_request(
+    method: str,
+    url: str,
+    headers: [(str, str)],
+    body: str,
+) -> Result<HttpsResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    http_request_with_timeout(method, url, headers, body, DEFAULT_HTTP_TIMEOUT_MS)
+}
+
+/// Streams an HTTP/HTTPS GET response directly to `on_chunk` without buffering the whole
+/// body in RAM. Supports `Range` headers, incremental chunked decoding, standard 3xx
+/// redirects, YouTube ALR plain-text redirect URL bodies (up to 5 hops), and cooperative
+/// cancellation via `stop_flag` with bounded `slice_ms` read polling.
+/// Returning `false` from `on_chunk` aborts the stream cleanly.
+pub fn http_stream_get_abortable(
+    url_in: str,
+    headers_in: [(str, str)],
+    timeout_ms: i32,
+    stop_flag: std.sync.Atomic<bool>,
+    on_chunk: [u8] -> bool,
+) -> Result<StreamResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    let eff_timeout = if (timeout_ms > 0) { timeout_ms } else { DEFAULT_HTTP_TIMEOUT_MS }
+    let slice_ms = std.num.max<i32>(std.num.min<i32>(eff_timeout, 250), 50)
+    let url = url_in.clone()
+    let headers: Vec<(str, str)> = []
+    for (k, v) in headers_in {
+        headers.push((k.clone(), v.clone()))
+    }
+
+    for _hop in 0..MAX_REDIRECT_HOPS {
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let .Some(u) = parse_url(url) else {
+            return .Err("invalid URL: ${url}")
+        }
+        let s = NetStream.connect(u.is_tls, u.host, u.port, eff_timeout)?
+        if (stop_flag.load(.Acquire)) {
+            NetStream.close(move s)
+            return .Err("aborted")
+        }
+        let req = build_http_request("GET", u, headers.view_of(), "")
+        if (!s.write_str(req)) {
+            NetStream.close(move s)
+            return .Err("HTTP stream write failed")
+        }
+
+        let hdr_acc = std.bytes.Bytes.with_capacity(4096u64)
+        let scratch: Vec<u8> = Vec.filled(16384u64, 0u8)
+        let parsed_opt: Option<ParsedHeaders> = .None
+        let leftover: Vec<u8> = []
+        let done_hdr = false
+        let hdr_idle_ms: i32 = 0
+        while (!done_hdr) {
+            if (stop_flag.load(.Acquire)) {
+                NetStream.close(move s)
+                return .Err("aborted")
+            }
+            let n = s.read_bytes_into(mut scratch, slice_ms)
+            if (n < 0) {
+                break
+            }
+            if (n == 0) {
+                hdr_idle_ms += slice_ms
+                if (hdr_idle_ms >= eff_timeout) {
+                    NetStream.close(move s)
+                    return .Err("HTTP stream read timeout")
+                }
+                continue
+            }
+            hdr_idle_ms = 0
+            for i in 0..n.to_u64() {
+                hdr_acc.push_byte(scratch[i])
+            }
+            let slice = hdr_acc.view_of()
+            if (find_header_end(slice) is .Some(he)) {
+                let hdr_s = slice_to_str(slice[0..he]) ?? ""
+                parsed_opt = .Some(parse_response_headers(hdr_s))
+                if (he < slice.len()) {
+                    leftover = copy_vec(slice[he..slice.len()])
+                }
+                done_hdr = true
+            } else if (hdr_acc.len() > 65536u64) {
+                NetStream.close(move s)
+                return .Err("HTTP response headers too large")
+            }
+        }
+        let .Some(p) = parsed_opt else {
+            NetStream.close(move s)
+            return .Err("empty or truncated HTTP stream response")
+        }
+
+        if (is_redirect_status(p.status) && !p.location.is_empty()) {
+            NetStream.close(move s)
+            let next_url = resolve_redirect(u, p.location)
+            let .Some(next_u) = parse_url(next_url) else {
+                return .Err("invalid redirect URL: ${next_url}")
+            }
+            headers = filter_headers_for_redirect(headers.view_of(), u, next_u)
+            url = next_url
+            continue
+        }
+
+        // Probe small/text responses for YouTube ALR plain-text redirect URL.
+        let ct_low = std.text.ascii_lower_str(p.content_type.trim())
+        let may_be_alr = (p.status == 200 || p.status == 206)
+            && (ct_low.starts_with("text/plain") || (ct_low.is_empty() && p.content_length >= 0 && p.content_length.to_u64() <= ALR_PROBE_LIMIT))
+
+        let dec = ChunkedDecoder.new()
+        let decoded = std.bytes.Bytes.with_capacity(16384u64)
+        let bytes_read: u64 = 0u64
+        let aborted = false
+        let alr_target: Option<str> = .None
+
+        if (may_be_alr) {
+            let probe = std.bytes.Bytes.with_capacity(512u64)
+            let stream_eof = false
+            if (leftover.len() > 0u64) {
+                if (p.chunked) {
+                    let _ = dec.feed_into(leftover.view_of(), mut probe)
+                    if (dec.is_done()) {
+                        stream_eof = true
+                    }
+                } else {
+                    probe.push_bytes(leftover.view_of())
+                }
+            }
+            let alr_idle_ms: i32 = 0
+            while (!stream_eof && probe.len() <= ALR_PROBE_LIMIT) {
+                if (stop_flag.load(.Acquire)) {
+                    NetStream.close(move s)
+                    return .Err("aborted")
+                }
+                if (p.content_length >= 0 && probe.len() >= p.content_length.to_u64()) {
+                    stream_eof = true
+                    break
+                }
+                let n = s.read_bytes_into(mut scratch, slice_ms)
+                if (n < 0) {
+                    stream_eof = true
+                    break
+                }
+                if (n == 0) {
+                    alr_idle_ms += slice_ms
+                    if (alr_idle_ms >= eff_timeout) {
+                        NetStream.close(move s)
+                        return .Err("HTTP stream read timeout")
+                    }
+                    continue
+                }
+                alr_idle_ms = 0
+                let sl = scratch.view_of()[0..n.to_u64()]
+                if (p.chunked) {
+                    let _ = dec.feed_into(sl, mut probe)
+                    if (dec.is_done()) {
+                        stream_eof = true
+                        break
+                    }
+                } else {
+                    probe.push_bytes(sl)
+                }
+            }
+            if (detect_alr_redirect(p.status, p.content_type, probe.view_of()) is .Some(redir)) {
+                alr_target = .Some(redir)
+            } else if (probe.len() > 0u64) {
+                let pv = probe.view_of()
+                let emit_len = if (p.content_length >= 0 && p.content_length.to_u64() < pv.len()) {
+                    p.content_length.to_u64()
+                } else {
+                    pv.len()
+                }
+                if (!on_chunk(pv[0..emit_len])) {
+                    aborted = true
+                }
+                bytes_read += emit_len
+            }
+            if (alr_target is .Some(redir)) {
+                NetStream.close(move s)
+                let .Some(next_u) = parse_url(redir) else {
+                    return .Err("invalid ALR redirect URL: ${redir}")
+                }
+                headers = filter_headers_for_redirect(headers.view_of(), u, next_u)
+                url = redir
+                continue
+            }
+            if (stream_eof || aborted) {
+                NetStream.close(move s)
+                return .Ok(StreamResponse {
+                    status: p.status
+                    content_type: p.content_type
+                    content_length: p.content_length
+                    content_range: p.content_range
+                    accept_ranges: p.accept_ranges
+                    final_url: url
+                    bytes_read: bytes_read
+                    headers: p.headers
+                })
+            }
+        } else if (leftover.len() > 0u64) {
+            if (p.chunked) {
+                decoded.clear()
+                let feed_res = dec.feed_into(leftover.view_of(), mut decoded)
+                if (feed_res is .Err(e)) {
+                    NetStream.close(move s)
+                    return .Err(e)
+                }
+                if (decoded.len() > 0u64) {
+                    bytes_read += decoded.len()
+                    if (!on_chunk(decoded.view_of())) {
+                        aborted = true
+                    }
+                }
+            } else {
+                let emit_len = if (p.content_length >= 0 && p.content_length.to_u64() < leftover.len()) {
+                    p.content_length.to_u64()
+                } else {
+                    leftover.len()
+                }
+                if (emit_len > 0u64) {
+                    bytes_read += emit_len
+                    if (!on_chunk(leftover.view_of()[0..emit_len])) {
+                        aborted = true
+                    }
+                }
+            }
+        }
+
+        let body_idle_ms: i32 = 0
+        while (!aborted) {
+            if (stop_flag.load(.Acquire)) {
+                NetStream.close(move s)
+                return .Err("aborted")
+            }
+            if (p.chunked && dec.is_done()) {
+                break
+            }
+            if (!p.chunked && p.content_length >= 0 && bytes_read >= p.content_length.to_u64()) {
+                break
+            }
+            let n = s.read_bytes_into(mut scratch, slice_ms)
+            if (n < 0) {
+                break
+            }
+            if (n == 0) {
+                body_idle_ms += slice_ms
+                if (body_idle_ms >= eff_timeout) {
+                    NetStream.close(move s)
+                    return .Err("HTTP stream read timeout")
+                }
+                continue
+            }
+            body_idle_ms = 0
+            let sl = scratch.view_of()[0..n.to_u64()]
+            if (p.chunked) {
+                decoded.clear()
+                let feed_res = dec.feed_into(sl, mut decoded)
+                if (feed_res is .Err(e)) {
+                    NetStream.close(move s)
+                    return .Err(e)
+                }
+                if (decoded.len() > 0u64) {
+                    bytes_read += decoded.len()
+                    if (!on_chunk(decoded.view_of())) {
+                        aborted = true
+                    }
+                }
+            } else {
+                let emit_len = if (p.content_length >= 0) {
+                    let rem = p.content_length.to_u64() - bytes_read
+                    std.num.min<u64>(sl.len(), rem)
+                } else {
+                    sl.len()
+                }
+                if (emit_len > 0u64) {
+                    bytes_read += emit_len
+                    if (!on_chunk(sl[0..emit_len])) {
+                        aborted = true
+                    }
+                }
+            }
+        }
+        NetStream.close(move s)
+        return .Ok(StreamResponse {
+            status: p.status
+            content_type: p.content_type
+            content_length: p.content_length
+            content_range: p.content_range
+            accept_ranges: p.accept_ranges
+            final_url: url
+            bytes_read: bytes_read
+            headers: p.headers
+        })
+    }
+    .Err("too many redirects")
+}
+
+/// Streams an HTTP/HTTPS GET response with explicit timeout (non-abortable convenience wrapper).
+pub fn http_stream_get_with_timeout(
+    url_in: str,
+    headers_in: [(str, str)],
+    timeout_ms: i32,
+    on_chunk: [u8] -> bool,
+) -> Result<StreamResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    let never_stop = std.sync.Atomic.new(false)
+    http_stream_get_abortable(url_in, headers_in, timeout_ms, never_stop, on_chunk)
+}
+
+/// Convenience streaming GET with default timeout.
+pub fn http_stream_get(
+    url: str,
+    headers: [(str, str)],
+    on_chunk: [u8] -> bool,
+) -> Result<StreamResponse, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    http_stream_get_with_timeout(url, headers, DEFAULT_HTTP_TIMEOUT_MS, on_chunk)
+}

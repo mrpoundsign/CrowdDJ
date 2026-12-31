@@ -1,0 +1,1843 @@
+namespace cdj_desktop
+
+// Core desktop state, navigation enums, message enum, pure reducer,
+// zero-fake-data live_init(), and deterministic docshots_fixture().
+
+@derive(Copy, Eq, Show)
+pub enum PrimaryTab {
+    Player
+    Settings
+    Connections
+    Simulator
+    Overlays
+}
+
+pub fn PrimaryTab.key(t: PrimaryTab) -> str {
+    match (t) {
+        .Player => "tab_player"
+        .Settings => "tab_settings"
+        .Connections => "tab_connections"
+        .Simulator => "tab_simulator"
+        .Overlays => "tab_overlays"
+    }
+}
+
+pub fn PrimaryTab.label(t: PrimaryTab) -> str {
+    match (t) {
+        .Player => "Player"
+        .Settings => "Settings"
+        .Connections => "Connections"
+        .Simulator => "Chat Simulator"
+        .Overlays => "OBS & Stream Deck"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayerSubTab {
+    Queue
+    History
+    Unplayable
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpenDropdown {
+    None
+    AudioDevice
+    SettingsAudioDevice
+    MinLevel
+    ExemptLevel
+    AutoFilter
+    SimRole
+    OverlayPos
+    OverlayMode
+    QueueMenu
+}
+
+pub fn user_level_options() -> Vec<str> {
+    [
+        cdj_config.USER_LEVEL_EVERYONE,
+        cdj_config.USER_LEVEL_REGULAR,
+        cdj_config.USER_LEVEL_SUBSCRIBER,
+        cdj_config.USER_LEVEL_VIP,
+        cdj_config.USER_LEVEL_MODERATOR,
+        cdj_config.USER_LEVEL_BROADCASTER,
+    ]
+}
+
+pub fn auto_filter_options() -> Vec<str> {
+    [
+        cdj_config.AUTO_FILTER_OFF,
+        cdj_config.AUTO_FILTER_LOW,
+        cdj_config.AUTO_FILTER_MEDIUM,
+        cdj_config.AUTO_FILTER_HIGH,
+    ]
+}
+
+pub fn overlay_position_options() -> Vec<str> {
+    ["Bottom-Left", "Bottom-Right", "Top-Left", "Top-Right", "Top-Center", "Bottom-Center"]
+}
+
+pub fn overlay_display_mode_options() -> Vec<str> {
+    ["While Playing", "Always Visible", "Hide When Stopped", "On Track Change (10s)"]
+}
+
+pub fn option_index(opts: [str], val: str) -> u64 {
+    let low = std.text.ascii_lower_str(val.trim())
+    for i in 0..opts.len() {
+        if (std.text.ascii_lower_str(opts[i].trim()) == low) {
+            return i
+        }
+    }
+    0u64
+}
+
+pub fn request_mode_index(mode: str) -> u64 {
+    match (std.text.ascii_lower_str(mode.trim())) {
+        "free" => 0u64
+        "points" => 1u64
+        "both" => 2u64
+        _ => 0u64
+    }
+}
+
+pub fn request_mode_from_index(idx: u64) -> str {
+    match (idx) {
+        0u64 => cdj_config.REQUEST_MODE_FREE
+        1u64 => cdj_config.REQUEST_MODE_POINTS
+        _ => cdj_config.REQUEST_MODE_BOTH
+    }
+}
+
+pub fn clamp_parse_i64(s: str, fallback: i64, lo: i64, hi: i64) -> i64 {
+    let parsed: i64 = try { std.num.parse_i64(s.trim())? } catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+    if (parsed < lo) { lo } else if (parsed > hi) { hi } else { parsed }
+}
+
+pub struct AppState {
+    pub cfg: cdj_config.Config
+    pub queue_mgr: cdj_queue.QueueManager
+    pub vote_skip: cdj_queue.VoteSkip
+    pub unplayable: Vec<cdj_media.UnplayableTrack> = []
+    pub active_tab: PrimaryTab = .Player
+    pub player_sub: PlayerSubTab = .Queue
+    pub open_dd: OpenDropdown = .None
+
+    // Playback & transport state
+    pub is_playing: bool = false
+    pub is_paused: bool = false
+    pub is_loading: bool = false
+    pub stop_after_current: bool = false
+    pub muted: bool = false
+    pub elapsed_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub spectrum_bands: Vec<f32> = []
+    pub active_playing_id: str = ""
+    pub twitch_want_connected: bool = false
+    pub twitch_want_eventsub: bool = false
+
+    // Player tab inputs
+    pub quick_add_text: str = ""
+    pub backup_filter: str = ""
+    pub show_all_backup: bool = false
+
+    // Settings tab string buffers & modals
+    pub queue_limit_input: str = "20"
+    pub max_dur_min_input: str = "7"
+    pub max_dur_sec_input: str = "0"
+    pub max_free_req_input: str = "2"
+    pub max_paid_req_input: str = "10"
+    pub import_url_input: str = ""
+    pub backup_status_text: str = ""
+    pub loyalty_cost_input: str = "5"
+    pub sub_discount_input: str = "100"
+    pub votes_req_input: str = "5"
+    pub delay_sec_input: str = "0"
+    pub stream_loc_input: str = ""
+    pub new_banned_tag_input: str = ""
+    pub new_banned_user_input: str = ""
+    pub new_blacklist_input: str = ""
+    pub confirm_clear_backup: bool = false
+
+    // Connections tab
+    pub audio_devices: Vec<str> = ["Default Audio Device"]
+    pub yt_signed_in: bool = false
+    pub yt_status_text: str = "Not signed in (using zero-auth resolver)"
+    pub twitch_connected: bool = false
+    pub twitch_status_text: str = "Disconnected"
+    pub twitch_channel_input: str = ""
+    pub twitch_oauth_linked: bool = false
+    pub twitch_oauth_user: str = ""
+    pub twitch_device_code: str = ""
+    pub twitch_device_uri: str = ""
+    pub twitch_reward_input: str = "Song Request"
+
+    // Chat Simulator tab
+    pub sim_user_input: str = ""
+    pub sim_role: str = "subscriber"
+    pub sim_msg_input: str = ""
+    pub sim_log: Vec<str> = []
+    pub sim_use_live_resolver: bool = false
+
+    // Overlays & Integrations tab
+    pub sd_installed: bool = false
+    pub sd_version: str = ""
+    pub sd_status_text: str = "Stream Deck plugin not installed"
+    pub sd_plugins_dir: str = ""
+    pub tc_linked: bool = false
+    pub tc_status_text: str = "Not linked to TownCrier"
+    pub tc_native_dir: str = ""
+    pub tc_plugin_dir: str = ""
+    pub ws_running: bool = false
+    pub ws_clients: u64 = 0u64
+    pub ws_status_text: str = "Local server stopped"
+    pub ws_host_input: str = "127.0.0.1"
+    pub ws_port_input: str = "8766"
+    pub ws_token_revealed: bool = false
+    pub overlay_scale_input: str = "100"
+    pub overlay_opacity_input: str = "90"
+    pub overlay_accent_input: str = "#646CFF"
+
+    // Global UI state
+    pub toast_msg: str = ""
+    pub toast_is_err: bool = false
+    pub help_modal_open: bool = false
+    pub is_fixture: bool = false
+    pub pending_cmd_count: u64 = 0u64
+    pub pending_cmds: Vec<RuntimeAction> = []
+
+    // Album art GPU texture cache
+    pub thumb_textures: Map<str, ui.ImageId> = Map.new()
+    pub thumb_texture_order: Vec<str> = []
+    pub pending_thumb_uploads: Vec<(str, Vec<u8>, u32, u32)> = []
+    pub thumb_requested: Set<str> = Set.new()
+}
+
+@derive(Eq)
+pub enum RuntimeAction {
+    SaveConfig
+    PlayTestChime
+    RefreshAudioDevices
+    StartOrResumePlayback
+    PausePlayback
+    StopPlayback
+    SkipTrack
+    SeekRatio(f32)
+    SetVolume(f32)
+    SetMuted(bool)
+    QuickAddMedia(str)
+    SimResolveRequest { username: str, role: str, query: str }
+    PickLocalFile
+    ImportBackupPlaylist(str)
+    SaveTrackToBackup(cdj_config.Track)
+    RemoveBackupTrack(str)
+    ClearBackupPlaylist
+    CopyText(str)
+    OpenUrl(str)
+    YtSignIn
+    YtRefresh
+    YtSignOut
+    TwitchConnectToggle
+    TwitchOAuthStart
+    TwitchOAuthDisconnect
+    InstallStreamDeck
+    InstallTownCrierLink
+    RemoveTownCrierLink
+    RestartWsServer
+    TriggerOverlayTestAlert
+    QuitApp
+}
+
+@derive(Eq)
+pub enum BackendEvent {
+    TwitchStatus(bool, str)
+    TwitchDeviceCode(str, str)
+    TwitchOAuthLinked(str)
+    TwitchOAuthError(str)
+    TwitchIncomingMsg(cdj_platform.IrcPrivateMessage)
+    TwitchRedemption(cdj_platform.ChannelPointsRedemption)
+    TrackResolved { query: str, track: cdj_config.Track, auto_play: bool }
+    TrackResolveFailed(str, str)
+    ChatTrackResolved { username: str, roles: Vec<str>, query: str, is_paid: bool, origin: cdj_platform.OriginMeta, track: cdj_config.Track }
+    ChatTrackResolveFailed { username: str, query: str, is_paid: bool, origin: cdj_platform.OriginMeta, reason: str }
+    PlaylistImported { added: i64, skipped: i64, tracks: Vec<cdj_config.Track>, unplayable: Vec<cdj_media.UnplayableTrack> }
+    PlaylistImportFailed(str)
+    LocalFilePicked(cdj_config.Track)
+    PlaybackStarted(str, i64)
+    PlaybackProgress { elapsed_ms: i64, duration_ms: i64, bands: Vec<f32> }
+    PlaybackFinished(str)
+    PlaybackFailed(cdj_config.Track, str)
+    YtAuthUpdated { signed_in: bool, status: str, is_err: bool, toast: str }
+    WsStatus(bool, u64, str)
+    ThumbReady { track_id: str, rgba: Vec<u8>, w: u32, h: u32 }
+    Toast(str, bool)
+}
+
+@derive(Eq)
+pub enum PlayCmd {
+    Play { track: cdj_config.Track, my_gen: u64, device_name: str }
+    Stop
+    Shutdown
+}
+
+@derive(Eq)
+pub enum BgCmd {
+    QuickAdd { query: str, limit_to_music: bool, prefer_aac: bool }
+    ResolveChatRequest { username: str, roles: Vec<str>, query: str, is_paid: bool, origin: cdj_platform.OriginMeta, limit_to_music: bool, prefer_aac: bool }
+    ImportPlaylist { url: str }
+    SaveUnplayable(Vec<cdj_media.UnplayableTrack>)
+    PlayTestChime { vol: f32, muted: bool, device_name: str }
+    Shutdown
+}
+
+@derive(Eq)
+pub enum AuthCmd {
+    TwitchOAuthStart { client_id: str }
+    YtSignIn { data_dir: str }
+    YtRefresh { data_dir: str }
+    Shutdown
+}
+
+@derive(Eq, Show)
+pub enum DesktopMsg {
+    Noop
+    CloseDropdowns
+    ToggleDropdown(OpenDropdown)
+    SelectTab(PrimaryTab)
+    SelectPlayerSub(PlayerSubTab)
+    ToggleAcceptingRequests
+    ToggleApproveFirst
+    ToggleHelpModal
+    DismissToast
+    HandleEscape
+    Tick
+    QuitApp
+    OpenUrl(str)
+
+    // Transport bar
+    PlayPause
+    SkipTrack
+    StopPlayback
+    ToggleStopAfterCurrent
+    SaveCurrentToBackup
+    ToggleMute
+    SetVolume(f32)
+    SeekRatio(f32)
+
+    // Player view
+    SetQuickAdd(str)
+    SubmitQuickAdd
+    SetBackupFilter(str)
+    ClearBackupFilter
+    ToggleShowMoreBackup
+    PickLocalFile
+    ApproveRequest(str)
+    RejectRequest(str)
+    BanRequestUser(str, str)
+    PlayRequestNow(str)
+    SaveRequestToBackup(str)
+    BumpRequest(str)
+    RemoveRequest(str)
+    ClearAllRequests
+    ShuffleBackupNow
+    PlayBackupNow(str)
+    AddBackupToQueue(str)
+    RemoveBackupTrack(str)
+    RequeueHistoryTrack(str)
+    SaveHistoryToBackup(str)
+    RequeueUnplayable(str)
+    RequeueAllUnplayable
+    CopyUnplayable(str)
+    CopyAllUnplayable
+    BlockUnplayable(str)
+    RemoveUnplayable(str)
+    ClearAllUnplayable
+
+    // Settings view
+    SetRequestMode(u64)
+    SetQueueLimit(str)
+    SetMaxDurMin(str)
+    SetMaxDurSec(str)
+    SetMaxFreeReq(str)
+    SetMaxPaidReq(str)
+    SetImportUrl(str)
+    ImportBackupPlaylist
+    ToggleShuffleBackup
+    ToggleRequestsCutIn
+    OpenClearBackupModal
+    CancelClearBackupModal
+    ConfirmClearBackup
+    SetLoyaltyCost(str)
+    SetSubDiscount(str)
+    PickMinUserLevel(u64)
+    PickExemptUserLevel(u64)
+    ToggleSkipVoting
+    SetVotesRequired(str)
+    ToggleAutoplay
+    SetDelayBetween(str)
+    ToggleLimitToMusic
+    PickAutoFilter(u64)
+    SetStreamLocation(str)
+    SetNewBannedTag(str)
+    AddBannedTag
+    RemoveBannedTag(str)
+    SetNewBannedUser(str)
+    AddBannedUser
+    RemoveBannedUser(str)
+    SetNewBlacklist(str)
+    AddBlacklist
+    RemoveBlacklist(str)
+    ToggleCheckUpdates
+
+    // Connections view
+    PickAudioDevice(u64)
+    RefreshAudioDevices
+    TestAudioOutput
+    YtSignIn
+    YtRefresh
+    YtSignOut
+    SetTwitchChannel(str)
+    TwitchConnectToggle
+    TwitchOAuthStart
+    TwitchOAuthDisconnect
+    ToggleTwitchReplyInChat
+    SetTwitchRewardTitle(str)
+    ToggleTwitchRewardOnly
+
+    // Chat Simulator view
+    SetSimUser(str)
+    PickSimRole(u64)
+    SetSimMessage(str)
+    SendSimMessage
+    RunQuickSim(str)
+
+    // Overlays & Integrations view
+    ToggleWsEnabled
+    InstallStreamDeck
+    SetWsHost(str)
+    SetWsPort(str)
+    ApplyRestartWs
+    ToggleWsTokenReveal
+    LinkTownCrier
+    UnlinkTownCrier
+    ToggleNowPlayingEnabled
+    CopyObsOverlayUrl
+    OpenLiveStyleDesigner
+    TestNowPlayingAlert
+    PickOverlayPos(u64)
+    PickOverlayMode(u64)
+    SetOverlayScale(str)
+    SetOverlayOpacity(str)
+    SetOverlayAccent(str)
+    ToggleOverlayShowThumb
+    ToggleOverlayShowRequester
+    ToggleOverlayShowProgress
+}
+
+pub fn any_dropdown_open(s: AppState) -> bool {
+    !(s.open_dd is .None)
+}
+
+pub fn sync_inputs_from_cfg(mut s: AppState) {
+    s.queue_limit_input = "${s.cfg.queue_limit}"
+    s.max_dur_min_input = "${s.cfg.max_free_duration_minutes}"
+    s.max_dur_sec_input = "${s.cfg.max_free_duration_seconds}"
+    s.max_free_req_input = "${s.cfg.max_free_requests_per_user}"
+    s.max_paid_req_input = "${s.cfg.max_paid_requests_per_user}"
+    s.loyalty_cost_input = "${s.cfg.loyalty_cost}"
+    s.sub_discount_input = "${s.cfg.subscriber_discount}"
+    s.votes_req_input = "${s.cfg.votes_required}"
+    s.delay_sec_input = "${s.cfg.delay_between_videos}"
+    s.stream_loc_input = s.cfg.stream_location.clone()
+    s.twitch_channel_input = s.cfg.twitch.channel.clone()
+    s.twitch_reward_input = s.cfg.twitch.reward_title.clone()
+    s.ws_host_input = s.cfg.web_server.host.clone()
+    s.ws_port_input = "${s.cfg.web_server.port}"
+    s.overlay_scale_input = "${s.cfg.web_server.overlay_scale}"
+    s.overlay_opacity_input = "${s.cfg.web_server.overlay_bg_opacity}"
+    s.overlay_accent_input = s.cfg.web_server.overlay_accent_color.clone()
+}
+
+/// Live initial state with ZERO fake/mock tracks, logs, or connections.
+pub fn live_init(move cfg: cdj_config.Config) -> AppState {
+    let q_cfg = cdj_config.clone_config(cfg)
+    let st = AppState {
+        cfg: cfg
+        queue_mgr: cdj_queue.QueueManager.new(move q_cfg)
+        vote_skip: cdj_queue.VoteSkip.new()
+        spectrum_bands: Vec.filled(12u64, 0.0f32)
+        audio_devices: ["Default Audio Device"]
+        sim_log: []
+        is_fixture: false
+    }
+    sync_inputs_from_cfg(mut st)
+    st
+}
+
+/// Deterministic SynthWave docshot fixture matching internal/ui/docshots_test.go.
+/// Used ONLY by `--screenshot <out_dir>`.
+pub fn docshots_fixture() -> AppState {
+    let cfg = cdj_config.default_config()
+    cfg.accepting_requests = true
+    cfg.request_mode = cdj_config.REQUEST_MODE_BOTH
+    cfg.approve_requests_first = true
+    cfg.queue_limit = 30
+    cfg.max_free_duration_minutes = 8
+    cfg.max_free_duration_seconds = 0
+    cfg.max_free_requests_per_user = 3
+    cfg.max_paid_requests_per_user = 5
+    cfg.shuffle_backup = true
+    cfg.requests_cut_in = true
+    cfg.loyalty_cost = 250
+    cfg.subscriber_discount = 50
+    cfg.minimum_user_level = cdj_config.USER_LEVEL_EVERYONE
+    cfg.exempt_user_level = cdj_config.USER_LEVEL_VIP
+    cfg.enable_skip_voting = true
+    cfg.votes_required = 3
+    cfg.autoplay = true
+    cfg.delay_between_videos = 1
+    cfg.volume = 0.78
+    cfg.limit_to_music = true
+    cfg.auto_filter = cdj_config.AUTO_FILTER_LOW
+    cfg.stream_location = "US"
+    cfg.video_blacklist = [
+        "https://www.youtube.com/watch?v=9bZkp7q19f0"
+        "dQw4w9WgXcQ"
+    ]
+    cfg.banned_tags = ["earrape", "troll", "10 hours"]
+    cfg.banned_users = ["SpamBot9000"]
+    cfg.update.check_on_startup = false
+    cfg.twitch = cdj_config.TwitchConfig {
+        channel: "synthwaveradio"
+        enabled: true
+        client_id: cdj_config.DEFAULT_TWITCH_CLIENT_ID
+        bot_user: "SynthWaveRadio"
+        reply_in_chat: true
+        reward_title: "Song Request"
+        reward_only: false
+    }
+    cfg.web_server = cdj_config.WebServerConfig {
+        enabled: true
+        host: "127.0.0.1"
+        port: 8766
+        auth_token: "crowddj-studio-token"
+        now_playing_enabled: true
+        overlay_position: "Bottom-Left"
+        overlay_scale: 100
+        overlay_display_mode: "While Playing"
+        overlay_accent_color: "#646CFF"
+        overlay_bg_opacity: 90
+        overlay_show_thumbnail: true
+        overlay_show_requester: true
+        overlay_show_progress: true
+        overlay_custom_css: ""
+    }
+
+    let st = live_init(move cfg)
+    st.is_fixture = true
+    st.is_playing = true
+    st.is_paused = false
+    st.elapsed_ms = 102000 // 01:42
+    st.duration_ms = 243000 // 04:03
+    st.spectrum_bands = [0.35f32, 0.52f32, 0.74f32, 0.61f32, 0.82f32, 0.48f32, 0.66f32, 0.54f32, 0.39f32, 0.28f32, 0.22f32, 0.16f32]
+
+    // Seed history (oldest first so newest appears at top)
+    let hist: Vec<cdj_config.Track> = [
+        cdj_config.Track { id: "hist-4", title: "Running in the Night", artist: "FM-84 feat. Ollie Wride", duration_ms: 270000, webpage_url: "https://www.youtube.com/watch?v=hist-4", is_backup: true, discovered_by: "Veloce" }
+        cdj_config.Track { id: "hist-3", title: "Turbo Killer", artist: "Carpenter Brut", duration_ms: 208000, webpage_url: "https://www.youtube.com/watch?v=hist-3", requester: "ArcadeFox" }
+        cdj_config.Track { id: "hist-2", title: "Tech Noir", artist: "GUNSHIP", duration_ms: 297000, webpage_url: "https://www.youtube.com/watch?v=hist-2", requester: "PixelKnight", discovered_by: "SynthWaveRadio" }
+        cdj_config.Track { id: "hist-1", title: "A Real Hero", artist: "College & Electric Youth", duration_ms: 267000, webpage_url: "https://www.youtube.com/watch?v=hist-1", requester: "ModNova" }
+    ]
+    for h in hist {
+        st.queue_mgr.set_current_track(.Some(cdj_config.clone_track(h)))
+    }
+
+    // Current track
+    st.queue_mgr.set_current_track(.Some(cdj_config.Track {
+        id: "now-playing-1"
+        title: "Midnight City"
+        artist: "M83"
+        duration_ms: 243000
+        webpage_url: "https://www.youtube.com/watch?v=now-playing-1"
+        requester: "NeonDrifter"
+    }))
+    st.vote_skip.reset("now-playing-1")
+
+    // Approval queue (1 pending)
+    let appr_res: Result<(u64, bool), cdj_queue.QueueError> = try {
+        .Ok(st.queue_mgr.add_request(
+            cdj_config.Track {
+                id: "appr-1"
+                title: "Resonance"
+                artist: "HOME"
+                duration_ms: 212000
+                webpage_url: "https://www.youtube.com/watch?v=appr-1"
+                requester: "LoFiPilot"
+                category: "Music"
+            },
+            [cdj_config.USER_LEVEL_EVERYONE],
+        )?)
+    } catch { err => .Err(err) }
+    if (appr_res is .Err(_)) {
+        st.toast_msg = "Failed to seed approval queue"
+        st.toast_is_err = true
+    }
+
+    // Up Next (2 requests)
+    let _ = st.queue_mgr.add_streamer_request(cdj_config.Track {
+        id: "req-1"
+        title: "Nightcall"
+        artist: "Kavinsky"
+        duration_ms: 258000
+        webpage_url: "https://www.youtube.com/watch?v=req-1"
+        requester: "PixelKnight"
+        discovered_by: "Veloce"
+    })
+    let _ = st.queue_mgr.add_streamer_request(cdj_config.Track {
+        id: "req-2"
+        title: "Sunset"
+        artist: "The Midnight"
+        duration_ms: 276000
+        webpage_url: "https://www.youtube.com/watch?v=req-2"
+        requester: "ArcadeFox"
+    })
+
+    // Backup playlist (6 curated tracks)
+    let bak: Vec<cdj_config.Track> = [
+        cdj_config.Track { id: "bak-1", title: "Days of Thunder", artist: "The Midnight", duration_ms: 239000, webpage_url: "https://www.youtube.com/watch?v=bak-1", discovered_by: "NeonDrifter" }
+        cdj_config.Track { id: "bak-2", title: "Odyssey", artist: "HOME", duration_ms: 370000, webpage_url: "https://www.youtube.com/watch?v=bak-2", discovered_by: "PixelKnight" }
+        cdj_config.Track { id: "bak-3", title: "Pacific Coast Highway", artist: "Kavinsky", duration_ms: 379000, webpage_url: "https://www.youtube.com/watch?v=bak-3" }
+        cdj_config.Track { id: "bak-4", title: "Running in the Night", artist: "FM-84 feat. Ollie Wride", duration_ms: 270000, webpage_url: "https://www.youtube.com/watch?v=bak-4", discovered_by: "Veloce" }
+        cdj_config.Track { id: "bak-5", title: "After Dark", artist: "Mr.Kitty", duration_ms: 259000, webpage_url: "https://www.youtube.com/watch?v=bak-5" }
+        cdj_config.Track { id: "bak-6", title: "Los Angeles", artist: "The Midnight", duration_ms: 391000, webpage_url: "https://www.youtube.com/watch?v=bak-6", discovered_by: "ArcadeFox" }
+    ]
+    st.queue_mgr.set_backup_playlist(bak.view_of(), false)
+
+    // Unplayable songs (2 realistic failures)
+    st.unplayable = [
+        cdj_media.UnplayableTrack {
+            id: "unp-2"
+            title: "Midnight Drive (Deleted Upload)"
+            artist: "Analog Dreams"
+            webpage_url: "https://www.youtube.com/watch?v=unp-2"
+            reason: "Private or deleted YouTube video"
+            requester: ""
+            is_backup: true
+            fail_count: 1
+        }
+        cdj_media.UnplayableTrack {
+            id: "unp-1"
+            title: "Outrun the Night (Tokyo Remix)"
+            artist: "Neon Arcade"
+            webpage_url: "https://www.youtube.com/watch?v=unp-1"
+            reason: "Video unavailable in streamer's region (geo-restricted)"
+            requester: "PixelKnight"
+            is_backup: false
+            fail_count: 2
+        }
+    ]
+
+    // Settings backup status
+    st.backup_status_text = "✓ Imported 6 tracks into local SQLite backup library."
+
+    // Connections seeded statuses
+    st.audio_devices = ["Default Audio Device", "VB-Cable Input (Virtual Audio)", "Headphones (Studio DAC)"]
+    st.yt_signed_in = true
+    st.yt_status_text = "YouTube Music: Signed in (refreshed Nov 29 06:15)"
+    st.twitch_connected = true
+    st.twitch_status_text = "Connected to #synthwaveradio (Authenticated as @SynthWaveRadio)"
+    st.twitch_oauth_linked = true
+    st.twitch_oauth_user = "SynthWaveRadio"
+
+    // Simulator seeded log
+    st.sim_user_input = "PixelKnight"
+    st.sim_role = cdj_config.USER_LEVEL_SUBSCRIBER
+    st.sim_msg_input = ""
+    st.sim_log = [
+        "--- Chat Simulator Ready. Type stream commands to test zero-auth song requests without a live stream. ---"
+        "[subscriber] @PixelKnight: !sr Daft Punk Veridis Quo"
+        "[Bot Reply]: @PixelKnight \"Veridis Quo\" (05:45) has been submitted for streamer approval."
+        "[subscriber] @LoFiPilot: !song"
+        "[Bot Reply]: Now playing: \"Midnight City\" by M83 (Requested by: @NeonDrifter) [04:03]"
+        "[moderator] @ModNova: !next"
+        "[Bot Reply]: Next song: \"Nightcall\" by Kavinsky (Requested by: @PixelKnight) [04:18]"
+        "[vip] @ArcadeFox: !voteskip"
+        "[Bot Reply]: @ArcadeFox voted to skip the current song (1/3 votes required)."
+    ]
+
+    // Overlays & Integrations seeded statuses
+    st.sd_installed = true
+    st.sd_version = "1.0.1.0"
+    st.sd_status_text = "✓ Stream Deck Plugin v1.0.1.0 installed (up to date)"
+    st.tc_linked = true
+    st.tc_status_text = "✓ Linked to TownCrier (C:\\Program Files\\CrowdDJ) — approve once in TownCrier -> Settings -> Plugins if updated"
+    st.ws_running = true
+    st.ws_clients = 2u64
+    st.ws_status_text = "Listening on http://127.0.0.1:8766 [Control API / Stream Deck / OBS] (2 connected clients)"
+    st
+}
+
+priv fn push_toast(mut s: AppState, msg: str, is_err: bool) {
+    s.toast_msg = msg.clone()
+    s.toast_is_err = is_err
+}
+
+priv fn push_cmd(mut s: AppState, move act: RuntimeAction) {
+    s.pending_cmds.push(move act)
+    s.pending_cmd_count += 1u64
+}
+
+priv fn sync_cfg_to_queue(mut s: AppState) {
+    s.queue_mgr.set_config(cdj_config.clone_config(s.cfg))
+}
+
+priv fn add_unique_str(mut list: Vec<str>, raw: str) -> bool {
+    let val = raw.trim()
+    if (val.is_empty()) { return false }
+    let low = std.text.ascii_lower_str(val)
+    for i in 0..list.len() {
+        if (std.text.ascii_lower_str(list[i].trim()) == low) { return false }
+    }
+    list.push(val.clone())
+    true
+}
+
+priv fn remove_str_val(mut list: Vec<str>, target: str) -> bool {
+    let next: Vec<str> = []
+    let removed = false
+    for i in 0..list.len() {
+        if (!removed && list[i] == target) {
+            removed = true
+        } else {
+            next.push(list[i].clone())
+        }
+    }
+    if (removed) { list = next }
+    removed
+}
+
+pub fn extract_sr_query(raw_text: str) -> Option<str> {
+    let t = raw_text.trim()
+    let low = std.text.ascii_lower_str(t)
+    if (low.starts_with("!sr ")) {
+        let q = t[4u64..t.len()].trim()
+        if (!q.is_empty()) { return .Some(q) }
+    }
+    if (low.starts_with("!songrequest ")) {
+        let q = t[13u64..t.len()].trim()
+        if (!q.is_empty()) { return .Some(q) }
+    }
+    .None
+}
+
+pub fn push_sim_log(mut s: AppState, move line: str) {
+    s.sim_log.push(move line)
+    while (s.sim_log.len() > 200u64) {
+        let next_log: Vec<str> = []
+        for i in 1u64..s.sim_log.len() {
+            next_log.push(s.sim_log[i].clone())
+        }
+        s.sim_log = next_log
+    }
+}
+
+priv fn run_simulator_command(mut s: AppState, raw_msg: str) {
+    let msg = raw_msg.trim()
+    if (msg.is_empty()) { return }
+    let user = if (s.sim_user_input.trim().is_empty()) { "TestViewer" } else { s.sim_user_input.trim() }
+    let role = if (s.sim_role.trim().is_empty()) { cdj_config.USER_LEVEL_SUBSCRIBER } else { s.sim_role.trim() }
+    push_sim_log(mut s, "[${role}] @${user}: ${msg}")
+    let use_live = s.sim_use_live_resolver
+    if (use_live) {
+        if (extract_sr_query(msg) is .Some(q)) {
+            push_sim_log(mut s, "[Bot]: Searching YouTube for \"${q}\"...")
+            push_cmd(mut s, .SimResolveRequest { username: user, role: role, query: q })
+            return
+        }
+    }
+    let roles: Vec<str> = [role.clone()]
+    let sim_cfg = cdj_config.clone_config(s.cfg)
+    let log_len = s.sim_log.len()
+    let res = cdj_platform.process_message(
+        mut sim_cfg,
+        mut s.queue_mgr,
+        mut s.vote_skip,
+        user,
+        roles.view_of(),
+        msg,
+        false,
+    ) { query =>
+        if (use_live) {
+            return .Err("use async resolver")
+        }
+        // Offline resolver for simulator/unit tests only
+        let q = std.text.ascii_lower_str(query.trim())
+        if (q.contains("queen") || q.contains("bohemian")) {
+            .Ok(cdj_config.Track {
+                id: "fJ9rUzIMcZQ"
+                title: "Bohemian Rhapsody"
+                artist: "Queen"
+                duration_ms: 354000
+                webpage_url: "https://www.youtube.com/watch?v=fJ9rUzIMcZQ"
+                category: "Music"
+                view_count: 1800000000
+            })
+        } else if (q.contains("rick") || q.contains("astley")) {
+            .Ok(cdj_config.Track {
+                id: "dQw4w9WgXcQ"
+                title: "Never Gonna Give You Up"
+                artist: "Rick Astley"
+                duration_ms: 213000
+                webpage_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                category: "Music"
+                view_count: 1600000000
+            })
+        } else if (q.contains("veridis") || q.contains("daft")) {
+            .Ok(cdj_config.Track {
+                id: "TCd0_a8l-2g"
+                title: "Veridis Quo"
+                artist: "Daft Punk"
+                duration_ms: 345000
+                webpage_url: "https://www.youtube.com/watch?v=TCd0_a8l-2g"
+                category: "Music"
+                view_count: 24000000
+            })
+        } else {
+            .Ok(cdj_config.Track {
+                id: "sim-${log_len}"
+                title: query.trim()
+                artist: "YouTube Search"
+                duration_ms: 214000
+                webpage_url: "https://www.youtube.com/watch?v=sim-${log_len}"
+                category: "Music"
+                view_count: 150000
+            })
+        }
+    }
+    s.cfg = sim_cfg
+    sync_cfg_to_queue(mut s)
+    if (!res.reply.is_empty()) {
+        push_sim_log(mut s, "[Bot Reply]: ${res.reply}")
+    } else if (!res.handled) {
+        push_sim_log(mut s, "[Bot]: (ignored — not a CrowdDJ command)")
+    }
+    if (res.action == cdj_platform.ACTION_SKIP) {
+        apply_msg(mut s, .SkipTrack)
+    } else if (res.action == cdj_platform.ACTION_STOP) {
+        apply_msg(mut s, .StopPlayback)
+    } else if (res.action == cdj_platform.ACTION_PAUSE) {
+        if (s.is_playing && !s.is_paused) { apply_msg(mut s, .PlayPause) }
+    } else if (res.action == cdj_platform.ACTION_PLAY) {
+        if (!s.is_paused && (!s.stop_after_current || s.queue_mgr.current_track() is .None)) {
+            if (s.is_playing) {
+                apply_msg(mut s, .SkipTrack)
+            } else {
+                apply_msg(mut s, .PlayPause)
+            }
+        }
+    } else if (res.action == cdj_platform.ACTION_RESUME) {
+        if (!s.is_playing || s.is_paused) { apply_msg(mut s, .PlayPause) }
+    } else if (res.action == cdj_platform.ACTION_STOP_AFTER_CURRENT) {
+        if (res.stop_after_current is .Some(flag)) {
+            s.stop_after_current = flag
+        } else {
+            s.stop_after_current = !s.stop_after_current
+        }
+    } else if (res.action == cdj_platform.ACTION_VOLUME) {
+        if (res.volume_target is .Some(vt)) {
+            apply_msg(mut s, .SetVolume(vt))
+        }
+    }
+}
+
+priv fn find_unplayable_idx(items: [cdj_media.UnplayableTrack], id: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if (items[i].id == id || items[i].webpage_url == id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_unplayable_at(mut items: Vec<cdj_media.UnplayableTrack>, idx: u64) -> cdj_media.UnplayableTrack {
+    let removed = cdj_media.clone_unplayable(items[idx])
+    let next: Vec<cdj_media.UnplayableTrack> = []
+    for i in 0..items.len() {
+        if (i != idx) {
+            next.push(cdj_media.clone_unplayable(items[i]))
+        }
+    }
+    items = next
+    removed
+}
+
+pub fn apply_msg(mut s: AppState, move msg: DesktopMsg) {
+    match (move msg) {
+        .Noop => ()
+        .CloseDropdowns => { s.open_dd = .None }
+        .ToggleDropdown(dd) => {
+            if (s.open_dd == dd) {
+                s.open_dd = .None
+            } else {
+                s.open_dd = dd
+            }
+        }
+        .SelectTab(t) => {
+            s.active_tab = t
+            s.open_dd = .None
+        }
+        .SelectPlayerSub(sub) => {
+            s.player_sub = sub
+            s.open_dd = .None
+        }
+        .ToggleAcceptingRequests => {
+            s.cfg.accepting_requests = !s.cfg.accepting_requests
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleApproveFirst => {
+            s.cfg.approve_requests_first = !s.cfg.approve_requests_first
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleHelpModal => { s.help_modal_open = !s.help_modal_open }
+        .DismissToast => { s.toast_msg = "" }
+        .HandleEscape => {
+            if (s.help_modal_open) {
+                s.help_modal_open = false
+            } else if (s.confirm_clear_backup) {
+                s.confirm_clear_backup = false
+            } else if (any_dropdown_open(s)) {
+                s.open_dd = .None
+            }
+        }
+        .Tick => ()
+        .QuitApp => { push_cmd(mut s, .QuitApp) }
+        .OpenUrl(url) => {
+            if (!url.trim().is_empty()) {
+                push_cmd(mut s, .OpenUrl(url.trim()))
+            }
+        }
+
+        // Transport
+        .PlayPause => {
+            if (s.is_playing && !s.is_paused) {
+                s.is_paused = true
+                push_cmd(mut s, .PausePlayback)
+            } else if (s.is_paused) {
+                s.is_paused = false
+                s.is_playing = true
+                push_cmd(mut s, .StartOrResumePlayback)
+            } else {
+                if (s.queue_mgr.current_track() is .None) {
+                    let (nxt, _cut) = s.queue_mgr.next_track()
+                    if (nxt is .Some(tr)) {
+                        s.duration_ms = tr.duration_ms
+                        s.elapsed_ms = 0
+                        s.queue_mgr.set_current_track(.Some(tr))
+                    }
+                }
+                if (s.queue_mgr.current_track() is .Some(_)) {
+                    s.is_playing = true
+                    s.is_paused = false
+                    s.is_loading = s.active_playing_id.is_empty()
+                    push_cmd(mut s, .StartOrResumePlayback)
+                }
+            }
+        }
+        .SkipTrack => {
+            if (s.stop_after_current) {
+                s.stop_after_current = false
+                s.queue_mgr.discard_current_track()
+                s.is_playing = false
+                s.is_paused = false
+                s.is_loading = false
+                s.elapsed_ms = 0
+                s.duration_ms = 0
+                push_cmd(mut s, .StopPlayback)
+            } else {
+                let (nxt, _cut) = s.queue_mgr.next_track()
+                if (nxt is .Some(tr)) {
+                    s.duration_ms = tr.duration_ms
+                    s.elapsed_ms = 0
+                    s.vote_skip.reset(tr.id)
+                    s.queue_mgr.set_current_track(.Some(tr))
+                    s.is_playing = true
+                    s.is_paused = false
+                    s.is_loading = true
+                    push_cmd(mut s, .SkipTrack)
+                } else {
+                    s.queue_mgr.discard_current_track()
+                    s.is_playing = false
+                    s.is_paused = false
+                    s.is_loading = false
+                    s.elapsed_ms = 0
+                    s.duration_ms = 0
+                    push_cmd(mut s, .StopPlayback)
+                }
+            }
+        }
+        .StopPlayback => {
+            s.queue_mgr.requeue_current_track()
+            s.is_playing = false
+            s.is_paused = false
+            s.is_loading = false
+            s.stop_after_current = false
+            s.elapsed_ms = 0
+            s.duration_ms = 0
+            push_cmd(mut s, .StopPlayback)
+        }
+        .ToggleStopAfterCurrent => {
+            s.stop_after_current = !s.stop_after_current
+            let note = if (s.stop_after_current) {
+                "Playback will stop after the current song"
+            } else {
+                "Stop after current cancelled"
+            }
+            push_toast(mut s, note, false)
+        }
+        .SaveCurrentToBackup => {
+            if (s.queue_mgr.current_track() is .Some(tr)) {
+                if (!s.queue_mgr.has_backup_track(tr.id)) {
+                    let cp = cdj_config.clone_track(tr)
+                    s.queue_mgr.add_backup_track(move cp)
+                    push_cmd(mut s, .SaveTrackToBackup(cdj_config.clone_track(tr)))
+                    push_toast(mut s, "Saved \"${tr.title}\" to backup playlist", false)
+                } else {
+                    push_toast(mut s, "Already in backup playlist", false)
+                }
+            }
+        }
+        .ToggleMute => {
+            s.muted = !s.muted
+            push_cmd(mut s, .SetMuted(s.muted))
+        }
+        .SetVolume(vol) => {
+            let clamped = std.num.clamp<f32>(vol, 0.0f32, 1.0f32)
+            s.cfg.volume = clamped.to_f64()
+            if (clamped > 0.0f32 && s.muted) {
+                s.muted = false
+                push_cmd(mut s, .SetMuted(false))
+            }
+            push_cmd(mut s, .SetVolume(clamped))
+        }
+        .SeekRatio(ratio) => {
+            let r = ui.clamp01(ratio)
+            if (s.duration_ms > 0) {
+                s.elapsed_ms = (s.duration_ms.to_f64() * r.to_f64()).to_i64()
+            }
+            push_cmd(mut s, .SeekRatio(r))
+        }
+
+        // Player view
+        .SetQuickAdd(txt) => { s.quick_add_text = txt }
+        .SubmitQuickAdd => {
+            let q = s.quick_add_text.trim()
+            if (!q.is_empty()) {
+                s.quick_add_text = ""
+                push_cmd(mut s, .QuickAddMedia(q.clone()))
+                push_toast(mut s, "Adding \"${q}\"...", false)
+            }
+        }
+        .SetBackupFilter(txt) => { s.backup_filter = txt }
+        .ClearBackupFilter => { s.backup_filter = "" }
+        .ToggleShowMoreBackup => { s.show_all_backup = !s.show_all_backup }
+        .PickLocalFile => { push_cmd(mut s, .PickLocalFile) }
+        .ApproveRequest(id) => {
+            let ok = try {
+                let tr = s.queue_mgr.approve(id)?
+                push_toast(mut s, "Approved \"${tr.title}\"", false)
+                true
+            } catch {
+                cdj_queue.QueueError.TrackNotFound => false
+                cdj_queue.QueueError.QueueFull => false
+                cdj_queue.QueueError.UserLimitReached => false
+                cdj_queue.QueueError.RequestsDisabled => false
+                cdj_queue.QueueError.UserLevelTooLow => false
+            }
+            let _ = ok
+        }
+        .RejectRequest(id) => {
+            let ok = try {
+                let tr = s.queue_mgr.reject(id)?
+                push_toast(mut s, "Rejected \"${tr.title}\"", false)
+                true
+            } catch {
+                cdj_queue.QueueError.TrackNotFound => false
+                cdj_queue.QueueError.QueueFull => false
+                cdj_queue.QueueError.UserLimitReached => false
+                cdj_queue.QueueError.RequestsDisabled => false
+                cdj_queue.QueueError.UserLevelTooLow => false
+            }
+            let _ = ok
+        }
+        .BanRequestUser(id, user) => {
+            let _ = add_unique_str(mut s.cfg.banned_users, user)
+            sync_cfg_to_queue(mut s)
+            let _ = try { let _ = s.queue_mgr.reject(id)?; true } catch {
+                cdj_queue.QueueError.TrackNotFound => false
+                cdj_queue.QueueError.QueueFull => false
+                cdj_queue.QueueError.UserLimitReached => false
+                cdj_queue.QueueError.RequestsDisabled => false
+                cdj_queue.QueueError.UserLevelTooLow => false
+            }
+            push_cmd(mut s, .SaveConfig)
+            push_toast(mut s, "Banned @${user} and removed request", false)
+        }
+        .PlayRequestNow(id) => {
+            let found = try {
+                let tr = s.queue_mgr.remove_request(id)?
+                s.duration_ms = tr.duration_ms
+                s.elapsed_ms = 0
+                s.active_playing_id = ""
+                s.vote_skip.reset(tr.id)
+                s.queue_mgr.set_current_track(.Some(tr))
+                s.is_playing = true
+                s.is_paused = false
+                s.is_loading = true
+                push_cmd(mut s, .StartOrResumePlayback)
+                true
+            } catch {
+                cdj_queue.QueueError.TrackNotFound => false
+                cdj_queue.QueueError.QueueFull => false
+                cdj_queue.QueueError.UserLimitReached => false
+                cdj_queue.QueueError.RequestsDisabled => false
+                cdj_queue.QueueError.UserLevelTooLow => false
+            }
+            let _ = found
+        }
+        .SaveRequestToBackup(id) => {
+            let snap = s.queue_mgr.snapshot()
+            for tr in snap.request_queue {
+                if (tr.id == id) {
+                    if (!s.queue_mgr.has_backup_track(tr.id)) {
+                        s.queue_mgr.add_backup_track(cdj_config.clone_track(tr))
+                        push_cmd(mut s, .SaveTrackToBackup(cdj_config.clone_track(tr)))
+                        push_toast(mut s, "Saved \"${tr.title}\" to backup playlist", false)
+                    }
+                    break
+                }
+            }
+        }
+        .BumpRequest(id) => {
+            let _ = try { s.queue_mgr.bump_to_top(id)?; true } catch {
+                cdj_queue.QueueError.TrackNotFound => false
+                cdj_queue.QueueError.QueueFull => false
+                cdj_queue.QueueError.UserLimitReached => false
+                cdj_queue.QueueError.RequestsDisabled => false
+                cdj_queue.QueueError.UserLevelTooLow => false
+            }
+        }
+        .RemoveRequest(id) => {
+            let _ = try { let _ = s.queue_mgr.remove_request(id)?; true } catch {
+                cdj_queue.QueueError.TrackNotFound => false
+                cdj_queue.QueueError.QueueFull => false
+                cdj_queue.QueueError.UserLimitReached => false
+                cdj_queue.QueueError.RequestsDisabled => false
+                cdj_queue.QueueError.UserLevelTooLow => false
+            }
+        }
+        .ClearAllRequests => {
+            let n = s.queue_mgr.clear_requests()
+            s.open_dd = .None
+            push_toast(mut s, "Cleared ${n} queued request(s)", false)
+        }
+        .ShuffleBackupNow => {
+            s.queue_mgr.shuffle_backup()
+            s.open_dd = .None
+            push_toast(mut s, "Backup playlist shuffled", false)
+        }
+        .PlayBackupNow(id) => {
+            let snap = s.queue_mgr.snapshot()
+            for tr in snap.backup_queue {
+                if (tr.id == id) {
+                    s.duration_ms = tr.duration_ms
+                    s.elapsed_ms = 0
+                    s.active_playing_id = ""
+                    s.vote_skip.reset(tr.id)
+                    s.queue_mgr.set_current_track(.Some(cdj_config.clone_track(tr)))
+                    s.is_playing = true
+                    s.is_paused = false
+                    s.is_loading = true
+                    push_cmd(mut s, .StartOrResumePlayback)
+                    break
+                }
+            }
+        }
+        .AddBackupToQueue(id) => {
+            let snap = s.queue_mgr.snapshot()
+            for tr in snap.backup_queue {
+                if (tr.id == id) {
+                    let cp = cdj_config.clone_track(tr)
+                    cp.is_backup = false
+                    let _ = s.queue_mgr.add_streamer_request(move cp)
+                    push_toast(mut s, "Queued \"${tr.title}\"", false)
+                    break
+                }
+            }
+        }
+        .RemoveBackupTrack(id) => {
+            let _ = s.queue_mgr.remove_backup_track(id)
+            push_cmd(mut s, .RemoveBackupTrack(id))
+        }
+        .RequeueHistoryTrack(id) => {
+            let snap = s.queue_mgr.snapshot()
+            for tr in snap.history {
+                if (tr.id == id) {
+                    let _ = s.queue_mgr.add_streamer_request(cdj_config.clone_track(tr))
+                    push_toast(mut s, "Re-queued \"${tr.title}\"", false)
+                    break
+                }
+            }
+        }
+        .SaveHistoryToBackup(id) => {
+            let snap = s.queue_mgr.snapshot()
+            for tr in snap.history {
+                if (tr.id == id) {
+                    if (!s.queue_mgr.has_backup_track(tr.id)) {
+                        s.queue_mgr.add_backup_track(cdj_config.clone_track(tr))
+                        push_cmd(mut s, .SaveTrackToBackup(cdj_config.clone_track(tr)))
+                        push_toast(mut s, "Saved \"${tr.title}\" to backup playlist", false)
+                    }
+                    break
+                }
+            }
+        }
+        .RequeueUnplayable(id) => {
+            if (find_unplayable_idx(s.unplayable.view_of(), id) is .Some(idx)) {
+                let u = remove_unplayable_at(mut s.unplayable, idx)
+                let tr = cdj_config.Track {
+                    id: u.id.clone()
+                    title: u.title.clone()
+                    artist: u.artist.clone()
+                    thumbnail_url: u.thumbnail_url.clone()
+                    webpage_url: u.webpage_url.clone()
+                    requester: u.requester.clone()
+                }
+                let _ = s.queue_mgr.add_streamer_request(move tr)
+                push_toast(mut s, "Re-queued \"${u.title}\"", false)
+            }
+        }
+        .RequeueAllUnplayable => {
+            let n = s.unplayable.len()
+            for u in s.unplayable {
+                let _ = s.queue_mgr.add_streamer_request(cdj_config.Track {
+                    id: u.id.clone()
+                    title: u.title.clone()
+                    artist: u.artist.clone()
+                    thumbnail_url: u.thumbnail_url.clone()
+                    webpage_url: u.webpage_url.clone()
+                    requester: u.requester.clone()
+                })
+            }
+            s.unplayable.clear()
+            push_toast(mut s, "Re-queued ${n} song(s)", false)
+        }
+        .CopyUnplayable(id) => {
+            if (find_unplayable_idx(s.unplayable.view_of(), id) is .Some(idx)) {
+                let u = s.unplayable[idx]
+                let txt = "${u.title} - ${u.artist} (${u.webpage_url})"
+                push_cmd(mut s, .CopyText(txt))
+                push_toast(mut s, "Copied track info", false)
+            }
+        }
+        .CopyAllUnplayable => {
+            let lines: Vec<str> = []
+            for u in s.unplayable {
+                lines.push("${u.title} - ${u.artist} | ${u.webpage_url} | ${u.reason}")
+            }
+            let txt = std.text.join(lines, "\n")
+            push_cmd(mut s, .CopyText(txt))
+            push_toast(mut s, "Copied ${lines.len()} unplayable song(s)", false)
+        }
+        .BlockUnplayable(id) => {
+            if (find_unplayable_idx(s.unplayable.view_of(), id) is .Some(idx)) {
+                let u = remove_unplayable_at(mut s.unplayable, idx)
+                let _ = add_unique_str(mut s.cfg.video_blacklist, u.id)
+                sync_cfg_to_queue(mut s)
+                push_cmd(mut s, .SaveConfig)
+                push_toast(mut s, "Blocked \"${u.title}\"", false)
+            }
+        }
+        .RemoveUnplayable(id) => {
+            if (find_unplayable_idx(s.unplayable.view_of(), id) is .Some(idx)) {
+                let u = remove_unplayable_at(mut s.unplayable, idx)
+                if (u.is_backup) {
+                    let _ = s.queue_mgr.remove_backup_track(u.id)
+                    push_cmd(mut s, .RemoveBackupTrack(u.id))
+                }
+            }
+        }
+        .ClearAllUnplayable => {
+            s.unplayable.clear()
+            push_toast(mut s, "Cleared unplayable list", false)
+        }
+
+        // Settings
+        .SetRequestMode(idx) => {
+            s.cfg.request_mode = request_mode_from_index(idx)
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetQueueLimit(txt) => {
+            s.queue_limit_input = txt.clone()
+            s.cfg.queue_limit = clamp_parse_i64(txt, s.cfg.queue_limit, 0, 500)
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetMaxDurMin(txt) => {
+            s.max_dur_min_input = txt.clone()
+            s.cfg.max_free_duration_minutes = clamp_parse_i64(txt, s.cfg.max_free_duration_minutes, 0, 120)
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetMaxDurSec(txt) => {
+            s.max_dur_sec_input = txt.clone()
+            s.cfg.max_free_duration_seconds = clamp_parse_i64(txt, s.cfg.max_free_duration_seconds, 0, 59)
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetMaxFreeReq(txt) => {
+            s.max_free_req_input = txt.clone()
+            s.cfg.max_free_requests_per_user = clamp_parse_i64(txt, s.cfg.max_free_requests_per_user, 0, 100)
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetMaxPaidReq(txt) => {
+            s.max_paid_req_input = txt.clone()
+            s.cfg.max_paid_requests_per_user = clamp_parse_i64(txt, s.cfg.max_paid_requests_per_user, 0, 100)
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetImportUrl(txt) => { s.import_url_input = txt }
+        .ImportBackupPlaylist => {
+            let url = s.import_url_input.trim()
+            if (url.is_empty()) {
+                push_toast(mut s, "Paste a YouTube or YouTube Music playlist URL first", true)
+            } else {
+                s.backup_status_text = "Importing playlist..."
+                push_cmd(mut s, .ImportBackupPlaylist(url))
+            }
+        }
+        .ToggleShuffleBackup => {
+            s.cfg.shuffle_backup = !s.cfg.shuffle_backup
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleRequestsCutIn => {
+            s.cfg.requests_cut_in = !s.cfg.requests_cut_in
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .OpenClearBackupModal => { s.confirm_clear_backup = true }
+        .CancelClearBackupModal => { s.confirm_clear_backup = false }
+        .ConfirmClearBackup => {
+            s.confirm_clear_backup = false
+            s.queue_mgr.set_backup_playlist([], false)
+            s.backup_status_text = "Backup playlist cleared."
+            push_cmd(mut s, .ClearBackupPlaylist)
+            push_toast(mut s, "Backup playlist cleared", false)
+        }
+        .SetLoyaltyCost(txt) => {
+            s.loyalty_cost_input = txt.clone()
+            s.cfg.loyalty_cost = clamp_parse_i64(txt, s.cfg.loyalty_cost, 0, 1000000)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetSubDiscount(txt) => {
+            s.sub_discount_input = txt.clone()
+            s.cfg.subscriber_discount = clamp_parse_i64(txt, s.cfg.subscriber_discount, 0, 100)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .PickMinUserLevel(idx) => {
+            let opts = user_level_options()
+            if (idx < opts.len()) { s.cfg.minimum_user_level = opts[idx].clone() }
+            s.open_dd = .None
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .PickExemptUserLevel(idx) => {
+            let opts = user_level_options()
+            if (idx < opts.len()) { s.cfg.exempt_user_level = opts[idx].clone() }
+            s.open_dd = .None
+            sync_cfg_to_queue(mut s)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleSkipVoting => {
+            s.cfg.enable_skip_voting = !s.cfg.enable_skip_voting
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetVotesRequired(txt) => {
+            s.votes_req_input = txt.clone()
+            s.cfg.votes_required = clamp_parse_i64(txt, s.cfg.votes_required, 1, 100)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleAutoplay => {
+            s.cfg.autoplay = !s.cfg.autoplay
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetDelayBetween(txt) => {
+            s.delay_sec_input = txt.clone()
+            s.cfg.delay_between_videos = clamp_parse_i64(txt, s.cfg.delay_between_videos, 0, 60)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleLimitToMusic => {
+            s.cfg.limit_to_music = !s.cfg.limit_to_music
+            push_cmd(mut s, .SaveConfig)
+        }
+        .PickAutoFilter(idx) => {
+            let opts = auto_filter_options()
+            if (idx < opts.len()) { s.cfg.auto_filter = opts[idx].clone() }
+            s.open_dd = .None
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetStreamLocation(txt) => {
+            s.stream_loc_input = txt.clone()
+            s.cfg.stream_location = txt.trim()
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetNewBannedTag(txt) => { s.new_banned_tag_input = txt }
+        .AddBannedTag => {
+            if (add_unique_str(mut s.cfg.banned_tags, s.new_banned_tag_input)) {
+                s.new_banned_tag_input = ""
+                push_cmd(mut s, .SaveConfig)
+            }
+        }
+        .RemoveBannedTag(tag) => {
+            if (remove_str_val(mut s.cfg.banned_tags, tag)) {
+                push_cmd(mut s, .SaveConfig)
+            }
+        }
+        .SetNewBannedUser(txt) => { s.new_banned_user_input = txt }
+        .AddBannedUser => {
+            if (add_unique_str(mut s.cfg.banned_users, s.new_banned_user_input)) {
+                s.new_banned_user_input = ""
+                push_cmd(mut s, .SaveConfig)
+            }
+        }
+        .RemoveBannedUser(user) => {
+            if (remove_str_val(mut s.cfg.banned_users, user)) {
+                push_cmd(mut s, .SaveConfig)
+            }
+        }
+        .SetNewBlacklist(txt) => { s.new_blacklist_input = txt }
+        .AddBlacklist => {
+            if (add_unique_str(mut s.cfg.video_blacklist, s.new_blacklist_input)) {
+                s.new_blacklist_input = ""
+                push_cmd(mut s, .SaveConfig)
+            }
+        }
+        .RemoveBlacklist(item) => {
+            if (remove_str_val(mut s.cfg.video_blacklist, item)) {
+                push_cmd(mut s, .SaveConfig)
+            }
+        }
+        .ToggleCheckUpdates => {
+            s.cfg.update.check_on_startup = !s.cfg.update.check_on_startup
+            push_cmd(mut s, .SaveConfig)
+        }
+
+        // Connections
+        .PickAudioDevice(idx) => {
+            if (idx < s.audio_devices.len()) {
+                s.cfg.audio_device_name = s.audio_devices[idx].clone()
+                s.cfg.audio_device_id = if (idx == 0u64) { "" } else { s.audio_devices[idx].clone() }
+                push_cmd(mut s, .SaveConfig)
+            }
+            s.open_dd = .None
+        }
+        .RefreshAudioDevices => { push_cmd(mut s, .RefreshAudioDevices) }
+        .TestAudioOutput => {
+            push_cmd(mut s, .PlayTestChime)
+            push_toast(mut s, "Playing test chime...", false)
+        }
+        .YtSignIn => { push_cmd(mut s, .YtSignIn) }
+        .YtRefresh => { push_cmd(mut s, .YtRefresh) }
+        .YtSignOut => {
+            s.yt_signed_in = false
+            s.yt_status_text = "Not signed in (using zero-auth resolver)"
+            push_cmd(mut s, .YtSignOut)
+        }
+        .SetTwitchChannel(txt) => {
+            s.twitch_channel_input = txt.clone()
+            s.cfg.twitch.channel = txt.trim()
+            push_cmd(mut s, .SaveConfig)
+        }
+        .TwitchConnectToggle => { push_cmd(mut s, .TwitchConnectToggle) }
+        .TwitchOAuthStart => { push_cmd(mut s, .TwitchOAuthStart) }
+        .TwitchOAuthDisconnect => {
+            s.twitch_oauth_linked = false
+            s.twitch_oauth_user = ""
+            push_cmd(mut s, .TwitchOAuthDisconnect)
+        }
+        .ToggleTwitchReplyInChat => {
+            s.cfg.twitch.reply_in_chat = !s.cfg.twitch.reply_in_chat
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetTwitchRewardTitle(txt) => {
+            s.twitch_reward_input = txt.clone()
+            s.cfg.twitch.reward_title = txt.trim()
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleTwitchRewardOnly => {
+            s.cfg.twitch.reward_only = !s.cfg.twitch.reward_only
+            push_cmd(mut s, .SaveConfig)
+        }
+
+        // Chat Simulator
+        .SetSimUser(txt) => { s.sim_user_input = txt }
+        .PickSimRole(idx) => {
+            let opts = user_level_options()
+            if (idx < opts.len()) { s.sim_role = opts[idx].clone() }
+            s.open_dd = .None
+        }
+        .SetSimMessage(txt) => { s.sim_msg_input = txt }
+        .SendSimMessage => {
+            let sim_txt = s.sim_msg_input.clone()
+            s.sim_msg_input = ""
+            run_simulator_command(mut s, sim_txt)
+        }
+        .RunQuickSim(cmd) => {
+            run_simulator_command(mut s, cmd)
+        }
+
+        // Overlays & Integrations
+        .ToggleWsEnabled => {
+            s.cfg.web_server.enabled = !s.cfg.web_server.enabled
+            push_cmd(mut s, .SaveConfig)
+            push_cmd(mut s, .RestartWsServer)
+        }
+        .InstallStreamDeck => { push_cmd(mut s, .InstallStreamDeck) }
+        .SetWsHost(txt) => {
+            s.ws_host_input = txt.clone()
+            s.cfg.web_server.host = txt.trim()
+        }
+        .SetWsPort(txt) => {
+            s.ws_port_input = txt.clone()
+            s.cfg.web_server.port = clamp_parse_i64(txt, s.cfg.web_server.port, 1024, 65535)
+        }
+        .ApplyRestartWs => {
+            push_cmd(mut s, .SaveConfig)
+            push_cmd(mut s, .RestartWsServer)
+        }
+        .ToggleWsTokenReveal => { s.ws_token_revealed = !s.ws_token_revealed }
+        .LinkTownCrier => { push_cmd(mut s, .InstallTownCrierLink) }
+        .UnlinkTownCrier => { push_cmd(mut s, .RemoveTownCrierLink) }
+        .ToggleNowPlayingEnabled => {
+            s.cfg.web_server.now_playing_enabled = !s.cfg.web_server.now_playing_enabled
+            push_cmd(mut s, .SaveConfig)
+        }
+        .CopyObsOverlayUrl => {
+            let tok = s.cfg.web_server.auth_token
+            let url = if (tok.is_empty()) {
+                "http://${s.cfg.web_server.host}:${s.cfg.web_server.port}/overlay/nowplaying"
+            } else {
+                "http://${s.cfg.web_server.host}:${s.cfg.web_server.port}/overlay/nowplaying?token=${tok}"
+            }
+            push_cmd(mut s, .CopyText(url))
+            push_toast(mut s, "Copied OBS overlay URL", false)
+        }
+        .OpenLiveStyleDesigner => {
+            let tok = s.cfg.web_server.auth_token
+            let url = if (tok.is_empty()) {
+                "http://${s.cfg.web_server.host}:${s.cfg.web_server.port}/overlay/designer"
+            } else {
+                "http://${s.cfg.web_server.host}:${s.cfg.web_server.port}/overlay/designer?token=${tok}"
+            }
+            push_cmd(mut s, .OpenUrl(url))
+        }
+        .TestNowPlayingAlert => {
+            push_cmd(mut s, .TriggerOverlayTestAlert)
+            push_toast(mut s, "Sent Now Playing test alert", false)
+        }
+        .PickOverlayPos(idx) => {
+            let opts = overlay_position_options()
+            if (idx < opts.len()) { s.cfg.web_server.overlay_position = opts[idx].clone() }
+            s.open_dd = .None
+            push_cmd(mut s, .SaveConfig)
+        }
+        .PickOverlayMode(idx) => {
+            let opts = overlay_display_mode_options()
+            if (idx < opts.len()) { s.cfg.web_server.overlay_display_mode = opts[idx].clone() }
+            s.open_dd = .None
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetOverlayScale(txt) => {
+            s.overlay_scale_input = txt.clone()
+            s.cfg.web_server.overlay_scale = clamp_parse_i64(txt, s.cfg.web_server.overlay_scale, 50, 200)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetOverlayOpacity(txt) => {
+            s.overlay_opacity_input = txt.clone()
+            s.cfg.web_server.overlay_bg_opacity = clamp_parse_i64(txt, s.cfg.web_server.overlay_bg_opacity, 0, 100)
+            push_cmd(mut s, .SaveConfig)
+        }
+        .SetOverlayAccent(txt) => {
+            s.overlay_accent_input = txt.clone()
+            s.cfg.web_server.overlay_accent_color = txt.trim()
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleOverlayShowThumb => {
+            s.cfg.web_server.overlay_show_thumbnail = !s.cfg.web_server.overlay_show_thumbnail
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleOverlayShowRequester => {
+            s.cfg.web_server.overlay_show_requester = !s.cfg.web_server.overlay_show_requester
+            push_cmd(mut s, .SaveConfig)
+        }
+        .ToggleOverlayShowProgress => {
+            s.cfg.web_server.overlay_show_progress = !s.cfg.web_server.overlay_show_progress
+            push_cmd(mut s, .SaveConfig)
+        }
+    }
+}
+
+pub fn apply_ws_control_action(mut s: AppState, act: cdj_ws.ControlAction) {
+    let name = std.text.ascii_lower_str(act.action.trim())
+    match (name) {
+        "play" => {
+            if (s.is_paused || !s.is_playing) {
+                apply_msg(mut s, .PlayPause)
+            }
+        }
+        "pause" => {
+            if (s.is_playing && !s.is_paused) {
+                apply_msg(mut s, .PlayPause)
+            }
+        }
+        "toggle_play" => apply_msg(mut s, .PlayPause)
+        "skip" => apply_msg(mut s, .SkipTrack)
+        "stop" => apply_msg(mut s, .StopPlayback)
+        "open_requests" => {
+            if (!s.cfg.accepting_requests) {
+                apply_msg(mut s, .ToggleAcceptingRequests)
+            }
+        }
+        "close_requests" => {
+            if (s.cfg.accepting_requests) {
+                apply_msg(mut s, .ToggleAcceptingRequests)
+            }
+        }
+        "toggle_requests" => apply_msg(mut s, .ToggleAcceptingRequests)
+        "volume" => {
+            if (act.mute_toggle) {
+                apply_msg(mut s, .ToggleMute)
+            } else if (act.volume is .Some(v)) {
+                let norm = if (v > 1.0f32) { v / 100.0f32 } else { v }
+                apply_msg(mut s, .SetVolume(norm))
+            } else if (act.delta is .Some(d)) {
+                let next = std.num.clamp<f32>(s.cfg.volume.to_f32() + d, 0.0f32, 1.0f32)
+                apply_msg(mut s, .SetVolume(next))
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
+    match (move ev) {
+        .TwitchStatus(connected, detail) => {
+            s.twitch_connected = connected
+            s.twitch_status_text = detail
+        }
+        .TwitchDeviceCode(code, uri) => {
+            s.twitch_device_code = code
+            s.twitch_device_uri = uri
+            push_toast(mut s, "Enter Twitch code in browser to link account", false)
+        }
+        .TwitchOAuthLinked(user) => {
+            s.twitch_oauth_linked = true
+            s.twitch_oauth_user = user.clone()
+            s.twitch_device_code = ""
+            s.twitch_device_uri = ""
+            s.cfg.twitch.bot_user = user.clone()
+            push_cmd(mut s, .SaveConfig)
+            push_toast(mut s, "Twitch account linked as @${user}", false)
+        }
+        .TwitchOAuthError(err) => {
+            s.twitch_device_code = ""
+            s.twitch_device_uri = ""
+            push_toast(mut s, "Twitch OAuth failed: ${err}", true)
+        }
+        .TwitchIncomingMsg(_) => ()
+        .TwitchRedemption(_) => ()
+        .TrackResolved { query: _, track, auto_play } => {
+            let title = track.title.clone()
+            let _ = s.queue_mgr.add_streamer_request(cdj_config.clone_track(track))
+            if (auto_play && s.queue_mgr.current_track() is .None) {
+                let (nxt, _cut) = s.queue_mgr.next_track()
+                if (nxt is .Some(tr)) {
+                    s.duration_ms = tr.duration_ms
+                    s.elapsed_ms = 0
+                    s.vote_skip.reset(tr.id)
+                    s.queue_mgr.set_current_track(.Some(tr))
+                    s.is_playing = true
+                    s.is_paused = false
+                    push_cmd(mut s, .StartOrResumePlayback)
+                }
+            }
+            push_toast(mut s, "Added \"${title}\" to queue", false)
+        }
+        .TrackResolveFailed(query, err) => {
+            push_toast(mut s, "Could not add \"${query}\": ${err}", true)
+        }
+        .ChatTrackResolved => ()
+        .ChatTrackResolveFailed => ()
+        .PlaylistImported { added, skipped, tracks, unplayable } => {
+            if (!tracks.is_empty()) {
+                s.queue_mgr.set_backup_playlist(tracks.view_of(), s.cfg.shuffle_backup)
+            }
+            for u in unplayable {
+                s.unplayable.push(cdj_media.clone_unplayable(u))
+            }
+            s.backup_status_text = "✓ Imported ${added} track(s) (${skipped} skipped) into backup library."
+            push_toast(mut s, "Imported ${added} backup track(s)", false)
+        }
+        .PlaylistImportFailed(err) => {
+            s.backup_status_text = "Import failed: ${err}"
+            push_toast(mut s, "Playlist import failed: ${err}", true)
+        }
+        .LocalFilePicked(track) => {
+            let title = track.title.clone()
+            s.queue_mgr.add_backup_track(cdj_config.clone_track(track))
+            push_cmd(mut s, .SaveTrackToBackup(track))
+            push_toast(mut s, "Added local file \"${title}\"", false)
+        }
+        .PlaybackStarted(tid, dur_ms) => {
+            s.active_playing_id = tid
+            s.is_playing = true
+            s.is_paused = false
+            s.is_loading = true
+            if (dur_ms > 0) {
+                s.duration_ms = dur_ms
+            }
+        }
+        .PlaybackProgress { elapsed_ms, duration_ms, bands } => {
+            s.is_loading = false
+            s.elapsed_ms = elapsed_ms
+            if (duration_ms > 0) {
+                s.duration_ms = duration_ms
+            }
+            if (!bands.is_empty()) {
+                s.spectrum_bands = bands
+            }
+        }
+        .PlaybackFinished(_tid) => {
+            s.active_playing_id = ""
+            s.elapsed_ms = 0
+            s.is_loading = false
+            if (s.stop_after_current) {
+                s.stop_after_current = false
+                s.queue_mgr.set_current_track(.None)
+                s.is_playing = false
+                s.is_paused = false
+                s.duration_ms = 0
+                push_toast(mut s, "Stopped after current song", false)
+            } else if (s.cfg.autoplay) {
+                let (nxt, _cut) = s.queue_mgr.next_track()
+                if (nxt is .Some(tr)) {
+                    s.duration_ms = tr.duration_ms
+                    s.vote_skip.reset(tr.id)
+                    s.queue_mgr.set_current_track(.Some(tr))
+                    s.is_playing = true
+                    s.is_paused = false
+                    push_cmd(mut s, .StartOrResumePlayback)
+                } else {
+                    s.queue_mgr.discard_current_track()
+                    s.is_playing = false
+                    s.is_paused = false
+                    s.duration_ms = 0
+                }
+            } else {
+                s.is_playing = false
+                s.is_paused = false
+            }
+        }
+        .PlaybackFailed(track, reason) => {
+            s.active_playing_id = ""
+            s.is_loading = false
+            // Audio device/output errors must NOT mark tracks unplayable or trigger autoplay cascades.
+            let is_audio_err = reason.starts_with("Audio device")
+                || reason.starts_with("Audio output")
+                || reason.starts_with("failed to open Windows audio")
+            if (is_audio_err) {
+                s.is_playing = false
+                s.is_paused = false
+                push_toast(mut s, reason, true)
+                return
+            }
+            let entry = cdj_media.UnplayableTrack {
+                id: track.id.clone()
+                title: track.title.clone()
+                artist: track.artist.clone()
+                thumbnail_url: track.thumbnail_url.clone()
+                webpage_url: track.webpage_url.clone()
+                reason: reason.clone()
+                requester: track.requester.clone()
+                is_backup: track.is_backup
+                fail_count: 1
+                failed_at_ms: track.added_at_ms
+            }
+            let updated = for i in 0..s.unplayable.len() {
+                if (s.unplayable[i].id == entry.id && !entry.id.is_empty()) {
+                    s.unplayable[i].fail_count += 1
+                    s.unplayable[i].reason = reason.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if (!updated) {
+                s.unplayable.push(entry)
+            }
+            push_toast(mut s, "Playback failed for \"${track.title}\": ${reason}", true)
+            if (s.stop_after_current) {
+                s.stop_after_current = false
+                s.queue_mgr.discard_current_track()
+                s.is_playing = false
+                s.is_paused = false
+                s.elapsed_ms = 0
+                s.duration_ms = 0
+            } else if (s.cfg.autoplay) {
+                let (nxt, _cut) = s.queue_mgr.next_track()
+                if (nxt is .Some(tr)) {
+                    s.duration_ms = tr.duration_ms
+                    s.elapsed_ms = 0
+                    s.vote_skip.reset(tr.id)
+                    s.queue_mgr.set_current_track(.Some(tr))
+                    s.is_playing = true
+                    s.is_paused = false
+                    push_cmd(mut s, .StartOrResumePlayback)
+                } else {
+                    s.queue_mgr.discard_current_track()
+                    s.is_playing = false
+                    s.is_paused = false
+                    s.elapsed_ms = 0
+                    s.duration_ms = 0
+                }
+            } else {
+                s.is_playing = false
+                s.is_paused = false
+            }
+        }
+        .YtAuthUpdated { signed_in, status, is_err, toast } => {
+            s.yt_signed_in = signed_in
+            s.yt_status_text = status
+            if (!toast.is_empty()) {
+                push_toast(mut s, toast, is_err)
+            }
+        }
+        .WsStatus(running, clients, detail) => {
+            s.ws_running = running
+            s.ws_clients = clients
+            s.ws_status_text = detail
+        }
+        .ThumbReady { track_id, rgba, w, h } => {
+            s.pending_thumb_uploads.push((track_id, rgba, w, h))
+        }
+        .Toast(msg_txt, is_err) => {
+            push_toast(mut s, msg_txt, is_err)
+        }
+    }
+}

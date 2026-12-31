@@ -1,0 +1,661 @@
+namespace cdj_media
+
+// YouTube SABR format selection, order-preserving URL parameter mutation,
+// UMP response state machine, and streaming fetcher over cdj_tls.
+// Direct port of internal/media/sabr.go.
+
+pub const MAX_SABR_REDIRECTS: u64 = 5u64
+pub const MAX_SABR_EMPTY_RESPONSES: u64 = 4u64
+pub const DEFAULT_SABR_BANDWIDTH_BPS: i64 = 5000000
+pub const SABR_CONTENT_TYPE: str = "application/vnd.yt-ump"
+pub const SABR_REQUEST_CONTENT_TYPE: str = "application/x-protobuf"
+pub const SABR_DEFAULT_ORIGIN: str = "https://music.youtube.com"
+pub const SABR_DEFAULT_REFERER: str = "https://music.youtube.com/"
+
+fn pick_best_plain_sabr(list: [cdj_ytauth.SABRFormat]) -> cdj_ytauth.SABRFormat {
+    let best = cdj_ytauth.clone_sabr_format(list[0])
+    let best_plain = !best.is_drc && !best.is_vb
+    for i in 1..list.len() {
+        let cand = list[i]
+        let cand_plain = !cand.is_drc && !cand.is_vb
+        let better = if (cand_plain != best_plain) {
+            cand_plain
+        } else {
+            cand.bitrate > best.bitrate
+        }
+        if (better) {
+            best = cdj_ytauth.clone_sabr_format(cand)
+            best_plain = cand_plain
+        }
+    }
+    best
+}
+
+// Selects the highest-quality SABR audio format.
+// When `prefer_aac` is true (e.g. stock Windows without opus.dll), prioritizes
+// audio/mp4 AAC (141 > 140 > any audio/mp4) before WebM Opus.
+// Within each tier, plain stereo is preferred over DRC/VB, breaking ties by highest bitrate.
+pub fn select_best_sabr_format_with_pref(
+    formats: [cdj_ytauth.SABRFormat],
+    prefer_aac: bool,
+) -> Result<cdj_ytauth.SABRFormat, str> {
+    let premium_opus: Vec<cdj_ytauth.SABRFormat> = []
+    let premium_aac: Vec<cdj_ytauth.SABRFormat> = []
+    let aac_140: Vec<cdj_ytauth.SABRFormat> = []
+    let aac_mp4: Vec<cdj_ytauth.SABRFormat> = []
+    let opus_webm: Vec<cdj_ytauth.SABRFormat> = []
+    let fallback: Vec<cdj_ytauth.SABRFormat> = []
+
+    for f in formats {
+        let mime = std.text.ascii_lower_str(f.mime_type.trim())
+        if (!mime.starts_with("audio/")) {
+            continue
+        }
+        let is_opus_webm = mime.starts_with("audio/webm") && mime.contains("opus")
+        let is_aac_mp4 = mime.starts_with("audio/mp4") && (mime.contains("mp4a") || f.itag == 140 || f.itag == 141)
+        if (is_opus_webm && (f.itag == 774 || f.bitrate >= 200000)) {
+            premium_opus.push(cdj_ytauth.clone_sabr_format(f))
+        } else if (is_aac_mp4 && (f.itag == 141 || f.bitrate >= 200000)) {
+            premium_aac.push(cdj_ytauth.clone_sabr_format(f))
+        } else if (is_aac_mp4 && f.itag == 140) {
+            aac_140.push(cdj_ytauth.clone_sabr_format(f))
+        } else if (is_aac_mp4) {
+            aac_mp4.push(cdj_ytauth.clone_sabr_format(f))
+        } else if (is_opus_webm) {
+            opus_webm.push(cdj_ytauth.clone_sabr_format(f))
+        } else {
+            fallback.push(cdj_ytauth.clone_sabr_format(f))
+        }
+    }
+
+    if (prefer_aac) {
+        if (premium_aac.len() > 0u64) { return .Ok(pick_best_plain_sabr(premium_aac.view_of())) }
+        if (aac_140.len() > 0u64) { return .Ok(pick_best_plain_sabr(aac_140.view_of())) }
+        if (aac_mp4.len() > 0u64) { return .Ok(pick_best_plain_sabr(aac_mp4.view_of())) }
+        if (premium_opus.len() > 0u64) { return .Ok(pick_best_plain_sabr(premium_opus.view_of())) }
+        if (opus_webm.len() > 0u64) { return .Ok(pick_best_plain_sabr(opus_webm.view_of())) }
+        if (fallback.len() > 0u64) { return .Ok(pick_best_plain_sabr(fallback.view_of())) }
+        return .Err("no compatible SABR audio stream format found")
+    }
+
+    if (premium_opus.len() > 0u64) { return .Ok(pick_best_plain_sabr(premium_opus.view_of())) }
+    if (premium_aac.len() > 0u64) { return .Ok(pick_best_plain_sabr(premium_aac.view_of())) }
+    if (opus_webm.len() > 0u64) { return .Ok(pick_best_plain_sabr(opus_webm.view_of())) }
+    if (aac_140.len() > 0u64) { return .Ok(pick_best_plain_sabr(aac_140.view_of())) }
+    if (aac_mp4.len() > 0u64) { return .Ok(pick_best_plain_sabr(aac_mp4.view_of())) }
+    if (fallback.len() > 0u64) { return .Ok(pick_best_plain_sabr(fallback.view_of())) }
+    .Err("no compatible SABR audio stream format found")
+}
+
+// Selects the highest-quality SABR audio format:
+// Premium Opus (itag 774 / >=200kbps) > Premium AAC (itag 141 / >=200kbps) > WebM Opus > MP4 AAC > fallback.
+pub fn select_best_sabr_format(formats: [cdj_ytauth.SABRFormat]) -> Result<cdj_ytauth.SABRFormat, str> {
+    select_best_sabr_format_with_pref(formats, false)
+}
+
+fn is_url_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+fn hex_upper(v: u8) -> u8 {
+    if (v < 10u8) { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+fn query_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (is_url_unreserved(b)) {
+            out.push_byte(b)
+        } else if (b == ' ') {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((b >> 4) & 0x0Fu8))
+            out.push_byte(hex_upper(b & 0x0Fu8))
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// Sets or replaces a query parameter without reordering or re-encoding unrelated signed parameters.
+pub fn set_query_param_preserving_order(raw_url: str, key: str, value: str) -> str {
+    let (without_frag, frag) = try {
+        let hi = raw_url.find("#")?
+        (raw_url[0..hi].clone(), raw_url[hi..raw_url.len()].clone())
+    } catch {
+        NotFound => (raw_url.clone(), "")
+    }
+    let encoded_val = query_escape(value)
+    let qi = without_frag.find("?") catch { NotFound => return "$without_frag?$key=$encoded_val$frag" }
+    let base = without_frag[0..qi].clone()
+    let raw_query = without_frag[(qi + 1u64)..without_frag.len()].clone()
+    if (raw_query.is_empty()) {
+        return "$base?$key=$encoded_val$frag"
+    }
+    let key_low = std.text.ascii_lower_str(key)
+    let parts = raw_query.split("&")
+    let kept: Vec<str> = []
+    let replaced = false
+    for part in parts {
+        if (part.is_empty()) {
+            continue
+        }
+        let eq = part.find("=") catch { NotFound => part.len() }
+        let pk = std.text.ascii_lower_str(part[0..eq].clone())
+        if (pk == key_low) {
+            if (!replaced) {
+                kept.push("$key=$encoded_val")
+                replaced = true
+            }
+            continue
+        }
+        kept.push(part.clone())
+    }
+    if (!replaced) {
+        kept.push("$key=$encoded_val")
+    }
+    let joined = std.text.join(kept, "&")
+    "$base?$joined$frag"
+}
+
+pub struct SabrPendingSegment {
+    pub header: SabrMediaHeader
+    pub data: Vec<u8>
+}
+
+pub struct SabrReadySegment {
+    pub seg_num: i32
+    pub data: Vec<u8>
+}
+
+pub struct SabrResponseOutcome {
+    pub got_media: bool = false
+    pub redirected: bool = false
+    pub reload_requested: bool = false
+    pub sps_rejected: bool = false
+    pub sps_pending: bool = false
+    pub sps_max_retries: i32 = 0
+}
+
+pub struct SabrStreamState {
+    pub video_id: str = ""
+    pub cur_url: str = ""
+    pub user_agent: str = ""
+    pub ustreamer_config: Vec<u8> = []
+    pub base_client_abr_state: Vec<u8> = []
+    pub base_streamer_context: Vec<u8> = []
+    pub selected_format: SabrFormatId = SabrFormatId {}
+    pub audio_track_id: str = ""
+    pub drc_enabled: bool = false
+    pub approx_duration_ms: i64 = 0
+    pub request_number: i32 = 0
+    pub bandwidth_bps: i64 = DEFAULT_SABR_BANDWIDTH_BPS
+    pub backoff_ms: i32 = 0
+    pub playback_cookie: Vec<u8> = []
+    pub sabr_context_keys: Vec<i32> = []
+    pub sabr_context_vals: Vec<Vec<u8>> = []
+    pub active_context_keys: Vec<i32> = []
+    pub track_initialized: bool = false
+    pub end_segment_num: i32 = 0
+    pub end_of_track_seen: bool = false
+    pub completed_segs: Vec<i32> = []
+    pub has_buf_range: bool = false
+    pub buf_start_seg: i32 = 0
+    pub buf_end_seg: i32 = 0
+    pub buf_start_ms: i64 = 0
+    pub buf_end_ms: i64 = 0
+    pub player_time_ms: i64 = 0
+    pub ready_segments: Vec<SabrReadySegment> = []
+    pub next_emit_seg: i32 = 0
+    pub eof: bool = false
+}
+
+pub fn SabrStreamState.from_session_with_pref(
+    sess: cdj_ytauth.SABRSession,
+    prefer_aac: bool,
+) -> Result<SabrStreamState, str> {
+    if (sess.server_url.trim().is_empty()) {
+        return .Err("empty SABR session")
+    }
+    let init_parts = extract_initial_abr_parts(sess.initial_abr_request.view_of())
+    let sel_fmt = SabrFormatId {}
+    let track_id = ""
+    let drc = false
+    let approx_dur: i64 = 0
+
+    if (sess.audio_formats.len() > 0u64) {
+        let chosen = select_best_sabr_format_with_pref(sess.audio_formats.view_of(), prefer_aac)?
+        sel_fmt = SabrFormatId {
+            itag: chosen.itag,
+            last_modified: chosen.last_modified,
+            xtags: chosen.xtags,
+        }
+        track_id = chosen.audio_track_id
+        drc = chosen.is_drc && !chosen.is_vb
+        approx_dur = chosen.approx_duration_ms
+    } else if (init_parts.selected_audio_format_ids.len() > 0u64) {
+        sel_fmt = clone_format_id(init_parts.selected_audio_format_ids[0])
+    } else {
+        return .Err("SABR session has no audio formats")
+    }
+
+    let ucfg = if (sess.ustreamer_config.len() > 0u64) {
+        copy_vec_u8(sess.ustreamer_config.view_of())
+    } else {
+        init_parts.ustreamer_config
+    }
+
+    .Ok(SabrStreamState {
+        video_id: sess.video_id.clone(),
+        cur_url: sess.server_url.clone(),
+        user_agent: sess.user_agent.clone(),
+        ustreamer_config: ucfg,
+        base_client_abr_state: init_parts.base_client_abr_state,
+        base_streamer_context: init_parts.base_streamer_context,
+        selected_format: sel_fmt,
+        audio_track_id: track_id,
+        drc_enabled: drc,
+        approx_duration_ms: approx_dur,
+    })
+}
+
+pub fn SabrStreamState.from_session(sess: cdj_ytauth.SABRSession) -> Result<SabrStreamState, str> {
+    SabrStreamState.from_session_with_pref(sess, false)
+}
+
+fn copy_vec_u8(sl: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(sl.len())
+    for i in 0..sl.len() {
+        out.push(sl[i])
+    }
+    out
+}
+
+fn vec_contains_i32(xs: [i32], target: i32) -> bool {
+    for x in xs {
+        if (x == target) { return true }
+    }
+    false
+}
+
+fn set_sabr_context(mut st: SabrStreamState, key: i32, val: [u8], keep_existing: bool) {
+    for i in 0..st.sabr_context_keys.len() {
+        if (st.sabr_context_keys[i] == key) {
+            if (!keep_existing) {
+                st.sabr_context_vals[i] = copy_vec_u8(val)
+            }
+            return
+        }
+    }
+    st.sabr_context_keys.push(key)
+    st.sabr_context_vals.push(copy_vec_u8(val))
+}
+
+fn set_active_context(mut st: SabrStreamState, key: i32) {
+    if (!vec_contains_i32(st.active_context_keys.view_of(), key)) {
+        st.active_context_keys.push(key)
+    }
+}
+
+fn remove_active_context(mut st: SabrStreamState, key: i32) {
+    let kept: Vec<i32> = []
+    for k in st.active_context_keys {
+        if (k != key) { kept.push(k) }
+    }
+    st.active_context_keys = kept
+}
+
+fn discard_sabr_context(mut st: SabrStreamState, key: i32) {
+    let nk: Vec<i32> = []
+    let nv: Vec<Vec<u8>> = []
+    for i in 0..st.sabr_context_keys.len() {
+        if (st.sabr_context_keys[i] != key) {
+            nk.push(st.sabr_context_keys[i])
+            nv.push(copy_vec_u8(st.sabr_context_vals[i].view_of()))
+        }
+    }
+    st.sabr_context_keys = nk
+    st.sabr_context_vals = nv
+    remove_active_context(mut st, key)
+}
+
+pub fn SabrStreamState.build_next_request_body(st: SabrStreamState, elapsed_ms: i64) -> Vec<u8> {
+    let init_fmt: Option<SabrFormatId> = if (st.track_initialized) {
+        .Some(clone_format_id(st.selected_format))
+    } else {
+        .None
+    }
+    let buf_range: Option<SabrBufferedRange> = if (st.has_buf_range && st.buf_end_seg >= st.buf_start_seg) {
+        let dur = st.buf_end_ms - st.buf_start_ms
+        .Some(SabrBufferedRange {
+            format_id: clone_format_id(st.selected_format),
+            start_time_ms: st.buf_start_ms,
+            duration_ms: if (dur > 0) { dur } else { 0 },
+            start_segment_index: st.buf_start_seg,
+            end_segment_index: st.buf_end_seg,
+        })
+    } else {
+        .None
+    }
+
+    let active_list: Vec<SabrContextUpdate> = []
+    let unsent_list: Vec<i32> = []
+    for i in 0..st.sabr_context_keys.len() {
+        let k = st.sabr_context_keys[i]
+        if (vec_contains_i32(st.active_context_keys.view_of(), k)) {
+            active_list.push(SabrContextUpdate {
+                ctx_type: k,
+                value: copy_vec_u8(st.sabr_context_vals[i].view_of()),
+            })
+        } else {
+            unsent_list.push(k)
+        }
+    }
+
+    build_sabr_request(SabrRequestParams {
+        base_client_abr_state: copy_vec_u8(st.base_client_abr_state.view_of()),
+        base_streamer_context: copy_vec_u8(st.base_streamer_context.view_of()),
+        ustreamer_config: copy_vec_u8(st.ustreamer_config.view_of()),
+        selected_format: clone_format_id(st.selected_format),
+        init_format: init_fmt,
+        buffered_range: buf_range,
+        player_time_ms: st.player_time_ms,
+        elapsed_wall_time_ms: elapsed_ms,
+        bandwidth_bps: st.bandwidth_bps,
+        audio_track_id: st.audio_track_id.clone(),
+        drc_enabled: st.drc_enabled,
+        playback_cookie: copy_vec_u8(st.playback_cookie.view_of()),
+        sabr_contexts: active_list,
+        unsent_sabr_contexts: unsent_list,
+    })
+}
+
+pub fn SabrStreamState.next_request_url(mut st: SabrStreamState) -> str {
+    let url = set_query_param_preserving_order(st.cur_url, "rn", "${st.request_number}")
+    st.request_number += 1
+    url
+}
+
+fn find_pending_idx(pending: [SabrPendingSegment], header_id: u32) -> Option<u64> {
+    for i in 0..pending.len() {
+        if (pending[i].header.header_id == header_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Processes a complete UMP response body, updating state and queueing ready segments.
+pub fn SabrStreamState.consume_ump_body(mut st: SabrStreamState, body: [u8]) -> Result<SabrResponseOutcome, str> {
+    let outcome = SabrResponseOutcome {}
+    let parts = parse_ump_parts(body)?
+    let pending: Vec<SabrPendingSegment> = []
+
+    for (part_type, payload) in parts {
+        let pv = payload.view_of()
+        if (part_type == UMP_PART_SABR_ERROR) {
+            let se = decode_sabr_error(pv)?
+            return .Err("SABR error: ${se.err_type} (code=${se.code})")
+        } else if (part_type == UMP_PART_SABR_REDIRECT) {
+            let new_url = decode_sabr_redirect(pv)?.trim()
+            if (cdj_tls.parse_url(new_url) is .Some(_)) {
+                st.cur_url = new_url
+                outcome.redirected = true
+            }
+        } else if (part_type == UMP_PART_RELOAD_PLAYER_RESPONSE) {
+            outcome.reload_requested = true
+        } else if (part_type == UMP_PART_NEXT_REQUEST_POLICY) {
+            let pol = decode_next_request_policy(pv)?
+            if (pol.backoff_time_ms > 0) {
+                st.backoff_ms = pol.backoff_time_ms
+            }
+            if (pol.playback_cookie.len() > 0u64) {
+                st.playback_cookie = pol.playback_cookie
+            }
+        } else if (part_type == UMP_PART_SABR_CONTEXT_UPDATE) {
+            let cu = decode_sabr_context_update(pv)?
+            if (cu.value.len() > 0u64) {
+                set_sabr_context(mut st, cu.ctx_type, cu.value.view_of(), cu.write_policy == SABR_CONTEXT_WRITE_KEEP_EXISTING)
+                if (cu.send_by_default) {
+                    set_active_context(mut st, cu.ctx_type)
+                }
+            }
+        } else if (part_type == UMP_PART_SABR_CONTEXT_SENDING_POLICY) {
+            let pol = decode_sabr_context_sending_policy(pv)?
+            for t in pol.start_policy { set_active_context(mut st, t) }
+            for t in pol.stop_policy { remove_active_context(mut st, t) }
+            for t in pol.discard_policy { discard_sabr_context(mut st, t) }
+        } else if (part_type == UMP_PART_STREAM_PROTECTION_STATUS) {
+            let sps = decode_stream_protection_status(pv)?
+            if (sps.status == 2) { outcome.sps_pending = true }
+            else if (sps.status == 3) {
+                outcome.sps_rejected = true
+                outcome.sps_max_retries = sps.max_retries
+            }
+        } else if (part_type == UMP_PART_FORMAT_INIT_METADATA) {
+            let meta = decode_sabr_format_init_metadata(pv)?
+            if (!meta.video_id.is_empty() && !st.video_id.is_empty() && meta.video_id != st.video_id) {
+                continue
+            }
+            if (meta.format_id.itag != 0 && st.selected_format.itag != 0 && meta.format_id.itag != st.selected_format.itag) {
+                continue
+            }
+            st.track_initialized = true
+            if (meta.end_segment_num > 0) { st.end_segment_num = meta.end_segment_num }
+            if (st.approx_duration_ms <= 0) {
+                if (meta.end_time_ms > 0) {
+                    st.approx_duration_ms = meta.end_time_ms
+                } else if (meta.end_time_ticks > 0 && meta.end_time_timescale > 0) {
+                    st.approx_duration_ms = (meta.end_time_ticks * 1000) / meta.end_time_timescale.to_i64()
+                }
+            }
+        } else if (part_type == UMP_PART_MEDIA_HEADER) {
+            let mh = decode_sabr_media_header(pv)?
+            if (!mh.video_id.is_empty() && !st.video_id.is_empty() && mh.video_id != st.video_id) {
+                continue
+            }
+            let eff_itag = mh.effective_itag()
+            if (eff_itag != 0 && st.selected_format.itag != 0 && eff_itag != st.selected_format.itag) {
+                continue
+            }
+            let eff_xt = mh.effective_xtags()
+            if (!eff_xt.is_empty() && !st.selected_format.xtags.is_empty() && eff_xt != st.selected_format.xtags) {
+                continue
+            }
+            let seg_num = if (mh.is_init_segment) { 0 } else { mh.segment_num }
+            if (vec_contains_i32(st.completed_segs.view_of(), seg_num)) {
+                continue
+            }
+            if (find_pending_idx(pending.view_of(), mh.header_id) is .Some(pi)) {
+                pending[pi] = SabrPendingSegment { header: mh, data: [] }
+            } else {
+                pending.push(SabrPendingSegment { header: mh, data: [] })
+            }
+        } else if (part_type == UMP_PART_MEDIA) {
+            let .Some((hid, hn)) = read_ump_varint(pv) else { continue }
+            if (find_pending_idx(pending.view_of(), hid) is .Some(pi)) {
+                for b in pv[hn..pv.len()] {
+                    pending[pi].data.push(b)
+                }
+            }
+        } else if (part_type == UMP_PART_MEDIA_END) {
+            let .Some((hid, _)) = read_ump_varint(pv) else { continue }
+            let .Some(pi) = find_pending_idx(pending.view_of(), hid) else { continue }
+            let mh = clone_media_header(pending[pi].header)
+            let seg_data = copy_vec_u8(pending[pi].data.view_of())
+            if (mh.segment_length_bytes > 0 && seg_data.len().to_i64() != mh.segment_length_bytes) {
+                continue
+            }
+            if (seg_data.len() == 0u64) {
+                continue
+            }
+            let seg_num = if (mh.is_init_segment) { 0 } else { mh.segment_num }
+            st.track_initialized = true
+            if (!vec_contains_i32(st.completed_segs.view_of(), seg_num)) {
+                st.completed_segs.push(seg_num)
+            }
+            st.ready_segments.push(SabrReadySegment { seg_num: seg_num, data: seg_data })
+            outcome.got_media = true
+            if (!mh.is_init_segment && seg_num > 0) {
+                let start_ms = mh.effective_start_ms()
+                let dur_ms = mh.effective_duration_ms()
+                let end_ms = start_ms + dur_ms
+                if (!st.has_buf_range) {
+                    st.has_buf_range = true
+                    st.buf_start_seg = seg_num
+                    st.buf_end_seg = seg_num
+                    st.buf_start_ms = start_ms
+                    st.buf_end_ms = end_ms
+                } else {
+                    if (seg_num < st.buf_start_seg) {
+                        st.buf_start_seg = seg_num
+                        st.buf_start_ms = start_ms
+                    }
+                    if (seg_num > st.buf_end_seg) { st.buf_end_seg = seg_num }
+                    if (end_ms > st.buf_end_ms) { st.buf_end_ms = end_ms }
+                }
+                if (st.buf_end_ms > st.player_time_ms) { st.player_time_ms = st.buf_end_ms }
+            }
+        } else if (part_type == UMP_PART_END_OF_TRACK) {
+            st.end_of_track_seen = true
+        }
+    }
+    .Ok(outcome)
+}
+
+// Drains contiguous ready segments starting at `next_emit_seg` in order.
+pub fn SabrStreamState.drain_ready_segments(mut st: SabrStreamState) -> Vec<Vec<u8>> {
+    let emitted: Vec<Vec<u8>> = []
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..st.ready_segments.len() {
+            if (st.ready_segments[i].seg_num == st.next_emit_seg) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { break }
+        emitted.push(copy_vec_u8(st.ready_segments[idx].data.view_of()))
+        let kept: Vec<SabrReadySegment> = []
+        for i in 0..st.ready_segments.len() {
+            if (i != idx) {
+                kept.push(SabrReadySegment {
+                    seg_num: st.ready_segments[i].seg_num,
+                    data: copy_vec_u8(st.ready_segments[i].data.view_of()),
+                })
+            }
+        }
+        st.ready_segments = kept
+        st.next_emit_seg += 1
+    }
+    emitted
+}
+
+// Streams audio segments from a live SABR session to `on_chunk`, sending raw
+// non-UTF-8 protobuf POST bodies via `cdj_tls.http_request_raw_bytes_abortable`,
+// honoring `prefer_aac` and aborting promptly when `stop_flag` is set.
+pub fn fetch_sabr_audio_stream_abortable(
+    sess: cdj_ytauth.SABRSession,
+    prefer_aac: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    on_chunk: [u8] -> bool,
+) -> Result<u64, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    let st = SabrStreamState.from_session_with_pref(sess, prefer_aac)?
+    let total_bytes: u64 = 0u64
+    let checked_header = false
+    let redirects: u64 = 0u64
+    let empties: u64 = 0u64
+
+    while (!st.eof) {
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let req_url = st.next_request_url()
+        let body_bytes = st.build_next_request_body(0)
+        let hdrs: Vec<(str, str)> = [
+            ("Content-Type", SABR_REQUEST_CONTENT_TYPE),
+            ("Accept", SABR_CONTENT_TYPE),
+            ("Accept-Encoding", "identity"),
+            ("Origin", SABR_DEFAULT_ORIGIN),
+            ("Referer", SABR_DEFAULT_REFERER),
+        ]
+        if (!st.user_agent.is_empty()) {
+            hdrs.push(("User-Agent", st.user_agent.clone()))
+        }
+        let resp = cdj_tls.http_request_raw_bytes_abortable(
+            "POST",
+            req_url,
+            hdrs.view_of(),
+            body_bytes.view_of(),
+            15000,
+            stop_flag,
+        )?
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        if (resp.status < 200 || resp.status >= 300) {
+            return .Err("SABR HTTP status ${resp.status}")
+        }
+        let ct = std.text.ascii_lower_str(resp.content_type)
+        if (!ct.is_empty() && !ct.contains(SABR_CONTENT_TYPE)) {
+            return .Err("unexpected SABR content-type: $ct")
+        }
+        let outcome = st.consume_ump_body(resp.body.view_of())?
+        let chunks = st.drain_ready_segments()
+        for ch in chunks {
+            if (!checked_header) {
+                checked_header = true
+                if (!cdj_audio.is_supported_container_header(ch.view_of())) {
+                    return .Err("unsupported SABR audio container header")
+                }
+            }
+            total_bytes += ch.len()
+            if (!on_chunk(ch.view_of())) {
+                return .Ok(total_bytes)
+            }
+        }
+        if (st.end_segment_num > 0 && vec_contains_i32(st.completed_segs.view_of(), st.end_segment_num)) {
+            st.eof = true
+            break
+        }
+        if (st.end_of_track_seen && st.has_buf_range) {
+            st.eof = true
+            break
+        }
+        if (outcome.redirected) {
+            redirects += 1u64
+            if (redirects > MAX_SABR_REDIRECTS) {
+                return .Err("too many SABR redirects")
+            }
+            continue
+        }
+        if (!outcome.got_media) {
+            empties += 1u64
+            if (empties >= MAX_SABR_EMPTY_RESPONSES) {
+                if (st.has_buf_range) {
+                    st.eof = true
+                    break
+                }
+                return .Err("SABR server returned no audio segments")
+            }
+        } else {
+            empties = 0u64
+        }
+    }
+    .Ok(total_bytes)
+}
+
+pub fn fetch_sabr_audio_stream(
+    sess: cdj_ytauth.SABRSession,
+    on_chunk: [u8] -> bool,
+) -> Result<u64, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let stop = std.sync.Atomic.new(false)
+    fetch_sabr_audio_stream_abortable(sess, false, stop, on_chunk)
+}

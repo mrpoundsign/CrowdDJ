@@ -1,0 +1,44 @@
+namespace cdj_queue
+
+// VoteSkip tracks unique chatter votes to skip the currently playing track.
+
+pub struct VoteSkip {
+    current_track_id: str
+    voters: Set<str>
+}
+
+pub fn VoteSkip.new() -> VoteSkip {
+    VoteSkip {
+        current_track_id: "",
+        voters: Set.new(),
+    }
+}
+
+pub fn VoteSkip.reset(mut v: VoteSkip, track_id: str) {
+    v.current_track_id = track_id.clone()
+    v.voters = Set.new()
+}
+
+// Records a vote from username for track_id.
+// Returns (current vote count, required votes, triggered).
+pub fn VoteSkip.cast_vote(mut v: VoteSkip, track_id: str, username: str, votes_required: i64) -> (u64, i64, bool) {
+    let clean_user = cdj_config.normalize_username(username)
+    if (clean_user.is_empty()) {
+        return (v.voters.len(), votes_required, false)
+    }
+
+    if (track_id != v.current_track_id) {
+        v.current_track_id = track_id.clone()
+        v.voters = Set.new()
+    }
+
+    let _ = v.voters.insert(move clean_user)
+    let votes = v.voters.len()
+    let needed: i64 = if (votes_required < 1) { 1 } else { votes_required }
+    let triggered = votes >= needed.to_u64()
+    (votes, needed, triggered)
+}
+
+pub fn VoteSkip.vote_count(v: VoteSkip) -> u64 {
+    v.voters.len()
+}

@@ -1,0 +1,266 @@
+namespace cdj_tls
+
+// OS-native TLS 1.2 + TLS 1.3 TCP client bridge:
+// - Linux: OpenSSL 3 via dlopen("libssl.so.3") with system CA + hostname verification.
+// - Windows: Schannel (secur32 + crypt32 + ws2_32) with Windows CertStore + hostname verification.
+
+pub shareable extern service TlsSys {
+    fn connect(@ptr host: [u8], host_len: i32, port: u16, timeout_ms: i32) -> i64 = "cdj_tls_connect"
+    fn write(handle: i64, @ptr data: [u8], len: i32) -> i32 = "cdj_tls_write"
+    fn read_raw(handle: i64, @ptr mut dst: [u8], cap: i32, timeout_ms: i32) -> i32 = "cdj_tls_read"
+    fn close(handle: i64) = "cdj_tls_close"
+    fn last_error(@ptr mut out: [u8], cap: i32) -> i32 = "cdj_tls_last_error"
+}
+
+pub fn version() -> str {
+    "0.5.0"
+}
+
+@derive(Eq, Show)
+pub enum TlsRead {
+    Data(str)
+    Timeout
+    Closed(str)
+}
+
+pub struct TlsStream {
+    priv handle: i64
+}
+
+pub fn last_error_str() -> str needs { TlsSys } {
+    let out: Vec<u8> = Vec.filled(256u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 256u64)
+    let n = TlsSys.last_error(mut dst, 256)
+    if (n <= 0) {
+        return "unknown TLS error"
+    }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        bytes.push_byte(out[i])
+    }
+    bytes.to_str() ?? "TLS error"
+}
+
+pub fn TlsStream.connect(host: str, port: u16, timeout_ms: i32) -> Result<TlsStream, str> needs { TlsSys } {
+    let hb = std.bytes.of_str(host)
+    let h = TlsSys.connect(hb.view_of(), hb.len().to_i32(), port, timeout_ms)
+    if (h <= 0) {
+        return .Err(last_error_str())
+    }
+    .Ok(TlsStream { handle: h })
+}
+
+pub fn TlsStream.write_all(s: TlsStream, data: [u8]) -> bool needs { TlsSys } {
+    if (s.handle <= 0) {
+        return false
+    }
+    if (data.len() == 0u64) {
+        return true
+    }
+    let total = data.len()
+    let sent: u64 = 0u64
+    let max_chunk: u64 = 65536u64
+    while (sent < total) {
+        let rem = total - sent
+        let chunk = if (rem > max_chunk) { max_chunk } else { rem }
+        let n = TlsSys.write(s.handle, data[sent..(sent + chunk)], chunk.to_i32())
+        if (n <= 0) {
+            return false
+        }
+        sent += n.to_u64()
+    }
+    true
+}
+
+pub fn TlsStream.write_bytes(s: TlsStream, data: [u8]) -> bool needs { TlsSys } {
+    s.write_all(data)
+}
+
+pub fn TlsStream.write_str(s: TlsStream, data: str) -> bool needs { TlsSys } {
+    if (s.handle <= 0) {
+        return false
+    }
+    let b = std.bytes.of_str(data)
+    s.write_all(b.view_of())
+}
+
+pub fn TlsStream.read_bytes_into(s: TlsStream, mut out: Vec<u8>, timeout_ms: i32) -> i32 needs { TlsSys } {
+    if (s.handle <= 0) {
+        return -1
+    }
+    let cap = out.len()
+    if (cap == 0u64) {
+        return 0
+    }
+    let dst = out.items.slice_mut(0u64, cap)
+    TlsSys.read_raw(s.handle, mut dst, cap.to_i32(), timeout_ms)
+}
+
+pub fn TlsStream.read_some(s: TlsStream, timeout_ms: i32) -> TlsRead needs { TlsSys } {
+    if (s.handle <= 0) {
+        return .Closed("closed")
+    }
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let dst = buf.items.slice_mut(0u64, 4096u64)
+    let n = TlsSys.read_raw(s.handle, mut dst, 4096, timeout_ms)
+    if (n == 0) {
+        return .Timeout
+    }
+    if (n < 0) {
+        return .Closed(last_error_str())
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        out.push_byte(buf[i])
+    }
+    .Data(out.to_str() ?? "")
+}
+
+pub fn TlsStream.close(mut s: TlsStream) needs { TlsSys } {
+    if (s.handle > 0) {
+        TlsSys.close(s.handle)
+        s.handle = 0
+    }
+}
+
+// Plain TCP wrapper over std.sys.Net + std.sys.Dns for http:// and ws:// (incl. local tests).
+pub struct PlainStream {
+    priv fd: Option<std.os.Fd>
+}
+
+pub fn PlainStream.connect(host: str, port: u16, timeout_ms: i32) -> Result<PlainStream, str> needs { std.sys.Net, std.sys.Dns } {
+    let addr_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed => .None
+    }
+    let addr = match (addr_opt) {
+        .Some(a) => a
+        .None => {
+            let hosts = try {
+                std.sys.Dns.resolve(host)?
+            } catch {
+                e => return .Err("DNS failed for ${host}: ${e}")
+            }
+            let addrs = try {
+                std.sys.SocketAddr.from_dns(hosts, port)?
+            } catch {
+                std.Malformed => return .Err("no valid socket address for ${host}")
+            }
+            if (addrs.len() == 0u64) {
+                return .Err("empty DNS result for ${host}")
+            }
+            addrs[0]
+        }
+    }
+    let tmo: Option<std.os.Timespec> = if (timeout_ms > 0) {
+        let secs = (timeout_ms / 1000).to_i64()
+        let nsecs = ((timeout_ms % 1000).to_i64()) * 1000000i64
+        .Some(std.os.Timespec { sec: secs, nsec: nsecs })
+    } else {
+        .Some(std.os.Timespec { sec: 8i64, nsec: 0i64 })
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, tmo)?
+    } catch {
+        e => return .Err("TCP connect failed: ${e}")
+    }
+    .Ok(PlainStream { fd: .Some(move fd) })
+}
+
+pub fn PlainStream.write_all(s: PlainStream, data: [u8]) -> bool needs { std.sys.Net } {
+    if (data.len() == 0u64) {
+        return true
+    }
+    let .Some(fd) = s.fd else {
+        return false
+    }
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn PlainStream.write_str(s: PlainStream, data: str) -> bool needs { std.sys.Net } {
+    let b = std.bytes.of_str(data)
+    s.write_all(b.view_of())
+}
+
+pub fn PlainStream.read_bytes_into(s: PlainStream, mut out: Vec<u8>, _timeout_ms: i32) -> i32 needs { std.sys.Net } {
+    let .Some(fd) = s.fd else {
+        return -1
+    }
+    let cap = out.len()
+    if (cap == 0u64) {
+        return 0
+    }
+    let tmp = std.bytes.Bytes.with_capacity(cap)
+    let got = try {
+        std.sys.Net.recv_upto(fd, mut tmp, cap)?
+    } catch {
+        std.sys.IoError { .. } => return -1
+    }
+    if (got == 0u64) {
+        return -1
+    }
+    let v = tmp.view_of()
+    for i in 0..got {
+        out[i] = v[i]
+    }
+    got.to_i32()
+}
+
+pub fn PlainStream.close(move s: PlainStream) needs { std.sys.Net } {
+    match (move s.fd) {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+// Unified transport enum for HTTP/HTTPS and WS/WSS clients.
+pub enum NetStream {
+    Tls(TlsStream)
+    Plain(PlainStream)
+}
+
+pub fn NetStream.connect(is_tls: bool, host: str, port: u16, timeout_ms: i32) -> Result<NetStream, str> needs { TlsSys, std.sys.Net, std.sys.Dns } {
+    if (is_tls) {
+        match (TlsStream.connect(host, port, timeout_ms)) {
+            .Ok(s) => .Ok(.Tls(s))
+            .Err(e) => .Err(e)
+        }
+    } else {
+        match (PlainStream.connect(host, port, timeout_ms)) {
+            .Ok(s) => .Ok(.Plain(s))
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+pub fn NetStream.write_all(s: NetStream, data: [u8]) -> bool needs { TlsSys, std.sys.Net } {
+    match (s) {
+        .Tls(t) => t.write_all(data)
+        .Plain(p) => p.write_all(data)
+    }
+}
+
+pub fn NetStream.write_str(s: NetStream, data: str) -> bool needs { TlsSys, std.sys.Net } {
+    let b = std.bytes.of_str(data)
+    s.write_all(b.view_of())
+}
+
+pub fn NetStream.read_bytes_into(s: NetStream, mut out: Vec<u8>, timeout_ms: i32) -> i32 needs { TlsSys, std.sys.Net } {
+    match (s) {
+        .Tls(t) => t.read_bytes_into(mut out, timeout_ms)
+        .Plain(p) => p.read_bytes_into(mut out, timeout_ms)
+    }
+}
+
+pub fn NetStream.close(move s: NetStream) needs { TlsSys, std.sys.Net } {
+    match (move s) {
+        .Tls(t) => t.close()
+        .Plain(p) => PlainStream.close(move p)
+    }
+}

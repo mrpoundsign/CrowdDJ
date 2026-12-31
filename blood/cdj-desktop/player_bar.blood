@@ -1,0 +1,207 @@
+namespace cdj_desktop
+
+// Persistent top header bar, primary 5-tab navigation strip,
+// and persistent bottom player transport bar matching CrowdDJ docshots.
+
+fn primary_tab_icon(t: PrimaryTab) -> cdj_kit.IconKind {
+    match (t) {
+        .Player => .MusicNote
+        .Settings => .Settings
+        .Connections => .Users
+        .Simulator => .Terminal
+        .Overlays => .Broadcast
+    }
+}
+
+pub fn draw_header_and_nav(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(cdj_kit.surface())
+        pad: ui.Insets.xy(14.0, 9.0)
+    })
+    let nav_st = v.style(ui.Style {
+        bg: .Some(cdj_kit.bg())
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 0.0 }
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+        color: .Some(cdj_kit.fg())
+    })
+    let open = s.cfg.accepting_requests
+
+    // Top Header Bar: Left status dot+label, Centered "CrowdDJ", Right Close/Open Requests pill button
+    v.grid("topbar", ui.Box { w: .Fill, h: .Hug, style: hdr_st }, [
+        .Fr { n: 1.0 }
+        .Fr { n: 1.0 }
+        .Fr { n: 1.0 }
+    ]) { mut v =>
+        v.row("tl", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.Start)) { mut v =>
+            let dot_col = if (open) { cdj_kit.green() } else { cdj_kit.red() }
+            let txt = if (open) { "Accepting Requests" } else { "Requests Closed" }
+            let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+            let lb_st = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                color: .Some(if (open) { cdj_kit.fg() } else { cdj_kit.muted() })
+            })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+            v.text("st_lbl", txt, lb_st)
+        }
+        v.row("tc", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.Center)) { mut v =>
+            v.text("brand", "CrowdDJ", title_st)
+        }
+        v.row("tr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+            let pill_bg = if (open) { cdj_kit.btn_bg() } else { cdj_kit.green_bg() }
+            let pill_hbg = if (open) { cdj_kit.btn_hover() } else { cdj_kit.green().with_alpha(0.25) }
+            let pill_bd = if (open) { cdj_kit.border_strong() } else { cdj_kit.green_border() }
+            let pill_dot = if (open) { cdj_kit.fg() } else { cdj_kit.green() }
+            let pill_txt = if (open) { "Close Requests" } else { "Open Requests" }
+            let pill_st = v.style(ui.Style {
+                bg: .Some(pill_bg)
+                hover_bg: .Some(pill_hbg)
+                pressed_bg: .Some(cdj_kit.inset())
+                border_w: 1.0
+                border: .Some(pill_bd)
+                corners: .Capsule
+                pad: ui.Insets.xy(12.0, 5.5)
+            })
+            let pdot_st = v.style(ui.Style { bg: .Some(pill_dot), corners: .Circle })
+            let plbl_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                color: .Some(cdj_kit.fg())
+            })
+            v.row("req_toggle", ui.Box.row(7.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(pill_st)) { mut v =>
+                v.on_click(.ToggleAcceptingRequests)
+                v.rect("pd", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: pdot_st })
+                v.text("pt", pill_txt, plbl_st)
+            }
+        }
+    }
+
+    cdj_kit.divider(mut v, "hdr_div")
+
+    // Primary 5-tab navigation bar with indigo underline on active tab
+    let tabs: Vec<PrimaryTab> = [.Player, .Settings, .Connections, .Simulator, .Overlays]
+    v.row("navtabs", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(nav_st)) { mut v =>
+        for t in tabs {
+            cdj_kit.btn(mut v, t.key(), t.label(), .NavTab, .Some(primary_tab_icon(t)), t == s.active_tab, .SelectTab(t))
+        }
+        v.space()
+    }
+    cdj_kit.divider(mut v, "nav_div")
+}
+
+pub fn draw_bottom_player_bar(s: AppState, mut v: ui.View<DesktopMsg>) {
+    cdj_kit.divider(mut v, "player_div")
+    let bar_st = v.style(ui.Style {
+        bg: .Some(cdj_kit.bg())
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 12.0 }
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(cdj_kit.fg())
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(cdj_kit.muted())
+    })
+    let time_st = cdj_kit.st_mono_muted(mut v)
+    let vol_lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(cdj_kit.fg_secondary())
+    })
+
+    let ratio: f32 = if (s.duration_ms > 0) {
+        ui.clamp01((s.elapsed_ms.to_f64() / s.duration_ms.to_f64()).to_f32())
+    } else {
+        0.0f32
+    }
+    let elapsed_str = cdj_config.format_time_ms(s.elapsed_ms)
+    let dur_str = cdj_config.format_time_ms(s.duration_ms)
+    let vol = std.num.clamp<f32>(s.cfg.volume.to_f32(), 0.0f32, 1.0f32)
+
+    let cur_opt = s.queue_mgr.current_track()
+    let now_title = match (cur_opt) {
+        .Some(tr) => tr.title.clone()
+        .None => "Nothing Playing"
+    }
+    let now_sub = match (cur_opt) {
+        .Some(tr) => {
+            if (!tr.requester.is_empty() && !tr.is_backup) {
+                if (!tr.artist.is_empty()) {
+                    "${tr.artist} • Requested by @${tr.requester}"
+                } else {
+                    "Requested by @${tr.requester}"
+                }
+            } else if (!tr.discovered_by.is_empty()) {
+                if (!tr.artist.is_empty()) {
+                    "${tr.artist} • Discovered by @${tr.discovered_by}"
+                } else {
+                    "Discovered by @${tr.discovered_by}"
+                }
+            } else if (!tr.artist.is_empty()) {
+                tr.artist.clone()
+            } else {
+                "Backup Playlist"
+            }
+        }
+        .None => "Queue a song with !sr or click Play to start backup playlist"
+    }
+
+    let time_display = if (s.is_loading) {
+        "Loading... / ${dur_str}"
+    } else {
+        "${elapsed_str} / ${dur_str}"
+    }
+    let sub_display = if (s.is_loading) {
+        "${now_sub} • Buffering..."
+    } else {
+        now_sub.clone()
+    }
+
+    v.col("player_bar", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug).with_style(bar_st)) { mut v =>
+        // Top row: full-width seek bar + MM:SS / MM:SS timestamp
+        v.row("seek_row", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.row("seek_wrap", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.seek_bar(mut v, "seek", ratio) { r => .SeekRatio(r) }
+            }
+            v.text("time_lbl", time_display, time_st)
+        }
+
+        // Bottom row: Left track meta, Centered transport controls, Right mute + volume slider
+        v.grid("ctrl_row", ui.Box { w: .Fill, h: .Hug }, [
+            .Fr { n: 1.0 }
+            .Fr { n: 1.0 }
+            .Fr { n: 1.0 }
+        ]) { mut v =>
+            // Left: optional cover art + track title + Artist • Requested by @User
+            v.row("meta_row", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.Start)) { mut v =>
+                if (cur_opt is .Some(tr)) {
+                    cdj_kit.cover_art_or_image(mut v, "np_art", tr.id, 40.0, s.thumb_textures.lookup(tr.id) ?? ui.ImageId.none())
+                }
+                v.col("meta", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug).with_align(.Start)) { mut v =>
+                    v.text("np_title", cdj_kit.safe_truncate(now_title, 44u64), title_st)
+                    v.text("np_sub", cdj_kit.safe_truncate(sub_display, 68u64), sub_st)
+                }
+            }
+
+            // Center: Play/Pause, Skip, Stop, Stop After Current indicator, Save to Backup
+            v.row("transport", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.Center)) { mut v =>
+                let pp_icon: cdj_kit.IconKind = if (s.is_playing && !s.is_paused) { .Pause } else { .Play }
+                cdj_kit.btn(mut v, "btn_pp", "", .IconBtn, .Some(pp_icon), false, .PlayPause)
+                cdj_kit.btn(mut v, "btn_skip", "", .IconBtn, .Some(.SkipForward), false, .SkipTrack)
+                cdj_kit.btn(mut v, "btn_stop", "", .IconBtn, .Some(.StopSquare), false, .StopPlayback)
+                if (s.stop_after_current) {
+                    cdj_kit.badge(mut v, "sac_badge", "Stop After", cdj_kit.amber_bg(), cdj_kit.amber(), .Some(cdj_kit.amber_border()), true)
+                }
+                cdj_kit.btn(mut v, "btn_save", "", .IconBtn, .Some(.Save), false, .SaveCurrentToBackup)
+            }
+
+            // Right: Mute icon button + Vol: slider
+            v.row("vol_area", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+                let mute_ic: cdj_kit.IconKind = if (s.muted || vol <= 0.001f32) { .VolumeMute } else { .VolumeOn }
+                cdj_kit.btn(mut v, "btn_mute", "", .IconBtn, .Some(mute_ic), s.muted, .ToggleMute)
+                v.text("vol_lbl", "Vol:", vol_lbl_st)
+                cdj_kit.slider(mut v, "vol_sl", "", vol, 0.0f32, 1.0f32, 0.01f32, 82.0f32) { val => .SetVolume(val) }
+            }
+        }
+    }
+}

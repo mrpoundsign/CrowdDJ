@@ -1,0 +1,317 @@
+namespace cdj_desktop
+
+// Player tab with Queue, History, and Unplayable sub-tabs,
+// matching docs/screenshots/player-{queue,history,unplayable}.png.
+
+fn track_meta_line(tr: cdj_config.Track, include_duration: bool) -> str {
+    let parts: Vec<str> = []
+    if (!tr.artist.is_empty()) {
+        parts.push(tr.artist.clone())
+    }
+    if (include_duration && tr.duration_ms > 0) {
+        parts.push(cdj_config.format_time_ms(tr.duration_ms))
+    }
+    if (!tr.requester.is_empty() && !tr.is_backup) {
+        parts.push("Requested by @${tr.requester}")
+    }
+    if (!tr.discovered_by.is_empty()) {
+        parts.push("Discovered by @${tr.discovered_by}")
+    }
+    if (parts.is_empty()) {
+        return "Backup Playlist"
+    }
+    std.text.join(parts, " • ")
+}
+
+fn draw_player_toolbar(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let unp_count = s.unplayable.len()
+    v.row("ptoolbar", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        cdj_kit.sub_tab(mut v, "sub_queue", "Queue", s.player_sub == .Queue, .Normal, .SelectPlayerSub(.Queue))
+        cdj_kit.sub_tab(mut v, "sub_hist", "History", s.player_sub == .History, .Normal, .SelectPlayerSub(.History))
+        let unp_lbl = if (unp_count > 0u64) { "Unplayable (${unp_count})" } else { "Unplayable" }
+        let unp_tone: cdj_kit.SubTabTone = if (unp_count > 0u64 && s.player_sub != .Unplayable) { .Amber } else { .Normal }
+        cdj_kit.sub_tab(mut v, "sub_unp", unp_lbl, s.player_sub == .Unplayable, unp_tone, .SelectPlayerSub(.Unplayable))
+        v.space()
+        cdj_kit.checkbox(mut v, "chk_approve", "Approve requests first", s.cfg.approve_requests_first, .ToggleApproveFirst)
+        cdj_kit.btn(mut v, "btn_help", "", .IconBtn, .Some(.HelpCircle), false, .ToggleHelpModal)
+    }
+
+    // Quick-add media row
+    v.row("quick_add", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        cdj_kit.text_input_submit(
+            mut v,
+            "qa_in",
+            "Paste a YouTube link or video ID",
+            s.quick_add_text,
+            .Fill,
+            { move txt => .SetQuickAdd(txt) },
+            .SubmitQuickAdd,
+            .None,
+        )
+        cdj_kit.btn(mut v, "qa_btn", "Add media", .Primary, .Some(.Plus), false, .SubmitQuickAdd)
+    }
+}
+
+fn draw_queue_subtab(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let snap = s.queue_mgr.snapshot()
+    let title_st = cdj_kit.st_title(mut v)
+    let muted_st = cdj_kit.st_muted(mut v)
+    let idx_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(cdj_kit.muted())
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(cdj_kit.surface())
+        hover_bg: .Some(cdj_kit.card_bg())
+        border_w: 1.0
+        border: .Some(cdj_kit.border_subtle())
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+
+    // PENDING APPROVAL (N)
+    if (!snap.approval_queue.is_empty()) {
+        cdj_kit.section_label(mut v, "appr_hdr", "PENDING APPROVAL (${snap.approval_queue.len()})", { mut _v => () })
+        for i in 0..snap.approval_queue.len() {
+            let tr = snap.approval_queue[i]
+            let tid = tr.id.clone()
+            let tuser = tr.requester.clone()
+            v.row("appr_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                cdj_kit.cover_art_or_image(mut v, "art", tr.id, 42.0, s.thumb_textures.lookup(tr.id) ?? ui.ImageId.none())
+                v.col("meta", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.text("t", cdj_kit.safe_truncate(tr.title, 64u64), title_st)
+                    v.text("m", cdj_kit.safe_truncate(track_meta_line(tr, true), 90u64), muted_st)
+                }
+                cdj_kit.btn(mut v, "ok", "Approve", .Primary, .Some(.Check), false, .ApproveRequest(tid.clone()))
+                cdj_kit.btn(mut v, "rej", "Reject", .Secondary, .Some(.Close), false, .RejectRequest(tid.clone()))
+                cdj_kit.btn(mut v, "ban", "Ban", .Secondary, .Some(.Ban), false, .BanRequestUser(tid, tuser))
+            }
+        }
+    }
+
+    // UP NEXT header + overflow menu
+    cdj_kit.section_label(mut v, "upnext_hdr", "UP NEXT") { mut v =>
+        v.col("menu_wrap", ui.Box.col(2.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            cdj_kit.btn(mut v, "more_btn", "", .IconBtn, .Some(.MoreVertical), s.open_dd == .QueueMenu, .ToggleDropdown(.QueueMenu))
+            if (s.open_dd == .QueueMenu) {
+                let menu_st = v.style(ui.Style {
+                    bg: .Some(cdj_kit.card_elevated())
+                    border_w: 1.0
+                    border: .Some(cdj_kit.border_strong())
+                    radius: 7.0
+                    pad: ui.Insets.all(6.0)
+                    shadow_blur: 14.0
+                    shadow_dy: 6.0
+                    shadow_alpha: 0.44
+                    overlay: true
+                    blocks_input: true
+                })
+                v.col("qmenu", ui.Box.col(4.0).with_w(.Fixed { pt: 170.0 }).with_h(.Hug).with_style(menu_st)) { mut v =>
+                    cdj_kit.btn(mut v, "m_shuf", "Shuffle Backup", .Ghost, .Some(.Refresh), false, .ShuffleBackupNow)
+                    cdj_kit.btn(mut v, "m_clr", "Clear Request Queue", .Danger, .Some(.Trash), false, .ClearAllRequests)
+                }
+            }
+        }
+    }
+
+    if (snap.request_queue.is_empty()) {
+        v.row("upnext_empty", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_pad_xy(10.0, 10.0)) { mut v =>
+            v.text("em", "No viewer requests queued. Songs will play from your backup playlist.", muted_st)
+        }
+    } else {
+        for i in 0..snap.request_queue.len() {
+            let tr = snap.request_queue[i]
+            let tid = tr.id.clone()
+            v.row("req_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                v.row("num_box", ui.Box.row(0.0).with_w(.Fixed { pt: 26.0 }).with_h(.Hug).with_align(.Center)) { mut v =>
+                    v.text("num", "#${i + 1u64}", idx_st)
+                }
+                cdj_kit.cover_art_or_image(mut v, "art", tr.id, 42.0, s.thumb_textures.lookup(tr.id) ?? ui.ImageId.none())
+                v.col("meta", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.text("t", cdj_kit.safe_truncate(tr.title, 64u64), title_st)
+                    v.text("m", cdj_kit.safe_truncate(track_meta_line(tr, true), 90u64), muted_st)
+                }
+                cdj_kit.btn(mut v, "play", "", .IconBtn, .Some(.Play), false, .PlayRequestNow(tid.clone()))
+                cdj_kit.btn(mut v, "save", "", .IconBtn, .Some(.Save), false, .SaveRequestToBackup(tid.clone()))
+                cdj_kit.btn(mut v, "bump", "", .IconBtn, .Some(.ArrowUp), false, .BumpRequest(tid.clone()))
+                cdj_kit.btn(mut v, "del", "", .IconBtn, .Some(.Trash), false, .RemoveRequest(tid))
+            }
+        }
+    }
+
+    // Amber unplayable warning banner when N > 0
+    if (!s.unplayable.is_empty()) {
+        cdj_kit.banner(
+            mut v,
+            "unp_warn",
+            "${s.unplayable.len()} song(s) could not be played (e.g. region or availability issues).",
+            true,
+            "Review & Remove",
+            .SelectPlayerSub(.Unplayable),
+        )
+    }
+
+    // THEN FROM YOUR BACKUP PLAYLIST (N) + Local File button
+    cdj_kit.section_label(mut v, "bak_hdr", "THEN FROM YOUR BACKUP PLAYLIST (${snap.backup_queue.len()})") { mut v =>
+        cdj_kit.btn(mut v, "btn_local", "+ Local File", .Secondary, .Some(.Folder), false, .PickLocalFile)
+    }
+
+    // Filter bar
+    v.row("bak_filter_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        draw_icon_in_box(mut v, "s_ic", .Search, 14.0, cdj_kit.muted())
+        cdj_kit.text_input(
+            mut v,
+            "bak_filter",
+            "Filter backup playlist by title, artist, or discoverer...",
+            s.backup_filter,
+            .Fill,
+        ) { move txt => .SetBackupFilter(txt) }
+        cdj_kit.btn(mut v, "bak_clr", "", .IconBtn, .Some(.Close), false, .ClearBackupFilter)
+    }
+
+    // Filtered backup track rows
+    let q = std.text.ascii_lower_str(s.backup_filter.trim())
+    let shown: u64 = 0u64
+    let matched: u64 = 0u64
+    let limit: u64 = if (s.show_all_backup) { 500u64 } else { 40u64 }
+    for i in 0..snap.backup_queue.len() {
+        let tr = snap.backup_queue[i]
+        let ok = if (q.is_empty()) {
+            true
+        } else {
+            let hay = std.text.ascii_lower_str("${tr.title} ${tr.artist} ${tr.discovered_by}")
+            hay.contains(q)
+        }
+        if (!ok) { continue }
+        matched += 1u64
+        if (shown >= limit) { continue }
+        shown += 1u64
+        let tid = tr.id.clone()
+        v.row("bak_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+            cdj_kit.cover_art_or_image(mut v, "art", tr.id, 42.0, s.thumb_textures.lookup(tr.id) ?? ui.ImageId.none())
+            v.col("meta", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("t", cdj_kit.safe_truncate(tr.title, 64u64), title_st)
+                v.text("m", cdj_kit.safe_truncate(track_meta_line(tr, false), 90u64), muted_st)
+            }
+            cdj_kit.btn(mut v, "play", "", .IconBtn, .Some(.Play), false, .PlayBackupNow(tid.clone()))
+            cdj_kit.btn(mut v, "add", "", .IconBtn, .Some(.Plus), false, .AddBackupToQueue(tid.clone()))
+            cdj_kit.btn(mut v, "del", "", .IconBtn, .Some(.Trash), false, .RemoveBackupTrack(tid))
+        }
+    }
+    if (matched == 0u64) {
+        let msg = if (snap.backup_queue.is_empty()) {
+            "Your backup playlist is empty. Import a YouTube playlist in Settings or click + Local File."
+        } else {
+            "No backup tracks match \"${s.backup_filter}\"."
+        }
+        v.text("bak_empty", msg, muted_st)
+    } else if (matched > shown) {
+        v.row("bak_more", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_justify(.Center)) { mut v =>
+            cdj_kit.btn(mut v, "show_all", "Show all ${matched} tracks", .Secondary, .None, false, .ToggleShowMoreBackup)
+        }
+    }
+}
+
+fn draw_icon_in_box(mut v: ui.View<DesktopMsg>, key: str, kind: cdj_kit.IconKind, sz: f32, col: ui.Color) {
+    v.row(key, ui.Box.row(0.0).with_w(.Fixed { pt: sz + 4.0 }).with_h(.Hug).with_align(.Center).with_justify(.Center)) { mut v =>
+        cdj_kit.draw_icon(mut v, "ic", kind, sz, col)
+    }
+}
+
+fn draw_history_subtab(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let snap = s.queue_mgr.snapshot()
+    let title_st = cdj_kit.st_title(mut v)
+    let muted_st = cdj_kit.st_muted(mut v)
+    let row_st = v.style(ui.Style {
+        bg: .Some(cdj_kit.surface())
+        border_w: 1.0
+        border: .Some(cdj_kit.border_subtle())
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+
+    cdj_kit.section_label(mut v, "hist_hdr", "PLAYED HISTORY", { mut _v => () })
+    if (snap.history.is_empty()) {
+        v.text("hist_empty", "No tracks played yet this session.", muted_st)
+        return
+    }
+    for i in 0..snap.history.len() {
+        let tr = snap.history[i]
+        let tid = tr.id.clone()
+        v.row("hist_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+            cdj_kit.cover_art_or_image(mut v, "art", tr.id, 42.0, s.thumb_textures.lookup(tr.id) ?? ui.ImageId.none())
+            v.col("meta", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("t", cdj_kit.safe_truncate(tr.title, 64u64), title_st)
+                v.text("m", cdj_kit.safe_truncate(track_meta_line(tr, true), 90u64), muted_st)
+            }
+            cdj_kit.btn(mut v, "save", "Save to Backup", .Secondary, .Some(.Save), false, .SaveHistoryToBackup(tid.clone()))
+            cdj_kit.btn(mut v, "req", "Re-queue", .Secondary, .Some(.History), false, .RequeueHistoryTrack(tid))
+        }
+    }
+}
+
+fn draw_unplayable_subtab(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let title_st = cdj_kit.st_title(mut v)
+    let muted_st = cdj_kit.st_muted(mut v)
+    let reason_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(cdj_kit.fg_secondary())
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(cdj_kit.surface())
+        border_w: 1.0
+        border: .Some(cdj_kit.border_subtle())
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 12.0)
+    })
+
+    cdj_kit.section_label(mut v, "unp_hdr", "UNPLAYABLE SONGS (${s.unplayable.len()})") { mut v =>
+        cdj_kit.btn(mut v, "unp_requeue_all", "Re-queue All", .Secondary, .Some(.History), false, .RequeueAllUnplayable)
+        cdj_kit.btn(mut v, "unp_copy_all", "Copy List", .Secondary, .Some(.Copy), false, .CopyAllUnplayable)
+        cdj_kit.btn(mut v, "unp_clear_all", "Clear All", .Secondary, .Some(.Trash), false, .ClearAllUnplayable)
+    }
+
+    v.text("unp_desc", "Songs that failed to play (e.g. region restrictions, unavailable, deleted, or private videos) are listed here so you can remove them from your YouTube playlist and click Reload, or remove/block them below.", muted_st)
+
+    if (s.unplayable.is_empty()) {
+        v.text("unp_empty", "No unplayable songs recorded.", muted_st)
+        return
+    }
+    for i in 0..s.unplayable.len() {
+        let u = s.unplayable[i]
+        let uid = u.id.clone()
+        let src_lbl = if (u.is_backup) { "Backup Playlist" } else if (!u.requester.is_empty()) { "@${u.requester}" } else { "Request" }
+        let meta = if (!u.artist.is_empty()) { "${u.artist} • ${src_lbl} • ${u.id}" } else { "${src_lbl} • ${u.id}" }
+        let reason_txt = if (u.fail_count > 1) {
+            "Reason: ${u.reason} (Failed x${u.fail_count})"
+        } else {
+            "Reason: ${u.reason}"
+        }
+        v.row("unp_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+            cdj_kit.cover_art_or_image(mut v, "art", u.id, 42.0, s.thumb_textures.lookup(u.id) ?? ui.ImageId.none())
+            v.col("meta", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("t", cdj_kit.safe_truncate(u.title, 64u64), title_st)
+                v.text("m", cdj_kit.safe_truncate(meta, 90u64), muted_st)
+                v.text("r", cdj_kit.safe_truncate(reason_txt, 100u64), reason_st)
+            }
+            cdj_kit.btn(mut v, "cp", "", .IconBtn, .Some(.Copy), false, .CopyUnplayable(uid.clone()))
+            cdj_kit.btn(mut v, "rq", "Re-queue", .Secondary, .Some(.History), false, .RequeueUnplayable(uid.clone()))
+            cdj_kit.btn(mut v, "blk", "Block", .Secondary, .Some(.Close), false, .BlockUnplayable(uid.clone()))
+            cdj_kit.btn(mut v, "rm", "Remove", .Secondary, .Some(.Trash), false, .RemoveUnplayable(uid))
+        }
+    }
+}
+
+pub fn draw_player_view(s: AppState, mut v: ui.View<DesktopMsg>) {
+    v.col("player_tab", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill).with_pad_all(12.0)) { mut v =>
+        draw_player_toolbar(s, mut v)
+        cdj_kit.divider(mut v, "pt_div")
+        v.scroll("player_sc", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            match (s.player_sub) {
+                .Queue => draw_queue_subtab(s, mut v)
+                .History => draw_history_subtab(s, mut v)
+                .Unplayable => draw_unplayable_subtab(s, mut v)
+            }
+        }
+    }
+}

@@ -1,0 +1,509 @@
+namespace cdj_queue
+
+// QueueManager coordinates the active request queue, approval queue, backup playlist,
+// and playback history (max 100) with full PR #13 origin metadata preservation.
+
+pub fn version() -> str {
+    cdj_config.version()
+}
+
+pub const MAX_HISTORY: u64 = 100
+
+pub enum QueueError {
+    QueueFull,
+    UserLimitReached,
+    TrackNotFound,
+    RequestsDisabled,
+    UserLevelTooLow,
+}
+
+pub struct QueueSnapshot {
+    current_track: Option<cdj_config.Track>
+    is_playing_backup: bool
+    request_queue: Vec<cdj_config.Track>
+    backup_queue: Vec<cdj_config.Track>
+    backup_index: u64
+    approval_queue: Vec<cdj_config.Track>
+    history: Vec<cdj_config.Track>
+    total_request_count: u64
+    total_backup_count: u64
+}
+
+pub struct QueueManager {
+    requests: Vec<cdj_config.Track>
+    backup: Vec<cdj_config.Track>
+    backup_index: u64
+    approval: Vec<cdj_config.Track>
+    history: Vec<cdj_config.Track>
+    current_track: Option<cdj_config.Track>
+    is_playing_backup: bool
+    cfg: cdj_config.Config
+    rng_state: u64
+}
+
+// Deterministic SplitMix64 PRNG step for reproducible backup playlist shuffling.
+@overflow(wrap)
+priv fn next_rng(mut mgr: QueueManager) -> u64 {
+    mgr.rng_state = mgr.rng_state + 0x9e3779b97f4a7c15u64
+    let z = mgr.rng_state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+priv fn shuffle_tracks(mut mgr: QueueManager) {
+    let n = mgr.backup.len()
+    if (n <= 1u64) {
+        return
+    }
+    let i: u64 = n - 1u64
+    while (i > 0u64) {
+        let j = next_rng(mut mgr) % (i + 1u64)
+        if (i != j) {
+            let tmp = cdj_config.clone_track(mgr.backup[i])
+            mgr.backup[i] = cdj_config.clone_track(mgr.backup[j])
+            mgr.backup[j] = tmp
+        }
+        i -= 1u64
+    }
+}
+
+priv fn clone_track_vec(src: [cdj_config.Track]) -> Vec<cdj_config.Track> {
+    let out: Vec<cdj_config.Track> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(cdj_config.clone_track(src[i]))
+    }
+    out
+}
+
+priv fn remove_at(mut vec: Vec<cdj_config.Track>, idx: u64) -> cdj_config.Track {
+    let removed = cdj_config.clone_track(vec[idx])
+    let next: Vec<cdj_config.Track> = Vec.with_capacity(vec.len() - 1u64)
+    for i in 0..vec.len() {
+        if (i != idx) {
+            next.push(cdj_config.clone_track(vec[i]))
+        }
+    }
+    vec = next
+    removed
+}
+
+pub fn QueueManager.new(move cfg: cdj_config.Config) -> QueueManager {
+    QueueManager {
+        requests: [],
+        backup: [],
+        backup_index: 0u64,
+        approval: [],
+        history: [],
+        current_track: .None,
+        is_playing_backup: false,
+        cfg: cfg,
+        rng_state: 0x2545f4914f6cdd1du64,
+    }
+}
+
+pub fn QueueManager.with_seed(move cfg: cdj_config.Config, seed: u64) -> QueueManager {
+    let s = if (seed == 0u64) { 0x2545f4914f6cdd1du64 } else { seed }
+    QueueManager {
+        requests: [],
+        backup: [],
+        backup_index: 0u64,
+        approval: [],
+        history: [],
+        current_track: .None,
+        is_playing_backup: false,
+        cfg: cfg,
+        rng_state: s,
+    }
+}
+
+pub fn QueueManager.set_config(mut mgr: QueueManager, move cfg: cdj_config.Config) {
+    mgr.cfg = cfg
+}
+
+// Validates and enqueues a viewer request.
+// Returns (1-based position in target queue, needs_approval).
+pub fn QueueManager.add_request(
+    mut mgr: QueueManager,
+    move track: cdj_config.Track,
+    requester_roles: [str],
+    now_ms: i64 = 0,
+) -> (u64, bool) fails { QueueError } {
+    // 1. Check if requests are open
+    if (!mgr.cfg.accepting_requests) {
+        fail .RequestsDisabled
+    }
+
+    // 2. Check user level requirement
+    if (!cdj_config.meets_user_level(requester_roles, mgr.cfg.minimum_user_level)) {
+        fail .UserLevelTooLow
+    }
+
+    // 3. Check queue size limit
+    if (mgr.cfg.queue_limit > 0 && mgr.requests.len() >= mgr.cfg.queue_limit.to_u64()) {
+        fail .QueueFull
+    }
+
+    // 4. Check user active request limit (paid or exempt roles bypass)
+    let is_exempt = track.paid || cdj_config.meets_user_level(requester_roles, mgr.cfg.exempt_user_level)
+    if (!is_exempt) {
+        let user_clean = cdj_config.normalize_username(track.requester)
+        let user_count: u64 = 0u64
+        for i in 0..mgr.requests.len() {
+            if (cdj_config.normalize_username(mgr.requests[i].requester) == user_clean) {
+                user_count += 1u64
+            }
+        }
+        if (mgr.cfg.max_free_requests_per_user > 0 && user_count >= mgr.cfg.max_free_requests_per_user.to_u64()) {
+            fail .UserLimitReached
+        }
+    }
+
+    let item = track
+    item.is_backup = false
+    if (now_ms > 0) {
+        item.added_at_ms = now_ms
+    }
+
+    // 5. Approval queue check
+    if (mgr.cfg.approve_requests_first && !item.paid) {
+        mgr.approval.push(move item)
+        return (mgr.approval.len(), true)
+    }
+
+    // 6. Direct addition to active request queue
+    mgr.requests.push(move item)
+    (mgr.requests.len(), false)
+}
+
+// Directly enqueues a track from the streamer UI, bypassing viewer gates.
+pub fn QueueManager.add_streamer_request(
+    mut mgr: QueueManager,
+    move track: cdj_config.Track,
+    now_ms: i64 = 0,
+) -> u64 {
+    let item = track
+    if (item.requester.is_empty()) {
+        item.requester = "Streamer"
+    }
+    if (item.requester_role.is_empty()) {
+        item.requester_role = cdj_config.USER_LEVEL_BROADCASTER
+    }
+    item.paid = true
+    item.is_backup = false
+    if (now_ms > 0) {
+        item.added_at_ms = now_ms
+    }
+    mgr.requests.push(move item)
+    mgr.requests.len()
+}
+
+pub fn QueueManager.add_backup_track(mut mgr: QueueManager, move track: cdj_config.Track) {
+    let item = track
+    item.is_backup = true
+    if (item.requester.is_empty()) {
+        item.requester = "Backup Playlist"
+    }
+    mgr.backup.push(move item)
+}
+
+pub fn QueueManager.approve(mut mgr: QueueManager, track_id: str) -> cdj_config.Track fails { QueueError } {
+    for i in 0..mgr.approval.len() {
+        if (mgr.approval[i].id == track_id) {
+            let moved = remove_at(mut mgr.approval, i)
+            let ret = cdj_config.clone_track(moved)
+            mgr.requests.push(move moved)
+            return ret
+        }
+    }
+    fail .TrackNotFound
+}
+
+pub fn QueueManager.reject(mut mgr: QueueManager, track_id: str) -> cdj_config.Track fails { QueueError } {
+    for i in 0..mgr.approval.len() {
+        if (mgr.approval[i].id == track_id) {
+            return remove_at(mut mgr.approval, i)
+        }
+    }
+    fail .TrackNotFound
+}
+
+pub fn QueueManager.remove_request(mut mgr: QueueManager, track_id: str) -> cdj_config.Track fails { QueueError } {
+    for i in 0..mgr.requests.len() {
+        if (mgr.requests[i].id == track_id) {
+            return remove_at(mut mgr.requests, i)
+        }
+    }
+    fail .TrackNotFound
+}
+
+pub fn QueueManager.remove_user_last_request(mut mgr: QueueManager, username: str) -> cdj_config.Track fails { QueueError } {
+    let user_clean = cdj_config.normalize_username(username)
+    let len = mgr.requests.len()
+    let idx: u64 = len
+    while (idx > 0u64) {
+        let i = idx - 1u64
+        if (cdj_config.normalize_username(mgr.requests[i].requester) == user_clean) {
+            return remove_at(mut mgr.requests, i)
+        }
+        idx -= 1u64
+    }
+    fail .TrackNotFound
+}
+
+pub fn QueueManager.bump_to_top(mut mgr: QueueManager, track_id: str) fails { QueueError } {
+    for i in 0..mgr.requests.len() {
+        if (mgr.requests[i].id == track_id) {
+            if (i == 0u64) {
+                return
+            }
+            let target = cdj_config.clone_track(mgr.requests[i])
+            let next: Vec<cdj_config.Track> = Vec.with_capacity(mgr.requests.len())
+            next.push(move target)
+            for j in 0..mgr.requests.len() {
+                if (j != i) {
+                    next.push(cdj_config.clone_track(mgr.requests[j]))
+                }
+            }
+            mgr.requests = next
+            return
+        }
+    }
+    fail .TrackNotFound
+}
+
+pub fn QueueManager.clear_requests(mut mgr: QueueManager) -> u64 {
+    let count = mgr.requests.len()
+    mgr.requests.clear()
+    count
+}
+
+pub fn QueueManager.set_backup_playlist(mut mgr: QueueManager, tracks: [cdj_config.Track], shuffle: bool) {
+    let filtered: Vec<cdj_config.Track> = Vec.with_capacity(tracks.len())
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        if (cdj_config.is_video_blacklisted(mgr.cfg, t.id, t.webpage_url)) {
+            continue
+        }
+        let cp = cdj_config.clone_track(t)
+        cp.is_backup = true
+        if (cp.requester.is_empty()) {
+            cp.requester = "Backup Playlist"
+        }
+        filtered.push(move cp)
+    }
+
+    mgr.backup = filtered
+    mgr.backup_index = 0u64
+
+    if (shuffle && mgr.backup.len() > 1u64) {
+        shuffle_tracks(mut mgr)
+    }
+
+    if mgr.current_track is .Some(cur) {
+        if (cur.is_backup && mgr.backup.len() > 1u64 && mgr.backup[0u64].id == cur.id) {
+            mgr.backup_index = 1u64
+        }
+    }
+}
+
+pub fn QueueManager.remove_backup_track(mut mgr: QueueManager, track_id: str) -> bool {
+    if (track_id.is_empty() || mgr.backup.is_empty()) {
+        return false
+    }
+    let next: Vec<cdj_config.Track> = Vec.with_capacity(mgr.backup.len())
+    let removed = false
+    for i in 0..mgr.backup.len() {
+        let t = mgr.backup[i]
+        let is_match = t.id == track_id || t.webpage_url == track_id
+        if (is_match) {
+            removed = true
+            if (i < mgr.backup_index) {
+                mgr.backup_index -= 1u64
+            }
+        } else {
+            next.push(cdj_config.clone_track(t))
+        }
+    }
+    if (!removed) {
+        return false
+    }
+    mgr.backup = next
+    if (mgr.backup.is_empty()) {
+        mgr.backup_index = 0u64
+    } else if (mgr.backup_index >= mgr.backup.len()) {
+        mgr.backup_index = mgr.backup.len() - 1u64
+    }
+    true
+}
+
+pub fn QueueManager.has_backup_track(mgr: QueueManager, track_id: str) -> bool {
+    if (track_id.is_empty()) {
+        return false
+    }
+    for i in 0..mgr.backup.len() {
+        if (mgr.backup[i].id == track_id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn QueueManager.shuffle_backup(mut mgr: QueueManager) {
+    if (mgr.backup.len() > 1u64) {
+        shuffle_tracks(mut mgr)
+        mgr.backup_index = 0u64
+    }
+}
+
+// Determines the next song to play.
+// Returns (next_track, interrupt_backup).
+pub fn QueueManager.next_track(mut mgr: QueueManager) -> (Option<cdj_config.Track>, bool) {
+    if (!mgr.requests.is_empty()) {
+        let t = remove_at(mut mgr.requests, 0u64)
+        let interrupt = mgr.is_playing_backup && mgr.cfg.requests_cut_in
+        return (.Some(t), interrupt)
+    }
+
+    if (!mgr.backup.is_empty()) {
+        if (mgr.backup_index >= mgr.backup.len()) {
+            mgr.backup_index = 0u64
+            if (mgr.cfg.shuffle_backup && mgr.backup.len() > 1u64) {
+                shuffle_tracks(mut mgr)
+            }
+        }
+        let t = cdj_config.clone_track(mgr.backup[mgr.backup_index])
+        mgr.backup_index += 1u64
+        return (.Some(t), false)
+    }
+
+    (.None, false)
+}
+
+pub fn QueueManager.set_current_track(mut mgr: QueueManager, move track: Option<cdj_config.Track>) {
+    if mgr.current_track is .Some(prev) {
+        let next_hist: Vec<cdj_config.Track> = Vec.with_capacity(MAX_HISTORY)
+        next_hist.push(cdj_config.clone_track(prev))
+        let limit = if (mgr.history.len() < MAX_HISTORY - 1u64) { mgr.history.len() } else { MAX_HISTORY - 1u64 }
+        for i in 0..limit {
+            next_hist.push(cdj_config.clone_track(mgr.history[i]))
+        }
+        mgr.history = next_hist
+    }
+
+    if track is .Some(cur) {
+        mgr.is_playing_backup = cur.is_backup
+        mgr.current_track = .Some(cur)
+    } else {
+        mgr.is_playing_backup = false
+        mgr.current_track = .None
+    }
+}
+
+pub fn QueueManager.discard_current_track(mut mgr: QueueManager) {
+    mgr.current_track = .None
+    mgr.is_playing_backup = false
+}
+
+// Re-queues the currently playing track without pushing it to history.
+// Backup tracks step backup_index back by 1 when matching the just-consumed entry;
+// viewer/streamer requests are prepended at index 0 unless already present in requests.
+pub fn QueueManager.requeue_current_track(mut mgr: QueueManager) {
+    if mgr.current_track is .Some(cur) {
+        let copy = cdj_config.clone_track(cur)
+        mgr.current_track = .None
+        mgr.is_playing_backup = false
+        if (copy.is_backup) {
+            if (mgr.backup_index > 0u64 && mgr.backup_index <= mgr.backup.len() && mgr.backup[mgr.backup_index - 1u64].id == copy.id) {
+                mgr.backup_index -= 1u64
+            }
+        } else {
+            let exists = for i in 0..mgr.requests.len() {
+                if (mgr.requests[i].id == copy.id) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if (!exists) {
+                let next: Vec<cdj_config.Track> = Vec.with_capacity(mgr.requests.len() + 1u64)
+                next.push(move copy)
+                for i in 0..mgr.requests.len() {
+                    next.push(cdj_config.clone_track(mgr.requests[i]))
+                }
+                mgr.requests = next
+            }
+        }
+    } else {
+        mgr.is_playing_backup = false
+    }
+}
+
+pub fn QueueManager.current_track(mgr: QueueManager) -> Option<cdj_config.Track> {
+    if mgr.current_track is .Some(t) {
+        return .Some(cdj_config.clone_track(t))
+    }
+    .None
+}
+
+pub fn QueueManager.get_user_active_request_count(mgr: QueueManager, username: str) -> u64 {
+    let user_clean = cdj_config.normalize_username(username)
+    let count: u64 = 0u64
+    for i in 0..mgr.requests.len() {
+        if (cdj_config.normalize_username(mgr.requests[i].requester) == user_clean) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+// Returns (1-based queue position, estimated wait ms, matching track, found).
+pub fn QueueManager.get_estimated_wait_time(mgr: QueueManager, username: str) -> (u64, i64, Option<cdj_config.Track>, bool) {
+    let user_clean = cdj_config.normalize_username(username)
+    let total_wait: i64 = 0
+    if mgr.current_track is .Some(cur) {
+        total_wait += cur.duration_ms
+    }
+    for i in 0..mgr.requests.len() {
+        let t = mgr.requests[i]
+        if (cdj_config.normalize_username(t.requester) == user_clean) {
+            return (i + 1u64, total_wait, .Some(cdj_config.clone_track(t)), true)
+        }
+        total_wait += t.duration_ms
+    }
+    (0u64, 0, .None, false)
+}
+
+pub fn QueueManager.next_up_track(mgr: QueueManager) -> Option<cdj_config.Track> {
+    if (!mgr.requests.is_empty()) {
+        return .Some(cdj_config.clone_track(mgr.requests[0u64]))
+    }
+    if (!mgr.backup.is_empty()) {
+        let idx = if (mgr.backup_index >= mgr.backup.len()) { 0u64 } else { mgr.backup_index }
+        return .Some(cdj_config.clone_track(mgr.backup[idx]))
+    }
+    .None
+}
+
+pub fn QueueManager.snapshot(mgr: QueueManager) -> QueueSnapshot {
+    let req_copy = clone_track_vec(mgr.requests.view_of())
+    let back_copy = clone_track_vec(mgr.backup.view_of())
+    let app_copy = clone_track_vec(mgr.approval.view_of())
+    let hist_copy = clone_track_vec(mgr.history.view_of())
+    let cur_copy: Option<cdj_config.Track> = if mgr.current_track is .Some(t) {
+        .Some(cdj_config.clone_track(t))
+    } else {
+        .None
+    }
+    QueueSnapshot {
+        current_track: cur_copy,
+        is_playing_backup: mgr.is_playing_backup,
+        request_queue: req_copy,
+        backup_queue: back_copy,
+        backup_index: mgr.backup_index,
+        approval_queue: app_copy,
+        history: hist_copy,
+        total_request_count: mgr.requests.len(),
+        total_backup_count: mgr.backup.len(),
+    }
+}

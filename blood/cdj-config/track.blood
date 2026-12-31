@@ -1,0 +1,95 @@
+namespace cdj_config
+
+// Canonical Track model shared across all CrowdDJ Blood packages.
+// Includes all PR #13 TownCrier origin metadata fields for deferred plugin triggers.
+
+@derive(std.Json, std.Eq)
+pub struct Track {
+    id: str = ""
+    title: str = ""
+    artist: str = ""
+    duration_ms: i64 = 0
+    thumbnail_url: str = ""
+    webpage_url: str = ""
+    @std.Json(omit_empty) stream_url: str = ""
+    requester: str = ""
+    requester_role: str = ""
+    @std.Json(omit_empty) discovered_by: str = ""
+    is_backup: bool = false
+    paid: bool = false
+    category: str = ""
+    view_count: i64 = 0
+    like_count: i64 = 0
+    tags: Vec<str> = []
+    added_at_ms: i64 = 0
+
+    // Optional TownCrier origin metadata for deferred plugin triggers (approval, start, skip, fail).
+    @std.Json(omit_empty) origin_platform: str = ""
+    @std.Json(omit_empty) origin_channel: str = ""
+    @std.Json(omit_empty) origin_user_id: str = ""
+    @std.Json(omit_empty) origin_display_name: str = ""
+    @std.Json(omit_empty) origin_message_id: str = ""
+    @std.Json(omit_empty) origin_reward_id: str = ""
+    @std.Json(omit_empty) origin_reward_title: str = ""
+    @std.Json(omit_empty) origin_redemption_id: str = ""
+    @std.Json(omit_empty) request_query: str = ""
+}
+
+pub fn empty_track() -> Track {
+    Track {}
+}
+
+pub fn format_time_ms(ms: i64) -> str {
+    let total_sec: i64 = if (ms <= 0) { 0 } else { ms / 1000 }
+    let hrs = total_sec / 3600
+    let mins = (total_sec % 3600) / 60
+    let secs = total_sec % 60
+    let out = ""
+    if (hrs > 0) {
+        std.text.push_u64_pad_start(mut out, hrs.to_u64(), 2u64, std.text.Char('0'))
+        out.push(":")
+    }
+    std.text.push_u64_pad_start(mut out, mins.to_u64(), 2u64, std.text.Char('0'))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, secs.to_u64(), 2u64, std.text.Char('0'))
+    out
+}
+
+pub fn Track.duration_string(t: Track) -> str {
+    format_time_ms(t.duration_ms)
+}
+
+pub fn clone_track(t: Track) -> Track {
+    let tags: Vec<str> = Vec.with_capacity(t.tags.len())
+    for i in 0..t.tags.len() {
+        tags.push(t.tags[i].clone())
+    }
+    Track {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        duration_ms: t.duration_ms,
+        thumbnail_url: t.thumbnail_url.clone(),
+        webpage_url: t.webpage_url.clone(),
+        stream_url: t.stream_url.clone(),
+        requester: t.requester.clone(),
+        requester_role: t.requester_role.clone(),
+        discovered_by: t.discovered_by.clone(),
+        is_backup: t.is_backup,
+        paid: t.paid,
+        category: t.category.clone(),
+        view_count: t.view_count,
+        like_count: t.like_count,
+        tags: tags,
+        added_at_ms: t.added_at_ms,
+        origin_platform: t.origin_platform.clone(),
+        origin_channel: t.origin_channel.clone(),
+        origin_user_id: t.origin_user_id.clone(),
+        origin_display_name: t.origin_display_name.clone(),
+        origin_message_id: t.origin_message_id.clone(),
+        origin_reward_id: t.origin_reward_id.clone(),
+        origin_reward_title: t.origin_reward_title.clone(),
+        origin_redemption_id: t.origin_redemption_id.clone(),
+        request_query: t.request_query.clone(),
+    }
+}

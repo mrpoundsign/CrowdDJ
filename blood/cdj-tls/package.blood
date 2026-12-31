@@ -1,0 +1,28 @@
+Package {
+    name: "cdj_tls"
+    version: "0.5.0"
+    ffi: Ffi {
+        symbols: [
+            "cdj_tls_connect"
+            "cdj_tls_write"
+            "cdj_tls_read"
+            "cdj_tls_close"
+            "cdj_tls_last_error"
+        ]
+        linux: Link {
+            c_sources: ["tls_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["tls_bridge.c"]
+            libs: ["ws2_32", "secur32", "crypt32"]
+            c_flags: ["-O2", "-Wall", "-DSECURITY_WIN32"]
+        }
+        macos: Link {
+            c_sources: ["tls_bridge_mac.m"]
+            frameworks: ["Network", "Security", "CoreFoundation"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

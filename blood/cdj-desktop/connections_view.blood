@@ -1,0 +1,130 @@
+namespace cdj_desktop
+
+// Connections tab matching docs/screenshots/connections.png:
+// Sound Output Device, YouTube Music (Premium), and Twitch Integration.
+
+pub fn draw_connections_view(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = cdj_kit.st_muted(mut v)
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(cdj_kit.fg())
+    })
+    let body_st = cdj_kit.st_body(mut v)
+    let italic_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(cdj_kit.muted())
+    })
+
+    v.scroll("conn_sc", ui.Box.col(18.0).with_w(.Fill).with_h(.Fill).with_pad_all(18.0)) { mut v =>
+        // 1. Sound Output Device
+        cdj_kit.section_header(mut v, "sec_audio", "Sound Output Device", "Route stream song requests to a specific virtual cable (OBS) or headset", { mut _v => () })
+        v.col("audio_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.row("dev_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                let dev_idx = option_index(s.audio_devices.view_of(), s.cfg.audio_device_name)
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_dev",
+                    s.audio_devices.view_of(),
+                    dev_idx,
+                    s.open_dd == .AudioDevice,
+                    540.0,
+                    .ToggleDropdown(.AudioDevice),
+                ) { idx => .PickAudioDevice(idx) }
+                cdj_kit.btn(mut v, "btn_dev_ref", "", .IconBtn, .Some(.Refresh), false, .RefreshAudioDevices)
+            }
+            v.row("test_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.btn(mut v, "btn_test_audio", "Test Audio Output", .Secondary, .Some(.Play), false, .TestAudioOutput)
+                v.space()
+            }
+        }
+        cdj_kit.divider(mut v, "cd1")
+
+        // 2. YouTube Music (Premium)
+        cdj_kit.section_header(mut v, "sec_yt", "YouTube Music (Premium)", "Optional account login for higher-bitrate streams, private playlists & age-restricted tracks", { mut _v => () })
+        v.col("yt_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            let yt_dot = if (s.yt_signed_in) { cdj_kit.green() } else { cdj_kit.muted() }
+            cdj_kit.status_pill(
+                mut v,
+                "yt_status",
+                yt_dot,
+                s.yt_status_text,
+                ui.Color.clear(),
+                if (s.yt_signed_in) { cdj_kit.fg() } else { cdj_kit.muted() },
+                .None,
+            )
+            v.text("yt_hint", "Sign in to unlock 256 kbps Premium streams, age-restricted tracks, and private or personalized YouTube Music playlists (e.g. My Supermix, Liked Music) while keeping cookies fresh via hidden background refresh.", italic_st)
+            v.row("yt_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.btn(mut v, "btn_yt_in", "Sign In to YouTube", .Primary, .Some(.ExternalLink), false, .YtSignIn)
+                cdj_kit.btn(mut v, "btn_yt_ref", "Refresh Session", .Secondary, .Some(.Refresh), false, .YtRefresh)
+                cdj_kit.btn(mut v, "btn_yt_out", "Sign Out", .Secondary, .Some(.ExternalLink), false, .YtSignOut)
+                v.space()
+            }
+        }
+        cdj_kit.divider(mut v, "cd2")
+
+        // 3. Twitch Integration
+        cdj_kit.section_header(mut v, "sec_tw", "Twitch Integration", "Read chat commands (!sr) and accept Channel Points song redemptions", { mut _v => () })
+        v.col("tw_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            let tw_dot = if (s.twitch_connected) { cdj_kit.green() } else { cdj_kit.muted() }
+            cdj_kit.status_pill(
+                mut v,
+                "tw_status",
+                tw_dot,
+                s.twitch_status_text,
+                ui.Color.clear(),
+                if (s.twitch_connected) { cdj_kit.fg() } else { cdj_kit.muted() },
+                .None,
+            )
+            v.text("ch_lbl", "Channel Name:", muted_st)
+            cdj_kit.text_input(
+                mut v,
+                "in_tw_ch",
+                "your_twitch_channel",
+                s.twitch_channel_input,
+                .Fill,
+            ) { move t => .SetTwitchChannel(t) }
+            let conn_lbl = if (s.twitch_connected) { "Disconnect Chat" } else { "Connect Chat" }
+            v.row("tw_conn_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.btn(mut v, "btn_tw_conn", conn_lbl, if (s.twitch_connected) { .Secondary } else { .Primary }, .Some(.Plug), false, .TwitchConnectToggle)
+            }
+
+            cdj_kit.divider(mut v, "cd_tw_inner")
+            v.text("oauth_hdr", "Twitch Broadcaster / Bot Authorization (Device Code Flow)", sub_st)
+            if (s.twitch_oauth_linked) {
+                v.text("oauth_st", "✓ Account linked: @${s.twitch_oauth_user} (stored in OS Keyring)", body_st)
+            } else if (!s.twitch_device_code.is_empty()) {
+                cdj_kit.banner(
+                    mut v,
+                    "dev_code",
+                    "Enter code ${s.twitch_device_code} at ${s.twitch_device_uri}",
+                    false,
+                    "Open Browser",
+                    .OpenUrl(s.twitch_device_uri.clone()),
+                )
+            } else {
+                v.text("oauth_st", "Not linked. Authorize to reply in chat and listen for Channel Points redemptions.", muted_st)
+            }
+            v.row("oauth_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                let auth_lbl = if (s.twitch_oauth_linked) { "Re-authorize Account" } else { "Authorize Twitch Account" }
+                cdj_kit.btn(mut v, "btn_tw_auth", auth_lbl, .Secondary, .Some(.Users), false, .TwitchOAuthStart)
+                if (s.twitch_oauth_linked) {
+                    cdj_kit.btn(mut v, "btn_tw_unauth", "Disconnect OAuth", .Secondary, .Some(.Close), false, .TwitchOAuthDisconnect)
+                }
+                v.space()
+            }
+
+            cdj_kit.divider(mut v, "cd_tw_feat")
+            v.text("feat_hdr", "OAuth Features", sub_st)
+            cdj_kit.checkbox(mut v, "chk_tw_reply", "Send chat confirmations (!sr reply, now playing alerts)", s.cfg.twitch.reply_in_chat, .ToggleTwitchReplyInChat)
+            v.text("rw_lbl", "Twitch Channel Points Reward Title:", muted_st)
+            cdj_kit.text_input(
+                mut v,
+                "in_tw_rw",
+                "Song Request",
+                s.twitch_reward_input,
+                .Fill,
+            ) { move t => .SetTwitchRewardTitle(t) }
+            cdj_kit.checkbox(mut v, "chk_tw_rwonly", "Reward Only (accept requests only from Channel Points redemptions)", s.cfg.twitch.reward_only, .ToggleTwitchRewardOnly)
+        }
+    }
+}

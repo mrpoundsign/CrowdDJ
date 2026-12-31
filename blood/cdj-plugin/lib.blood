@@ -1,0 +1,22 @@
+namespace cdj_plugin
+
+// CrowdDJ native TownCrier subprocess plugin (`--towncrier-plugin`).
+// Supports both Go TownCrier (`towncrier.plugin.v1` Protobuf) and Blood TownCrier (`tc-proto` string-kind envelopes)
+// over loopback TCP with the exact 12-byte `TCRP` preamble.
+//
+// PR #13 Ownership: TownCrier owns all stream chat commands and Channel Point handling.
+// SubscribedEvents is strictly ["tts_lifecycle", "mic_activity"] ONLY.
+
+pub const PLUGIN_UUID: str = "com.github.mrpoundsign.crowddj"
+pub const PLUGIN_NAME: str = "CrowdDJ"
+pub const PLUGIN_AUTHOR: str = "mrpoundsign"
+pub const PLUGIN_VERSION: str = "0.5.0"
+pub const PLUGIN_DESCRIPTION: str = "Stream song requests, backup playlists, YouTube Music playback, TTS & mic audio ducking, and OBS Now Playing overlay."
+
+pub fn version() -> str {
+    cdj_config.version()
+}
+
+pub fn subscribed_events() -> Vec<str> {
+    ["tts_lifecycle", "mic_activity"]
+}

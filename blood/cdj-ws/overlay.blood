@@ -1,0 +1,275 @@
+namespace cdj_ws
+
+// Customizable OBS Now Playing overlay & interactive Designer HTML generators.
+// Ports internal/ws/overlay.go and honors all Overlay* configuration fields.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OverlayStyle {
+    pub overlay_position: str = "Bottom-Left"
+    pub overlay_scale: i64 = 100
+    pub overlay_display_mode: str = "While Playing"
+    pub overlay_accent_color: str = "#6C5CE7"
+    pub overlay_bg_opacity: i64 = 90
+    pub overlay_show_thumbnail: bool = true
+    pub overlay_show_requester: bool = true
+    pub overlay_show_progress: bool = true
+    pub overlay_custom_css: str = ""
+}
+
+pub fn default_overlay_style() -> OverlayStyle {
+    OverlayStyle {}
+}
+
+pub fn overlay_style_from_config(cfg: cdj_config.Config) -> OverlayStyle {
+    OverlayStyle {
+        overlay_position: if (cfg.web_server.overlay_position.is_empty()) { "Bottom-Left" } else { cfg.web_server.overlay_position.clone() }
+        overlay_scale: if (cfg.web_server.overlay_scale <= 0) { 100 } else { cfg.web_server.overlay_scale }
+        overlay_display_mode: if (cfg.web_server.overlay_display_mode.is_empty()) { "While Playing" } else { cfg.web_server.overlay_display_mode.clone() }
+        overlay_accent_color: if (cfg.web_server.overlay_accent_color.is_empty()) { "#6C5CE7" } else { cfg.web_server.overlay_accent_color.clone() }
+        overlay_bg_opacity: if (cfg.web_server.overlay_bg_opacity <= 0) { 90 } else { cfg.web_server.overlay_bg_opacity }
+        overlay_show_thumbnail: cfg.web_server.overlay_show_thumbnail
+        overlay_show_requester: cfg.web_server.overlay_show_requester
+        overlay_show_progress: cfg.web_server.overlay_show_progress
+        overlay_custom_css: cfg.web_server.overlay_custom_css.clone()
+    }
+}
+
+pub fn apply_overlay_style_to_config(style: OverlayStyle, mut cfg: cdj_config.Config) -> OverlayStyle {
+    if (!style.overlay_position.trim().is_empty()) {
+        cfg.web_server.overlay_position = style.overlay_position.trim()
+    }
+    if (style.overlay_scale > 0) {
+        cfg.web_server.overlay_scale = style.overlay_scale
+    }
+    if (!style.overlay_display_mode.trim().is_empty()) {
+        cfg.web_server.overlay_display_mode = style.overlay_display_mode.trim()
+    }
+    if (!style.overlay_accent_color.trim().is_empty()) {
+        cfg.web_server.overlay_accent_color = style.overlay_accent_color.trim()
+    }
+    if (style.overlay_bg_opacity > 0) {
+        cfg.web_server.overlay_bg_opacity = style.overlay_bg_opacity
+    }
+    cfg.web_server.overlay_show_thumbnail = style.overlay_show_thumbnail
+    cfg.web_server.overlay_show_requester = style.overlay_show_requester
+    cfg.web_server.overlay_show_progress = style.overlay_show_progress
+    cfg.web_server.overlay_custom_css = style.overlay_custom_css.clone()
+    overlay_style_from_config(cfg)
+}
+
+pub fn overlay_position_class(pos: str) -> str {
+    let key = std.text.ascii_lower_str(pos.trim()).replace(" ", "-")
+    match key {
+        "bottom-center" => "pos-bottom-center"
+        "bottom-right" => "pos-bottom-right"
+        "top-left" => "pos-top-left"
+        "top-center" => "pos-top-center"
+        "top-right" => "pos-top-right"
+        _ => "pos-bottom-left"
+    }
+}
+
+priv fn sanitize_css_block(raw: str) -> str {
+    // Prevent breaking out of <style id="custom-css"> tag.
+    raw.replace("</style", "<\\/style").replace("</STYLE", "<\\/STYLE")
+}
+
+priv fn escape_js_inline_json(raw: str) -> str {
+    // Prevent </script> breakout inside inline <script>.
+    raw.replace("</", "<\\/")
+}
+
+priv fn escape_html_attr(raw: str) -> str {
+    raw.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn hex_nibble(b: u8) -> i64 {
+    if (b >= '0' && b <= '9') { return (b - '0').to_i64() }
+    if (b >= 'a' && b <= 'f') { return (b - 'a').to_i64() + 10 }
+    if (b >= 'A' && b <= 'F') { return (b - 'A').to_i64() + 10 }
+    0
+}
+
+priv fn accent_hex_to_rgb_str(hex: str) -> str {
+    let h = hex.trim()
+    if (h.starts_with("#")) {
+        h = h[1..h.len()].clone()
+    }
+    if (h.len() == 6u64) {
+        let r = hex_nibble(h.byte(0u64)) * 16 + hex_nibble(h.byte(1u64))
+        let g = hex_nibble(h.byte(2u64)) * 16 + hex_nibble(h.byte(3u64))
+        let b = hex_nibble(h.byte(4u64)) * 16 + hex_nibble(h.byte(5u64))
+        return "${r}, ${g}, ${b}"
+    }
+    "108, 92, 231"
+}
+
+priv fn opacity_css_value(pct: i64) -> str {
+    let clamped = if (pct < 0) { 0 } else if (pct > 100) { 100 } else { pct }
+    if (clamped == 100) { return "1.00" }
+    let pad = if (clamped < 10) { "0${clamped}" } else { "${clamped}" }
+    "0.${pad}"
+}
+
+priv fn scale_css_value(pct: i64) -> str {
+    let clamped = if (pct < 25) { 25 } else if (pct > 300) { 300 } else { pct }
+    let whole = clamped / 100
+    let frac = clamped % 100
+    let pad = if (frac < 10) { "0${frac}" } else { "${frac}" }
+    "${whole}.${pad}"
+}
+
+// Renders the OBS Browser Source Now Playing HTML page with initial style & config baked in.
+pub fn overlay_now_playing_html(style: OverlayStyle, _cfg: cdj_config.Config) -> str {
+    let pos_cls = overlay_position_class(style.overlay_position)
+    let accent = if (style.overlay_accent_color.trim().is_empty()) { "#6C5CE7" } else { escape_html_attr(style.overlay_accent_color.trim()) }
+    let accent_rgb = accent_hex_to_rgb_str(style.overlay_accent_color)
+    let bg_op = opacity_css_value(style.overlay_bg_opacity)
+    let scale_val = scale_css_value(style.overlay_scale)
+    let custom_css = sanitize_css_block(style.overlay_custom_css)
+    let style_json = escape_js_inline_json(std.json.encode(style))
+
+    let thumb_cls = if (style.overlay_show_thumbnail) { "thumb-wrap" } else { "thumb-wrap hidden" }
+    let req_cls = if (style.overlay_show_requester) { "requester-pill" } else { "requester-pill hidden" }
+    let prog_cls = if (style.overlay_show_progress) { "progress-section" } else { "progress-section hidden" }
+    let mode_low = std.text.ascii_lower_str(style.overlay_display_mode.trim())
+    let card_cls = if (mode_low.contains("always")) { "card visible" } else { "card" }
+
+    let out = std.bytes.Bytes.with_capacity(12288u64)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n")
+    out.push_str("<title>CrowdDJ Now Playing Overlay</title>\n<style>\n")
+    out.push_str("* { box-sizing: border-box; margin: 0; padding: 0; }\n")
+    out.push_str(":root { --accent-color: ${accent}; --accent-rgb: ${accent_rgb}; --bg-opacity: ${bg_op}; --overlay-scale: ${scale_val}; }\n")
+    out.push_str("html, body { width: 100%; height: 100%; background: transparent !important; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; }\n")
+    out.push_str("#overlay-root { position: absolute; transition: all 0.4s cubic-bezier(0.16, 1, 0.3, 1); }\n")
+    out.push_str(".pos-bottom-left { bottom: 28px; left: 28px; transform-origin: bottom left; }\n")
+    out.push_str(".pos-bottom-center { bottom: 28px; left: 50%; transform: translateX(-50%); transform-origin: bottom center; }\n")
+    out.push_str(".pos-bottom-right { bottom: 28px; right: 28px; transform-origin: bottom right; }\n")
+    out.push_str(".pos-top-left { top: 28px; left: 28px; transform-origin: top left; }\n")
+    out.push_str(".pos-top-center { top: 28px; left: 50%; transform: translateX(-50%); transform-origin: top center; }\n")
+    out.push_str(".pos-top-right { top: 28px; right: 28px; transform-origin: top right; }\n")
+    out.push_str(".card { display: flex; align-items: center; gap: 16px; padding: 14px 18px; min-width: 360px; max-width: 480px; border-radius: 18px; background: rgba(18, 18, 24, var(--bg-opacity)); backdrop-filter: blur(16px) saturate(180%); border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45); opacity: 0; transform: translateY(24px) scale(calc(var(--overlay-scale) * 0.95)); transition: opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1), transform 0.5s cubic-bezier(0.16, 1, 0.3, 1); pointer-events: none; }\n")
+    out.push_str(".card.visible { opacity: 1; transform: translateY(0) scale(var(--overlay-scale)); pointer-events: auto; }\n")
+    out.push_str(".thumb-wrap { position: relative; width: 66px; height: 66px; flex-shrink: 0; border-radius: 14px; overflow: hidden; background: #111; border: 1px solid rgba(255, 255, 255, 0.1); }\n")
+    out.push_str(".thumb-img { width: 100%; height: 100%; object-fit: cover; display: block; }\n")
+    out.push_str(".thumb-fallback { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at center, #2d3436 0%, #111 80%); }\n")
+    out.push_str(".vinyl-icon { width: 42px; height: 42px; animation: vinylSpin 8s linear infinite; animation-play-state: paused; }\n")
+    out.push_str(".playing .vinyl-icon { animation-play-state: running; }\n")
+    out.push_str("@keyframes vinylSpin { 100% { transform: rotate(360deg); } }\n")
+    out.push_str(".content { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }\n")
+    out.push_str(".badge-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n")
+    out.push_str(".status-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; color: var(--accent-color); }\n")
+    out.push_str(".status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-color); box-shadow: 0 0 8px var(--accent-color); }\n")
+    out.push_str(".spectrum { display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; }\n")
+    out.push_str(".spec-bar { width: 2.5px; height: 2px; background: var(--accent-color); border-radius: 1.5px; will-change: height; opacity: 0.9; }\n")
+    out.push_str(".title { font-size: 15px; font-weight: 700; color: #ffffff; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n")
+    out.push_str(".artist { font-size: 12px; font-weight: 500; color: rgba(255, 255, 255, 0.72); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n")
+    out.push_str(".requester-pill { display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; margin-top: 2px; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: rgba(var(--accent-rgb), 0.16); color: var(--accent-color); border: 1px solid rgba(var(--accent-rgb), 0.3); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n")
+    out.push_str(".progress-section { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }\n")
+    out.push_str(".progress-track { width: 100%; height: 4px; background: rgba(255, 255, 255, 0.12); border-radius: 2px; overflow: hidden; }\n")
+    out.push_str(".progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent-color), #a29bfe); border-radius: 2px; transition: width 0.25s linear; }\n")
+    out.push_str(".time-row { display: flex; justify-content: space-between; font-size: 10px; font-family: ui-monospace, Menlo, Consolas, monospace; color: rgba(255, 255, 255, 0.5); }\n")
+    out.push_str(".hidden { display: none !important; }\n")
+    out.push_str("</style>\n<style id=\"custom-css\">${custom_css}</style>\n</head>\n<body>\n")
+    out.push_str("<div id=\"overlay-root\" class=\"${pos_cls}\">\n")
+    out.push_str("  <div id=\"card\" class=\"${card_cls}\">\n")
+    out.push_str("    <div id=\"thumb-container\" class=\"${thumb_cls}\">\n")
+    out.push_str("      <img id=\"thumb-img\" class=\"thumb-img\" src=\"\" alt=\"\" style=\"display:none;\" />\n")
+    out.push_str("      <div id=\"thumb-fallback\" class=\"thumb-fallback\"><svg class=\"vinyl-icon\" viewBox=\"0 0 100 100\" fill=\"none\"><circle cx=\"50\" cy=\"50\" r=\"46\" stroke=\"rgba(255,255,255,0.25)\" stroke-width=\"4\" fill=\"#1e272e\"/><circle cx=\"50\" cy=\"50\" r=\"14\" fill=\"var(--accent-color)\"/><circle cx=\"50\" cy=\"50\" r=\"4\" fill=\"#fff\"/></svg></div>\n")
+    out.push_str("    </div>\n")
+    out.push_str("    <div class=\"content\">\n")
+    out.push_str("      <div class=\"badge-row\">\n")
+    out.push_str("        <div class=\"status-badge\"><span class=\"status-dot\"></span><span id=\"status-text\">Now Playing</span></div>\n")
+    out.push_str("        <div id=\"spectrum\" class=\"spectrum\" aria-hidden=\"true\"><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div><div class=\"spec-bar\"></div></div>\n")
+    out.push_str("      </div>\n")
+    out.push_str("      <div id=\"track-title\" class=\"title\">Waiting for music...</div>\n")
+    out.push_str("      <div id=\"track-artist\" class=\"artist\">CrowdDJ Media Player</div>\n")
+    out.push_str("      <div id=\"requester-pill\" class=\"${req_cls}\"><span id=\"requester-name\">Backup Playlist</span></div>\n")
+    out.push_str("      <div id=\"progress-container\" class=\"${prog_cls}\"><div class=\"progress-track\"><div id=\"progress-fill\" class=\"progress-fill\"></div></div><div class=\"time-row\"><span id=\"time-elapsed\">0:00</span><span id=\"time-duration\">0:00</span></div></div>\n")
+    out.push_str("    </div>\n  </div>\n</div>\n<script>\n")
+    out.push_str("const params = new URLSearchParams(window.location.search);\n")
+    out.push_str("const token = params.get('token') || params.get('auth_token') || '';\n")
+    out.push_str("const root = document.getElementById('overlay-root');\n")
+    out.push_str("const card = document.getElementById('card');\n")
+    out.push_str("const thumbWrap = document.getElementById('thumb-container');\n")
+    out.push_str("const thumbImg = document.getElementById('thumb-img');\n")
+    out.push_str("const thumbFallback = document.getElementById('thumb-fallback');\n")
+    out.push_str("const statusText = document.getElementById('status-text');\n")
+    out.push_str("const titleEl = document.getElementById('track-title');\n")
+    out.push_str("const artistEl = document.getElementById('track-artist');\n")
+    out.push_str("const requesterPill = document.getElementById('requester-pill');\n")
+    out.push_str("const requesterName = document.getElementById('requester-name');\n")
+    out.push_str("const progressContainer = document.getElementById('progress-container');\n")
+    out.push_str("const progressFill = document.getElementById('progress-fill');\n")
+    out.push_str("const timeElapsed = document.getElementById('time-elapsed');\n")
+    out.push_str("const timeDuration = document.getElementById('time-duration');\n")
+    out.push_str("const customStyleEl = document.getElementById('custom-css');\n")
+    out.push_str("const specBars = Array.from(document.querySelectorAll('#spectrum .spec-bar'));\n")
+    out.push_str("const targetBands = new Array(specBars.length).fill(0);\n")
+    out.push_str("const displayBands = new Array(specBars.length).fill(0);\n")
+    out.push_str("let currentStyle = ${style_json};\n")
+    out.push_str("let currentState = null, currentElapsed = 0, currentDuration = 0, isPlaying = false, testAlertTimer = null;\n")
+    out.push_str("function hexToRgb(hex){ hex = (hex||'').replace('#',''); if(hex.length===3) hex=hex.split('').map(c=>c+c).join(''); const n=parseInt(hex,16); return [(n>>16)&255,(n>>8)&255,n&255].join(', '); }\n")
+    out.push_str("function fmtTime(s){ if(!s||s<0) return '0:00'; const t=Math.floor(s); return Math.floor(t/60)+':'+(t%60<10?'0':'')+(t%60); }\n")
+    out.push_str("function applyStyle(style){ currentStyle = Object.assign({}, currentStyle, style||{}); const pMap={'bottom-left':'pos-bottom-left','bottom-center':'pos-bottom-center','bottom-right':'pos-bottom-right','top-left':'pos-top-left','top-center':'pos-top-center','top-right':'pos-top-right'}; const pKey=(currentStyle.overlay_position||'Bottom-Left').toLowerCase().replace(' ','-'); root.className=pMap[pKey]||'pos-bottom-left'; const acc=currentStyle.overlay_accent_color||'#6C5CE7'; document.documentElement.style.setProperty('--accent-color', acc); document.documentElement.style.setProperty('--accent-rgb', hexToRgb(acc)); document.documentElement.style.setProperty('--bg-opacity', (currentStyle.overlay_bg_opacity||90)/100); document.documentElement.style.setProperty('--overlay-scale', (currentStyle.overlay_scale||100)/100); thumbWrap.classList.toggle('hidden', !currentStyle.overlay_show_thumbnail); requesterPill.classList.toggle('hidden', !currentStyle.overlay_show_requester); progressContainer.classList.toggle('hidden', !currentStyle.overlay_show_progress); customStyleEl.textContent = currentStyle.overlay_custom_css || ''; evalVisibility(); }\n")
+    out.push_str("function evalVisibility(){ if(testAlertTimer){ card.classList.add('visible'); return; } const m=(currentStyle.overlay_display_mode||'While Playing').toLowerCase(); if(m.includes('always')){ card.classList.add('visible'); } else if(m.includes('stopped')||m.includes('paused')){ card.classList.toggle('visible', !!(currentState && currentState.current_track && (isPlaying || currentState.paused))); } else { card.classList.toggle('visible', !!(isPlaying && currentState && currentState.current_track)); } }\n")
+    out.push_str("function updateProgress(){ if(currentDuration>0){ const pct=Math.min(100,Math.max(0,(currentElapsed/currentDuration)*100)); progressFill.style.width=pct+'%'; timeElapsed.textContent=fmtTime(currentElapsed); timeDuration.textContent=fmtTime(currentDuration); } else { progressFill.style.width='0%'; timeElapsed.textContent='0:00'; timeDuration.textContent='0:00'; } }\n")
+    out.push_str("function updateUI(state){ if(!state) return; currentState=state; isPlaying=!!(state.playing&&!state.paused); card.classList.toggle('playing', isPlaying); statusText.textContent=isPlaying?'Now Playing':(state.paused?'Paused':'CrowdDJ'); const tr=state.current_track; if(tr){ titleEl.textContent=tr.title||'Untitled Track'; artistEl.textContent=tr.artist||'Unknown Artist'; if(tr.is_backup){ requesterName.textContent=tr.discovered_by?('Discovered by '+tr.discovered_by):'Backup Playlist'; } else if(tr.requester){ requesterName.textContent='Requested by '+(tr.requester.startsWith('@')?tr.requester:'@'+tr.requester); } if(tr.thumbnail_url&&currentStyle.overlay_show_thumbnail){ thumbImg.src=tr.thumbnail_url; thumbImg.style.display='block'; thumbFallback.style.display='none'; } else { thumbImg.style.display='none'; thumbFallback.style.display='flex'; } currentElapsed=state.elapsed_sec||0; currentDuration=state.duration_sec||0; } else { titleEl.textContent='No track playing'; artistEl.textContent='Waiting for requests...'; currentElapsed=0; currentDuration=0; } updateProgress(); evalVisibility(); }\n")
+    out.push_str("function updateSpectrum(bands){ if(!Array.isArray(bands)) return; for(let i=0;i<specBars.length;i++){ const v=i<bands.length?Number(bands[i]):0; targetBands[i]=Number.isFinite(v)?Math.max(0,Math.min(1,v)):0; } }\n")
+    out.push_str("function renderSpec(){ for(let i=0;i<specBars.length;i++){ const t=isPlaying?targetBands[i]:0; const c=displayBands[i]; const n=t>c?c+(t-c)*0.55:c+(t-c)*0.22; displayBands[i]=n<0.005?0:n; specBars[i].style.height=(2+displayBands[i]*14).toFixed(1)+'px'; } requestAnimationFrame(renderSpec); } requestAnimationFrame(renderSpec);\n")
+    out.push_str("function triggerTest(st,dur){ if(testAlertTimer) clearTimeout(testAlertTimer); statusText.textContent='Alert'; updateUI(st); card.classList.add('visible'); testAlertTimer=setTimeout(()=>{ testAlertTimer=null; fetchState(); }, (dur||6)*1000); }\n")
+    out.push_str("function tokQ(){ return token?'?token='+encodeURIComponent(token):''; }\n")
+    out.push_str("function fetchState(){ fetch('/api/state'+tokQ()).then(r=>r.json()).then(updateUI).catch(()=>{}); }\n")
+    out.push_str("function fetchStyle(){ fetch('/api/overlay/style'+tokQ()).then(r=>r.json()).then(applyStyle).catch(()=>{}); }\n")
+    out.push_str("function connectWS(){ const proto=location.protocol==='https:'?'wss:':'ws:'; const ws=new WebSocket(proto+'//'+location.host+'/ws'+tokQ()); ws.onmessage=ev=>{ try{ const m=JSON.parse(ev.data); if(m.type==='state') updateUI(m.state); else if(m.type==='spectrum') updateSpectrum(m.bands); else if(m.type==='reload_style') applyStyle(m.style); else if(m.type==='test_alert') triggerTest(m.state,m.duration_s); }catch(e){} }; ws.onclose=()=>setTimeout(connectWS,2000); }\n")
+    out.push_str("fetchStyle(); fetchState(); connectWS();\n")
+    out.push_str("</script>\n</body>\n</html>")
+    out.to_str() ?? ""
+}
+
+// Renders the interactive OBS Overlay Designer & live remote control HTML page.
+pub fn overlay_designer_html(style: OverlayStyle, auth_token: str) -> str {
+    let accent = if (style.overlay_accent_color.trim().is_empty()) { "#6C5CE7" } else { escape_html_attr(style.overlay_accent_color.trim()) }
+    let tok_attr = escape_html_attr(auth_token)
+    let tok_js = escape_js_inline_json(std.json.encode(auth_token))
+    let tok_q = if (auth_token.is_empty()) { "" } else { "?token=${tok_attr}" }
+    let scale_val = if (style.overlay_scale <= 0) { 100 } else { style.overlay_scale }
+    let op_val = if (style.overlay_bg_opacity <= 0) { 90 } else { style.overlay_bg_opacity }
+    let chk_thumb = if (style.overlay_show_thumbnail) { " checked" } else { "" }
+    let chk_req = if (style.overlay_show_requester) { " checked" } else { "" }
+    let chk_prog = if (style.overlay_show_progress) { " checked" } else { "" }
+    let custom_css_escaped = escape_html_attr(style.overlay_custom_css)
+    let style_json = escape_js_inline_json(std.json.encode(style))
+
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n")
+    out.push_str("<title>CrowdDJ — OBS Overlay Designer &amp; Live Remote</title>\n")
+    out.push_str("<style>:root{--accent-color:${accent};--bg:#0e1117;--card:#161b22;--border:#30363d;--fg:#f0f6fc;--muted:#8b949e;}*{box-sizing:border-box;margin:0;padding:0;}body{background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden;}header{background:var(--card);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;justify-content:space-between;align-items:center;}.app-body{display:flex;flex:1;overflow:hidden;}.sidebar{width:400px;background:var(--card);border-right:1px solid var(--border);padding:20px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;}.canvas-wrap{flex:1;background:#090c10;display:flex;align-items:center;justify-content:center;padding:24px;}#preview-iframe{width:100%;height:100%;border:2px dashed rgba(255,255,255,0.15);border-radius:12px;background:#12161f;}.btn{padding:8px 14px;border-radius:6px;border:none;font-weight:600;cursor:pointer;color:#fff;background:var(--accent-color);}.btn-sec{background:#21262d;border:1px solid var(--border);color:#c9d1d9;}label{font-size:13px;font-weight:600;display:flex;justify-content:space-between;}select,input[type=text],textarea{width:100%;background:#0e1117;border:1px solid var(--border);color:#fff;padding:8px;border-radius:6px;}</style>\n")
+    out.push_str("</head>\n<body>\n<header><div><strong>CrowdDJ OBS Overlay Designer</strong></div><div><button class=\"btn btn-sec\" onclick=\"sendTestAlert()\">Test Alert</button> <button class=\"btn\" onclick=\"saveSettings()\">Save Settings</button></div></header>\n")
+    out.push_str("<div class=\"app-body\"><div class=\"sidebar\">\n")
+    out.push_str("<label>Position</label><select id=\"sel-position\" onchange=\"previewStyle()\"><option value=\"Bottom-Left\">Bottom-Left</option><option value=\"Bottom-Center\">Bottom-Center</option><option value=\"Bottom-Right\">Bottom-Right</option><option value=\"Top-Left\">Top-Left</option><option value=\"Top-Center\">Top-Center</option><option value=\"Top-Right\">Top-Right</option></select>\n")
+    out.push_str("<label>Scale <span id=\"val-scale\">${scale_val}%</span></label><input type=\"range\" id=\"range-scale\" min=\"50\" max=\"180\" value=\"${scale_val}\" oninput=\"previewStyle()\">\n")
+    out.push_str("<label>Display Mode</label><select id=\"sel-mode\" onchange=\"previewStyle()\"><option value=\"While Playing\">While Playing</option><option value=\"Hide When Stopped\">Hide When Stopped</option><option value=\"Always\">Always</option></select>\n")
+    out.push_str("<label>Accent Color</label><input type=\"text\" id=\"text-color\" value=\"${accent}\" oninput=\"previewStyle()\">\n")
+    out.push_str("<label>Background Opacity <span id=\"val-opacity\">${op_val}%</span></label><input type=\"range\" id=\"range-opacity\" min=\"20\" max=\"100\" value=\"${op_val}\" oninput=\"previewStyle()\">\n")
+    out.push_str("<label><input type=\"checkbox\" id=\"chk-thumb\"${chk_thumb} onchange=\"previewStyle()\"> Show Thumbnail</label>\n")
+    out.push_str("<label><input type=\"checkbox\" id=\"chk-requester\"${chk_req} onchange=\"previewStyle()\"> Show Requester</label>\n")
+    out.push_str("<label><input type=\"checkbox\" id=\"chk-progress\"${chk_prog} onchange=\"previewStyle()\"> Show Progress</label>\n")
+    out.push_str("<label>Custom CSS</label><textarea id=\"txt-css\" rows=\"4\" oninput=\"previewStyle()\">${custom_css_escaped}</textarea>\n")
+    out.push_str("<div><button class=\"btn btn-sec\" onclick=\"control('toggle_play')\">Play/Pause</button> <button class=\"btn btn-sec\" onclick=\"control('skip')\">Skip</button> <button class=\"btn btn-sec\" onclick=\"control('stop')\">Stop</button></div>\n")
+    out.push_str("</div><div class=\"canvas-wrap\"><iframe id=\"preview-iframe\" src=\"/overlay/nowplaying${tok_q}\"></iframe></div></div>\n")
+    out.push_str("<script>\n")
+    out.push_str("const params = new URLSearchParams(window.location.search);\n")
+    out.push_str("const token = params.get('token') || ${tok_js};\n")
+    out.push_str("const initialStyle = ${style_json};\n")
+    out.push_str("function tokQ(){ return token?'?token='+encodeURIComponent(token):''; }\n")
+    out.push_str("function getFormStyle(){ return { overlay_position: document.getElementById('sel-position').value, overlay_scale: parseInt(document.getElementById('range-scale').value,10), overlay_display_mode: document.getElementById('sel-mode').value, overlay_accent_color: document.getElementById('text-color').value, overlay_bg_opacity: parseInt(document.getElementById('range-opacity').value,10), overlay_show_thumbnail: document.getElementById('chk-thumb').checked, overlay_show_requester: document.getElementById('chk-requester').checked, overlay_show_progress: document.getElementById('chk-progress').checked, overlay_custom_css: document.getElementById('txt-css').value }; }\n")
+    out.push_str("function previewStyle(){ const st=getFormStyle(); document.getElementById('val-scale').textContent=st.overlay_scale+'%'; document.getElementById('val-opacity').textContent=st.overlay_bg_opacity+'%'; const ifr=document.getElementById('preview-iframe'); if(ifr&&ifr.contentWindow&&typeof ifr.contentWindow.applyStyle==='function'){ ifr.contentWindow.applyStyle(st); } }\n")
+    out.push_str("function saveSettings(){ fetch('/api/overlay/style'+tokQ(),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(getFormStyle())}); }\n")
+    out.push_str("function sendTestAlert(){ fetch('/api/overlay/test'+tokQ(),{method:'POST'}); }\n")
+    out.push_str("function control(action,extra){ fetch('/api/control'+tokQ(),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action:action},extra||{}))}); }\n")
+    out.push_str("if(initialStyle.overlay_position) document.getElementById('sel-position').value=initialStyle.overlay_position;\n")
+    out.push_str("if(initialStyle.overlay_display_mode) document.getElementById('sel-mode').value=initialStyle.overlay_display_mode;\n")
+    out.push_str("</script>\n</body>\n</html>")
+    out.to_str() ?? ""
+}

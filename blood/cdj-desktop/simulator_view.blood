@@ -1,0 +1,86 @@
+namespace cdj_desktop
+
+// Chat Simulator tab matching docs/screenshots/simulator.png.
+
+pub fn draw_simulator_view(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = cdj_kit.st_muted(mut v)
+    let log_st = cdj_kit.st_mono_muted(mut v)
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(cdj_kit.fg())
+    })
+    let lbl_w: f32 = 150.0
+
+    v.col("sim_tab", ui.Box.col(16.0).with_w(.Fill).with_h(.Fill).with_pad_all(18.0)) { mut v =>
+        // Interactive Chat Simulator card
+        v.text("sim_hdr", "Interactive Chat Simulator", hdr_st)
+        v.col("sim_form", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.form_row(mut v, "r_user", "Username:", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_user", "PixelKnight", s.sim_user_input, .Fill) { move t => .SetSimUser(t) }
+            }
+            let roles = user_level_options()
+            cdj_kit.form_row(mut v, "r_role", "Role:", lbl_w) { mut v =>
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_role",
+                    roles.view_of(),
+                    option_index(roles.view_of(), s.sim_role),
+                    s.open_dd == .SimRole,
+                    260.0,
+                    .ToggleDropdown(.SimRole),
+                ) { idx => .PickSimRole(idx) }
+            }
+            cdj_kit.form_row(mut v, "r_msg", "Message / Command:", lbl_w) { mut v =>
+                cdj_kit.text_input_submit(
+                    mut v,
+                    "in_msg",
+                    "Type command (e.g. !sr Queen Bohemian Rhapsody, !song, !voteskip, !skip)...",
+                    s.sim_msg_input,
+                    .Fill,
+                    { move t => .SetSimMessage(t) },
+                    .SendSimMessage,
+                    .None,
+                )
+            }
+            v.row("send_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.btn(mut v, "btn_send", "Send Test Message", .Primary, .Some(.Send), false, .SendSimMessage)
+                v.space()
+            }
+            v.text("quick_lbl", "Quick Command Shortcuts:", muted_st)
+            v.row("chips", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.btn(mut v, "q_queen", "!sr Queen", .Secondary, .None, false, .RunQuickSim("!sr Queen"))
+                cdj_kit.btn(mut v, "q_rick", "!sr Rick Astley", .Secondary, .None, false, .RunQuickSim("!sr Rick Astley"))
+                cdj_kit.btn(mut v, "q_song", "!song", .Secondary, .None, false, .RunQuickSim("!song"))
+                cdj_kit.btn(mut v, "q_next", "!next", .Secondary, .None, false, .RunQuickSim("!next"))
+                cdj_kit.btn(mut v, "q_vs", "!voteskip", .Secondary, .None, false, .RunQuickSim("!voteskip"))
+                cdj_kit.btn(mut v, "q_ws", "!wrongsong", .Secondary, .None, false, .RunQuickSim("!wrongsong"))
+                v.space()
+            }
+        }
+
+        // Chat & Bot Activity Log card
+        v.text("log_hdr", "Chat & Bot Activity Log", hdr_st)
+        let log_box_st = v.style(ui.Style {
+            bg: .Some(cdj_kit.inset())
+            border_w: 1.0
+            border: .Some(cdj_kit.border())
+            radius: 6.0
+            pad: ui.Insets.all(12.0)
+        })
+        v.scroll("log_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fill).with_style(log_box_st)) { mut v =>
+            if (s.sim_log.is_empty()) {
+                v.text("log_empty", "--- Chat Simulator Ready. Send a command above to test !sr, !song, !next, !voteskip, and mod commands. ---", log_st)
+            } else {
+                for i in 0..s.sim_log.len() {
+                    let line = s.sim_log[i]
+                    let line_st = if (line.starts_with("[Bot Reply]:")) {
+                        v.style(ui.Style { font: cdj_kit.font_mono(), color: .Some(cdj_kit.fg_secondary()) })
+                    } else {
+                        log_st
+                    }
+                    v.text("ln_${i}", line, line_st)
+                }
+            }
+        }
+    }
+}

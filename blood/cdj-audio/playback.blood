@@ -1,0 +1,863 @@
+namespace cdj_audio
+
+// High-level Windows-first live audio decoding and playback pipeline:
+// - Container-dispatching decoder (WAV, MP4/AAC via Windows MF AAC MFT, WebM/Ogg Opus via dynamic libopus)
+// - Streaming local file playback via Windows IMFSourceReader (with pure-Blood fallback)
+// - Byte-buffer playback with optional temp-file IMFSourceReader fallback on Windows
+// - Live gain (NaN-safe exact silence on <= 0.0 / NaN / muted), pause/resume, instant stop/abort,
+//   exact frame-based elapsed_ms tracking, and 12-band FFT spectrum callback.
+
+pub const PLAYBACK_CHUNK_FRAMES: u64 = 960 // 20 ms @ 48 kHz
+pub const PLAYBACK_CHUNK_FLOATS: u64 = 1920
+const OPUS_MAX_FRAME_PER_CH: i32 = 5760 // 120 ms @ 48 kHz
+
+pub struct PlaybackProgress {
+    pub elapsed_ms: i64
+    pub total_ms: i64
+    pub bands: Vec<f32>
+}
+
+fn copy_vec_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+fn compute_ordered_bands(ring: [f32], ring_pos: u64) -> Vec<f32> {
+    let n = ring.len()
+    if (n == 0) {
+        return Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+    }
+    let ordered: Vec<f32> = Vec.with_capacity(n)
+    let pos = ring_pos % n
+    for i in pos..n {
+        ordered.push(ring[i])
+    }
+    for i in 0..pos {
+        ordered.push(ring[i])
+    }
+    compute_spectrum_bands(ordered.view_of(), SAMPLE_RATE)
+}
+
+fn read_live_volume(vol_bits: std.sync.Atomic<u32>) -> f32 {
+    let v = std.f32.from_bits(vol_bits.load(.Relaxed))
+    if (!(v > 0.0f32)) {
+        0.0f32
+    } else if (v > 1.5f32) {
+        1.5f32
+    } else {
+        v
+    }
+}
+
+fn is_aborted(stop_flag: std.sync.Atomic<bool>, play_gen: std.sync.Atomic<u64>, my_gen: u64) -> bool {
+    stop_flag.load(.Relaxed) || play_gen.load(.Relaxed) != my_gen
+}
+
+fn frames_to_ms(frames: u64) -> i64 {
+    ((frames.to_i64() * 1000i64) / SAMPLE_RATE.to_i64())
+}
+
+fn try_remove_temp(path: str) needs { std.sys.Fs } {
+    if (!path.is_empty()) {
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+fn decode_opus_packets_to_48k_stereo(
+    packets: [Vec<u8>],
+    channels: i32,
+    pre_skip: i32,
+) -> Result<Vec<f32>, str> needs { AudioCodecSys } {
+    if (AudioCodecSys.opus_available() == 0) {
+        return .Err("opus decoder library not available (opus.dll / libopus.so.0)")
+    }
+    let ch = if (channels == 1) { 1 } else { 2 }
+    if (AudioCodecSys.opus_open(SAMPLE_RATE, ch) == 0) {
+        return .Err("failed to open opus decoder")
+    }
+    defer { AudioCodecSys.opus_close() }
+
+    let out: Vec<f32> = []
+    let scratch_len = (OPUS_MAX_FRAME_PER_CH * 2).to_u64()
+    let scratch: Vec<f32> = Vec.filled(scratch_len, 0.0f32)
+    let skip_rem: i32 = if (pre_skip > 0) { pre_skip } else { 0 }
+
+    for pkt in packets {
+        let pv = pkt.view_of()
+        if (pv.len() == 0) {
+            continue
+        }
+        let s_mut = scratch.items.slice_mut(0, scratch_len)
+        let n_per_ch = AudioCodecSys.opus_decode_f32(pv, pv.len().to_i32(), mut s_mut, OPUS_MAX_FRAME_PER_CH)
+        if (n_per_ch <= 0) {
+            continue
+        }
+        let start_frame: i32 = 0
+        if (skip_rem > 0) {
+            if (skip_rem >= n_per_ch) {
+                skip_rem -= n_per_ch
+                continue
+            }
+            start_frame = skip_rem
+            skip_rem = 0
+        }
+        if (ch == 1) {
+            for i in start_frame..n_per_ch {
+                let s = scratch[i.to_u64()]
+                out.push(s)
+                out.push(s)
+            }
+        } else {
+            let start_idx = (start_frame * 2).to_u64()
+            let end_idx = (n_per_ch * 2).to_u64()
+            for i in start_idx..end_idx {
+                out.push(scratch[i])
+            }
+        }
+    }
+    if (out.len() == 0) {
+        return .Err("opus stream decoded zero samples")
+    }
+    .Ok(out)
+}
+
+fn decode_mp4_to_48k_stereo(raw_bytes: [u8]) -> Result<Vec<f32>, str> needs { AudioCodecSys } {
+    if (AudioCodecSys.mf_aac_available() == 0) {
+        return .Err("Windows Media Foundation AAC decoder not available")
+    }
+    let parsed = demux_mp4_aac(raw_bytes) catch {
+        Mp4Error { message } => return .Err("mp4 demux failed: ${message}")
+    }
+    if (parsed.access_units.len() == 0) {
+        return .Err("mp4 contained no AAC access units")
+    }
+    let asc = parsed.meta.audio_specific_cfg.view_of()
+    if (AudioCodecSys.mf_aac_open(parsed.meta.sample_rate, parsed.meta.channels, asc, asc.len().to_i32()) == 0) {
+        return .Err("failed to open Media Foundation AAC MFT")
+    }
+    defer { AudioCodecSys.mf_aac_close() }
+
+    let cap_floats: u64 = 65536
+    let scratch: Vec<f32> = Vec.filled(cap_floats, 0.0f32)
+    let raw_stereo: Vec<f32> = []
+    let out_sr = parsed.meta.sample_rate
+    let out_ch = parsed.meta.channels
+
+    for au in parsed.access_units.view_of() {
+        let av = au.view_of()
+        if (av.len() == 0) {
+            continue
+        }
+        let s_mut = scratch.items.slice_mut(0, cap_floats)
+        let n = AudioCodecSys.mf_aac_decode_f32(av, av.len().to_i32(), mut s_mut, cap_floats.to_i32())
+        if (n <= 0) {
+            continue
+        }
+        let q_sr = AudioCodecSys.mf_aac_sample_rate()
+        let q_ch = AudioCodecSys.mf_aac_channels()
+        if (q_sr > 0) { out_sr = q_sr }
+        if (q_ch > 0) { out_ch = q_ch }
+
+        let ch = if (out_ch <= 0) { 2 } else { out_ch }
+        let frames = n.to_u64() / ch.to_u64()
+        for f in 0..frames {
+            let base = f * ch.to_u64()
+            let l = scratch[base]
+            let r = if (ch >= 2) { scratch[base + 1] } else { l }
+            raw_stereo.push(l)
+            raw_stereo.push(r)
+        }
+    }
+
+    if (raw_stereo.len() == 0) {
+        return .Err("AAC MFT decoded zero samples")
+    }
+    if (out_sr > 0 && out_sr != SAMPLE_RATE) {
+        return .Ok(resample_stereo_linear(raw_stereo.view_of(), out_sr, SAMPLE_RATE))
+    }
+    .Ok(raw_stereo)
+}
+
+// Maps a playback timestamp (ms) to the corresponding AAC-LC access unit index (1024 samples/AU).
+pub fn aac_ms_to_au_index(ms: i64, sample_rate: i32) -> u64 {
+    let sr = if (sample_rate <= 0) { 44100i64 } else { sample_rate.to_i64() }
+    let m = if (ms < 0i64) { 0i64 } else { ms }
+    ((m * sr) / 1024000i64).to_u64()
+}
+
+// Maps an AAC-LC access unit index (1024 samples/AU) back to milliseconds.
+pub fn aac_au_index_to_ms(au_idx: u64, sample_rate: i32) -> i64 {
+    let sr = if (sample_rate <= 0) { 44100i64 } else { sample_rate.to_i64() }
+    (au_idx.to_i64() * 1024000i64) / sr
+}
+
+// Decodes one compressed AAC access unit into 48 kHz stereo float32 PCM reusing caller's `scratch` buffer.
+pub fn decode_single_aac_au_to_48k_stereo(
+    au: [u8],
+    mut scratch: Vec<f32>,
+    mut out_sr: i32,
+    mut out_ch: i32,
+) -> Vec<f32> needs { AudioCodecSys } {
+    if (au.len() == 0 || scratch.len() == 0) {
+        return []
+    }
+    let cap = scratch.len()
+    let scratch_s = scratch.items.slice_mut(0u64, cap)
+    let n = AudioCodecSys.mf_aac_decode_f32(au, au.len().to_i32(), mut scratch_s, cap.to_i32())
+    if (n <= 0) {
+        return []
+    }
+    let q_sr = AudioCodecSys.mf_aac_sample_rate()
+    let q_ch = AudioCodecSys.mf_aac_channels()
+    if (q_sr > 0) { out_sr = q_sr }
+    if (q_ch > 0) { out_ch = q_ch }
+
+    let ch = if (out_ch <= 0) { 2 } else { out_ch }
+    let frames = n.to_u64() / ch.to_u64()
+    if (frames == 0) {
+        return []
+    }
+    let raw_stereo: Vec<f32> = Vec.with_capacity(frames * 2)
+    for f in 0..frames {
+        let base = f * ch.to_u64()
+        let l = scratch[base]
+        let r = if (ch >= 2) { scratch[base + 1] } else { l }
+        raw_stereo.push(l)
+        raw_stereo.push(r)
+    }
+    if (out_sr > 0 && out_sr != SAMPLE_RATE) {
+        return resample_stereo_linear(raw_stereo.view_of(), out_sr, SAMPLE_RATE)
+    }
+    raw_stereo
+}
+
+// Incremental fragmented-MP4 AAC decoder wrapping StreamingMp4AacDemuxer + Windows MF AAC MFT.
+pub struct StreamingMp4AacDecoder {
+    pub demux: StreamingMp4AacDemuxer
+    pub mft_open: bool
+    pub mft_failed: bool
+    pub out_sr: i32
+    pub out_ch: i32
+    scratch: Vec<f32>
+}
+
+pub fn StreamingMp4AacDecoder.new() -> StreamingMp4AacDecoder {
+    StreamingMp4AacDecoder {
+        demux: StreamingMp4AacDemuxer.new()
+        mft_open: false
+        mft_failed: false
+        out_sr: 0
+        out_ch: 0
+        scratch: Vec.filled(65536u64, 0.0f32)
+    }
+}
+
+pub fn StreamingMp4AacDecoder.feed_and_decode(
+    mut dec: StreamingMp4AacDecoder,
+    chunk: [u8],
+) -> Result<Vec<f32>, str> needs { AudioCodecSys } {
+    let aus = dec.demux.feed(chunk)
+    if (!dec.mft_open && dec.demux.has_moov()) {
+        if (dec.mft_failed) {
+            return .Err("Windows Media Foundation AAC decoder unavailable or failed to open")
+        }
+        if (AudioCodecSys.mf_aac_available() == 0) {
+            dec.mft_failed = true
+            return .Err("Windows Media Foundation AAC decoder not available")
+        }
+        let asc = dec.demux.meta.audio_specific_cfg.view_of()
+        if (AudioCodecSys.mf_aac_open(dec.demux.meta.sample_rate, dec.demux.meta.channels, asc, asc.len().to_i32()) == 0) {
+            dec.mft_failed = true
+            return .Err("failed to open Media Foundation AAC MFT")
+        }
+        dec.mft_open = true
+        dec.out_sr = dec.demux.meta.sample_rate
+        dec.out_ch = dec.demux.meta.channels
+    }
+    if (aus.len() == 0) {
+        return .Ok([])
+    }
+    if (!dec.mft_open) {
+        return .Err("mp4 mdat received before moov")
+    }
+
+    let cap_floats = dec.scratch.len()
+    let raw_stereo: Vec<f32> = []
+    for au in aus.view_of() {
+        let av = au.view_of()
+        if (av.len() == 0) {
+            continue
+        }
+        let s_mut = dec.scratch.items.slice_mut(0u64, cap_floats)
+        let n = AudioCodecSys.mf_aac_decode_f32(av, av.len().to_i32(), mut s_mut, cap_floats.to_i32())
+        if (n <= 0) {
+            continue
+        }
+        let q_sr = AudioCodecSys.mf_aac_sample_rate()
+        let q_ch = AudioCodecSys.mf_aac_channels()
+        if (q_sr > 0) { dec.out_sr = q_sr }
+        if (q_ch > 0) { dec.out_ch = q_ch }
+
+        let ch = if (dec.out_ch <= 0) { 2 } else { dec.out_ch }
+        let frames = n.to_u64() / ch.to_u64()
+        for f in 0..frames {
+            let base = f * ch.to_u64()
+            let l = dec.scratch[base]
+            let r = if (ch >= 2) { dec.scratch[base + 1] } else { l }
+            raw_stereo.push(l)
+            raw_stereo.push(r)
+        }
+    }
+
+    if (raw_stereo.len() == 0) {
+        return .Ok([])
+    }
+    if (dec.out_sr > 0 && dec.out_sr != SAMPLE_RATE) {
+        return .Ok(resample_stereo_linear(raw_stereo.view_of(), dec.out_sr, SAMPLE_RATE))
+    }
+    .Ok(raw_stereo)
+}
+
+pub fn StreamingMp4AacDecoder.close(mut dec: StreamingMp4AacDecoder) needs { AudioCodecSys } {
+    if (dec.mft_open) {
+        AudioCodecSys.mf_aac_close()
+        dec.mft_open = false
+    }
+}
+
+// Auto-detects container magic and decodes bytes to 48 kHz interleaved stereo float32 PCM.
+pub fn decode_audio_bytes_to_48k_stereo(raw_bytes: [u8]) -> Result<Vec<f32>, str> needs { AudioCodecSys } {
+    if (raw_bytes.len() < 8) {
+        return .Err("audio buffer too short (${raw_bytes.len()} bytes)")
+    }
+    // WAV / RIFF
+    if (raw_bytes[0] == 'R' && raw_bytes[1] == 'I' && raw_bytes[2] == 'F' && raw_bytes[3] == 'F') {
+        let pcm = decode_wav_to_48k_stereo(raw_bytes) catch {
+            WavError { message } => return .Err("wav decode failed: ${message}")
+        }
+        return .Ok(pcm)
+    }
+    // WebM / Matroska Opus
+    if (raw_bytes[0] == 0x1Au8 && raw_bytes[1] == 0x45u8 && raw_bytes[2] == 0xDFu8 && raw_bytes[3] == 0xA3u8) {
+        let stream = demux_webm_opus(raw_bytes) catch {
+            WebmError { message } => return .Err("webm demux failed: ${message}")
+        }
+        return decode_opus_packets_to_48k_stereo(stream.packets.view_of(), stream.channels, stream.pre_skip)
+    }
+    // Ogg Opus
+    if (raw_bytes[0] == 'O' && raw_bytes[1] == 'g' && raw_bytes[2] == 'g' && raw_bytes[3] == 'S') {
+        let stream = demux_ogg_opus(raw_bytes) catch {
+            OggError { message } => return .Err("ogg demux failed: ${message}")
+        }
+        return decode_opus_packets_to_48k_stereo(stream.packets.view_of(), stream.channels, stream.pre_skip)
+    }
+    // MP4 / M4A AAC
+    let b4 = raw_bytes[4]
+    let b5 = raw_bytes[5]
+    let b6 = raw_bytes[6]
+    let b7 = raw_bytes[7]
+    if ((b4 == 'f' && b5 == 't' && b6 == 'y' && b7 == 'p') ||
+        (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'v') ||
+        (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'f') ||
+        (b4 == 's' && b5 == 'i' && b6 == 'd' && b7 == 'x')) {
+        return decode_mp4_to_48k_stereo(raw_bytes)
+    }
+    .Err("unsupported audio container header")
+}
+
+fn open_mf_reader_str(path: str) -> bool needs { AudioCodecSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        AudioCodecSys.mf_reader_open(cs) != 0
+    }
+}
+
+fn open_winaudio_str(dev_name: str) -> bool needs { WinAudioSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(dev_name) catch { std.Malformed { .. } => return false }
+        WinAudioSys.open(cs, SAMPLE_RATE) != 0
+    }
+}
+
+// Decodes audio bytes and returns the total number of decoded 48 kHz stereo float32 samples.
+// On decode error, if `temp_fallback_path` is non-empty and Windows IMFSourceReader is available,
+// writes to the temp file, decodes via IMFSourceReader, and removes the temp file afterward.
+pub fn decode_audio_probe(
+    raw_bytes: [u8],
+    temp_fallback_path: str,
+) -> Result<u64, str> needs { AudioCodecSys, std.sys.Fs } {
+    match (decode_audio_bytes_to_48k_stereo(raw_bytes)) {
+        .Ok(pcm) => return .Ok(pcm.len())
+        .Err(primary_err) => {
+            if (temp_fallback_path.is_empty()) {
+                return .Err(primary_err)
+            }
+            let buf = copy_vec_u8(raw_bytes)
+            std.sys.Fs.write(temp_fallback_path, buf) catch {
+                std.sys.IoError { .. } => return .Err("${primary_err} (temp write failed)")
+            }
+            defer { try_remove_temp(temp_fallback_path) }
+
+            if (!open_mf_reader_str(temp_fallback_path)) {
+                return .Err("${primary_err} (IMFSourceReader unavailable or failed)")
+            }
+            defer { AudioCodecSys.mf_reader_close() }
+
+            let chunk_cap = PLAYBACK_CHUNK_FLOATS * 4
+            let chunk: Vec<f32> = Vec.filled(chunk_cap, 0.0f32)
+            let total: u64 = 0
+            while (true) {
+                let c_mut = chunk.items.slice_mut(0, chunk_cap)
+                let n = AudioCodecSys.mf_reader_read_f32(mut c_mut, chunk_cap.to_i32())
+                if (n < 0) {
+                    if (total > 0) { break }
+                    return .Err("${primary_err} (IMFSourceReader read error)")
+                }
+                if (n == 0) { break }
+                total += n.to_u64()
+            }
+            if (total == 0) {
+                return .Err("${primary_err} (IMFSourceReader decoded zero samples)")
+            }
+            .Ok(total)
+        }
+    }
+}
+
+fn pulse_sink_arg(dev_name: str) -> str {
+    let t = dev_name.trim()
+    if (t.is_empty() || t == "default" || t == "Default Audio Device") {
+        return ""
+    }
+    t.clone()
+}
+
+// Plays interleaved 48 kHz stereo float32 PCM through Windows winmm (or Linux PulseAudio)
+// with live volume/mute (NaN-safe exact silence), pause/resume, instant stop/generation abort,
+// frame-accurate elapsed_ms, and 12-band FFT spectrum callback.
+// Returns true if playback completed naturally, false if aborted or device error.
+pub fn play_pcm_stereo_stream(
+    pcm_f32: [f32],
+    dev_name: str,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    on_progress: PlaybackProgress -> (),
+) -> bool needs { WinAudioSys, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let total_frames = pcm_f32.len() / 2
+    let total_ms = frames_to_ms(total_frames)
+    if (total_frames == 0) {
+        return true
+    }
+
+    let use_win = WinAudioSys.available() != 0
+    let ring: Vec<f32> = Vec.filled(SPECTRUM_FFT_SIZE, 0.0f32)
+    let ring_pos: u64 = 0
+    let out_buf: Vec<f32> = Vec.filled(PLAYBACK_CHUNK_FLOATS, 0.0f32)
+    let played_frames: u64 = 0
+    let offset_frames: u64 = 0
+
+    if (use_win) {
+        let target = if (dev_name.trim() == "default") { "" } else { dev_name.trim() }
+        if (!open_winaudio_str(target)) {
+            return false
+        }
+        let _ = WinAudioSys.clear_abort()
+        defer { let _ = WinAudioSys.close() }
+
+        let was_paused = false
+        while (offset_frames < total_frames) {
+            if (is_aborted(stop_flag, play_gen, my_gen)) {
+                let _ = WinAudioSys.flush()
+                on_progress(PlaybackProgress {
+                    elapsed_ms: frames_to_ms(played_frames)
+                    total_ms: total_ms
+                    bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+                })
+                return false
+            }
+            if (paused_flag.load(.Relaxed)) {
+                if (!was_paused) {
+                    let _ = WinAudioSys.pause()
+                    was_paused = true
+                }
+                on_progress(PlaybackProgress {
+                    elapsed_ms: frames_to_ms(played_frames)
+                    total_ms: total_ms
+                    bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+                })
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if (was_paused) {
+                let _ = WinAudioSys.resume()
+                was_paused = false
+            }
+
+            let count_frames = std.num.min(PLAYBACK_CHUNK_FRAMES, total_frames - offset_frames)
+            let count_floats = count_frames * 2
+            let src_slice = pcm_f32[offset_frames * 2..(offset_frames + count_frames) * 2]
+            let ring_s = ring.items.slice_mut(0, SPECTRUM_FFT_SIZE)
+            let out_s = out_buf.items.slice_mut(0, count_floats)
+            let written_frames = apply_gain_and_record(
+                src_slice,
+                read_live_volume(vol_bits),
+                muted_flag.load(.Relaxed),
+                1.0f32,
+                mut ring_s,
+                mut ring_pos,
+                mut out_s,
+            )
+            let ok = WinAudioSys.write_f32(out_buf.view_of()[0..written_frames * 2], (written_frames * 2).to_i32()) != 0
+            if (!ok) {
+                let _ = WinAudioSys.flush()
+                return false
+            }
+            offset_frames += written_frames
+            played_frames += written_frames
+            on_progress(PlaybackProgress {
+                elapsed_ms: frames_to_ms(played_frames)
+                total_ms: total_ms
+                bands: compute_ordered_bands(ring.view_of(), ring_pos)
+            })
+        }
+        let _ = WinAudioSys.drain()
+        on_progress(PlaybackProgress {
+            elapsed_ms: total_ms
+            total_ms: total_ms
+            bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+        })
+        return !is_aborted(stop_flag, play_gen, my_gen)
+    }
+
+    // Linux fallback: pure-Blood PulseAudio 48 kHz stereo driver.
+    let pp = PulsePlayer.open("CrowdDJ", pulse_sink_arg(dev_name)) catch {
+        PulseError { .. } => return false
+    }
+    defer { pp.close() }
+    let _ = pp.open_stream() catch {
+        PulseError { .. } => return false
+    }
+    defer { pp.delete_stream() }
+
+    let start_ns = std.sys.Clock.now()
+    let chunks_sent: u64 = 0
+    let seek_on_read = false
+    let prefill_chunks: u64 = 12 // ~240 ms cushion
+
+    while (offset_frames < total_frames) {
+        if (is_aborted(stop_flag, play_gen, my_gen)) {
+            pp.flush()
+            on_progress(PlaybackProgress {
+                elapsed_ms: frames_to_ms(played_frames)
+                total_ms: total_ms
+                bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+            })
+            return false
+        }
+        if (paused_flag.load(.Relaxed)) {
+            pp.flush()
+            while (paused_flag.load(.Relaxed)) {
+                if (is_aborted(stop_flag, play_gen, my_gen)) {
+                    pp.flush()
+                    return false
+                }
+                on_progress(PlaybackProgress {
+                    elapsed_ms: frames_to_ms(played_frames)
+                    total_ms: total_ms
+                    bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+                })
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            seek_on_read = true
+            chunks_sent = 0
+            start_ns = std.sys.Clock.now()
+        }
+
+        let count_frames = std.num.min(PLAYBACK_CHUNK_FRAMES, total_frames - offset_frames)
+        let count_floats = count_frames * 2
+        let src_slice = pcm_f32[offset_frames * 2..(offset_frames + count_frames) * 2]
+        let ring_s = ring.items.slice_mut(0, SPECTRUM_FFT_SIZE)
+        let out_s = out_buf.items.slice_mut(0, count_floats)
+        let written_frames = apply_gain_and_record(
+            src_slice,
+            read_live_volume(vol_bits),
+            muted_flag.load(.Relaxed),
+            1.0f32,
+            mut ring_s,
+            mut ring_pos,
+            mut out_s,
+        )
+        if (!pp.write_stereo_f32(out_buf.view_of()[0..written_frames * 2], seek_on_read)) {
+            return false
+        }
+        seek_on_read = false
+        offset_frames += written_frames
+        played_frames += written_frames
+        chunks_sent += 1
+        on_progress(PlaybackProgress {
+            elapsed_ms: frames_to_ms(played_frames)
+            total_ms: total_ms
+            bands: compute_ordered_bands(ring.view_of(), ring_pos)
+        })
+
+        if (chunks_sent >= prefill_chunks) {
+            let target_ns = start_ns + (chunks_sent - prefill_chunks + 1) * 19_500_000u64
+            let now_ns = std.sys.Clock.now()
+            if (target_ns > now_ns) {
+                let wait_ms = (target_ns - now_ns) / 1_000_000u64
+                if (wait_ms > 0) {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+            }
+        }
+    }
+    on_progress(PlaybackProgress {
+        elapsed_ms: total_ms
+        total_ms: total_ms
+        bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+    })
+    !is_aborted(stop_flag, play_gen, my_gen)
+}
+
+// Plays a local audio file (.mp3, .m4a, .mp4, .wav, .flac, .ogg, .opus, .webm, .aac).
+// On Windows, streams directly via IMFSourceReader -> winmm without loading the entire track.
+// Otherwise falls back to reading file bytes -> decode_audio_bytes_to_48k_stereo -> play_pcm_stereo_stream.
+pub fn play_local_file(
+    path: str,
+    dev_name: str,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    on_progress: PlaybackProgress -> (),
+) -> Result<bool, str> needs { WinAudioSys, AudioCodecSys, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if (WinAudioSys.available() != 0 && open_mf_reader_str(path)) {
+        defer { AudioCodecSys.mf_reader_close() }
+        let target = if (dev_name.trim() == "default") { "" } else { dev_name.trim() }
+        if (!open_winaudio_str(target)) {
+            return .Err("failed to open Windows audio output device")
+        }
+        let _ = WinAudioSys.clear_abort()
+        defer { let _ = WinAudioSys.close() }
+
+        let read_buf: Vec<f32> = Vec.filled(PLAYBACK_CHUNK_FLOATS, 0.0f32)
+        let out_buf: Vec<f32> = Vec.filled(PLAYBACK_CHUNK_FLOATS, 0.0f32)
+        let ring: Vec<f32> = Vec.filled(SPECTRUM_FFT_SIZE, 0.0f32)
+        let ring_pos: u64 = 0
+        let played_frames: u64 = 0
+        let was_paused = false
+
+        while (true) {
+            if (is_aborted(stop_flag, play_gen, my_gen)) {
+                let _ = WinAudioSys.flush()
+                on_progress(PlaybackProgress {
+                    elapsed_ms: frames_to_ms(played_frames)
+                    total_ms: 0
+                    bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+                })
+                return .Ok(false)
+            }
+            if (paused_flag.load(.Relaxed)) {
+                if (!was_paused) {
+                    let _ = WinAudioSys.pause()
+                    was_paused = true
+                }
+                on_progress(PlaybackProgress {
+                    elapsed_ms: frames_to_ms(played_frames)
+                    total_ms: 0
+                    bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+                })
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if (was_paused) {
+                let _ = WinAudioSys.resume()
+                was_paused = false
+            }
+
+            let rb_mut = read_buf.items.slice_mut(0, PLAYBACK_CHUNK_FLOATS)
+            let got = AudioCodecSys.mf_reader_read_f32(mut rb_mut, PLAYBACK_CHUNK_FLOATS.to_i32())
+            if (got < 0) {
+                let _ = WinAudioSys.flush()
+                return .Err("IMFSourceReader read error while playing file")
+            }
+            if (got == 0) {
+                break
+            }
+            let got_u = got.to_u64()
+            let src_slice = read_buf.view_of()[0..got_u]
+            let ring_s = ring.items.slice_mut(0, SPECTRUM_FFT_SIZE)
+            let out_s = out_buf.items.slice_mut(0, got_u)
+            let written_frames = apply_gain_and_record(
+                src_slice,
+                read_live_volume(vol_bits),
+                muted_flag.load(.Relaxed),
+                1.0f32,
+                mut ring_s,
+                mut ring_pos,
+                mut out_s,
+            )
+            if (written_frames > 0) {
+                if (WinAudioSys.write_f32(out_buf.view_of()[0..written_frames * 2], (written_frames * 2).to_i32()) == 0) {
+                    let _ = WinAudioSys.flush()
+                    return .Ok(false)
+                }
+                played_frames += written_frames
+                on_progress(PlaybackProgress {
+                    elapsed_ms: frames_to_ms(played_frames)
+                    total_ms: 0
+                    bands: compute_ordered_bands(ring.view_of(), ring_pos)
+                })
+            }
+        }
+        let _ = WinAudioSys.drain()
+        on_progress(PlaybackProgress {
+            elapsed_ms: frames_to_ms(played_frames)
+            total_ms: frames_to_ms(played_frames)
+            bands: Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+        })
+        return .Ok(!is_aborted(stop_flag, play_gen, my_gen))
+    }
+
+    let raw = std.sys.Fs.read(path) catch {
+        err => return .Err("failed to read local audio file: ${err}")
+    }
+    let pcm = decode_audio_bytes_to_48k_stereo(raw.view_of())?
+    .Ok(play_pcm_stereo_stream(
+        pcm.view_of(),
+        dev_name,
+        vol_bits,
+        muted_flag,
+        paused_flag,
+        stop_flag,
+        play_gen,
+        my_gen,
+        on_progress,
+    ))
+}
+
+// Decodes audio bytes and plays them. If direct decoding fails (e.g. missing opus.dll on Windows)
+// and `temp_fallback_path` is non-empty, writes bytes to `temp_fallback_path`, plays via
+// IMFSourceReader (`play_local_file`), and deletes the temp file afterward.
+pub fn decode_and_play_bytes(
+    raw_bytes: [u8],
+    temp_fallback_path: str,
+    dev_name: str,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    on_progress: PlaybackProgress -> (),
+) -> Result<bool, str> needs { WinAudioSys, AudioCodecSys, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match (decode_audio_bytes_to_48k_stereo(raw_bytes)) {
+        .Ok(pcm) => return .Ok(play_pcm_stereo_stream(
+            pcm.view_of(),
+            dev_name,
+            vol_bits,
+            muted_flag,
+            paused_flag,
+            stop_flag,
+            play_gen,
+            my_gen,
+            on_progress,
+        ))
+        .Err(primary_err) => {
+            if (temp_fallback_path.is_empty() || WinAudioSys.available() == 0) {
+                return .Err(primary_err)
+            }
+            let buf = copy_vec_u8(raw_bytes)
+            std.sys.Fs.write(temp_fallback_path, buf) catch {
+                std.sys.IoError { .. } => return .Err("${primary_err} (temp write failed)")
+            }
+            defer { try_remove_temp(temp_fallback_path) }
+            play_local_file(
+                temp_fallback_path,
+                dev_name,
+                vol_bits,
+                muted_flag,
+                paused_flag,
+                stop_flag,
+                play_gen,
+                my_gen,
+                on_progress,
+            )
+        }
+    }
+}
+
+test "decode_audio_probe decodes WAV >= 1024 floats and NaN volume yields exact silence" {
+    // 1024 stereo frames PCM16 @ 48 kHz = 2048 floats
+    let frames: u64 = 1024
+    let pcm_bytes = std.bytes.Bytes.with_capacity(frames * 4)
+    for i in 0..frames {
+        let s: u16 = if ((i % 2) == 0) { 8192u16 } else { 0xE000u16 }
+        pcm_bytes.push_u16_le(s)
+        pcm_bytes.push_u16_le(s)
+    }
+    let wav = make_test_wav(1u16, 2u16, 48000u32, 16u16, pcm_bytes.view_of())
+
+    provide { AudioCodecSys, std.sys.MemFs } {
+        let res = decode_audio_probe(wav.view_of(), "")
+        match (res) {
+            .Ok(count) => assert count == 2048
+            .Err(_msg) => assert false
+        }
+    }
+
+    // NaN volume must produce exact 0.0f32 silence
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let eng = AudioEngine.new("default")
+    eng.set_volume(nan)
+    assert eng.volume == 0.0f32
+    assert eng.effective_gain() == 0.0f32
+
+    let samples: Vec<f32> = [0.75f32, -0.75f32]
+    let ring: Vec<f32> = Vec.filled(8, 0.5f32)
+    let out: Vec<f32> = Vec.filled(2, 0.5f32)
+    let rpos: u64 = 0
+    let rs = ring.items.slice_mut(0, 8)
+    let os = out.items.slice_mut(0, 2)
+    let _ = apply_gain_and_record(samples.view_of(), nan, false, 1.0f32, mut rs, mut rpos, mut os)
+    assert out[0] == 0.0f32 && out[1] == 0.0f32
+    assert ring[0] == 0.0f32
+}
+
+test "read_live_volume clamps NaN, negative, and >1.5" {
+    let a = std.sync.Atomic.new<u32>(std.f32.to_bits(0.75f32))
+    assert read_live_volume(a) == 0.75f32
+    a.store(0x7FC00000u32, .Relaxed) // NaN
+    assert read_live_volume(a) == 0.0f32
+    a.store(std.f32.to_bits(-0.3f32), .Relaxed)
+    assert read_live_volume(a) == 0.0f32
+    a.store(std.f32.to_bits(2.5f32), .Relaxed)
+    assert read_live_volume(a) == 1.5f32
+}
+
+test "aac_ms_to_au_index and aac_au_index_to_ms round-trip" {
+    assert aac_ms_to_au_index(-500i64, 48000) == 0u64
+    assert aac_ms_to_au_index(0i64, 48000) == 0u64
+    assert aac_au_index_to_ms(0u64, 48000) == 0i64
+
+    // 48 kHz: 1 AU = 21.333... ms; 30000 ms -> 1406 AUs -> 29994 ms (within 1 AU frame = 22 ms)
+    let idx48 = aac_ms_to_au_index(30000i64, 48000)
+    assert idx48 == 1406u64
+    let back48 = aac_au_index_to_ms(idx48, 48000)
+    assert back48 >= 29978i64 && back48 <= 30000i64
+
+    // Default sample rate fallback (<= 0 -> 44100 Hz): 10000 ms -> 430 AUs -> 9984 ms
+    let idx_def = aac_ms_to_au_index(10000i64, 0)
+    assert idx_def == aac_ms_to_au_index(10000i64, 44100)
+    let back_def = aac_au_index_to_ms(idx_def, 0)
+    assert back_def >= 9975i64 && back_def <= 10000i64
+}

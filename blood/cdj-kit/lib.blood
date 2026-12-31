@@ -1,0 +1,9 @@
+namespace cdj_kit
+
+pub fn version() -> str {
+    "0.5.0"
+}
+
+test "cdj_kit scaffold" {
+    assert version() == "0.5.0"
+}

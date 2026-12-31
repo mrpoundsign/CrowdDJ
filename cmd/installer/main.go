@@ -12,7 +12,6 @@ import (
 	"github.com/mrpoundsign/appinstaller/pkg/installerui"
 
 	"github.com/mrpoundsign/CrowdDJ/assets"
-	"github.com/mrpoundsign/CrowdDJ/internal/config"
 	"github.com/mrpoundsign/CrowdDJ/internal/streamdeck"
 	"github.com/mrpoundsign/CrowdDJ/internal/towncrierlink"
 )
@@ -20,8 +19,10 @@ import (
 //go:embed payload/*
 var payloadFS embed.FS
 
+const appID = "com.github.mrpoundsign.crowddj"
+
 var (
-	AppVersion = "0.4.1"
+	AppVersion = "0.5.0"
 
 	// Overridable in unit tests to guarantee strict test isolation inside t.TempDir().
 	streamDeckPluginsDirOverride string
@@ -31,6 +32,17 @@ var (
 func main() {
 	spec := buildAppSpec()
 	os.Exit(installerui.RunMain(spec, assets.AppIcon))
+}
+
+func configDir() (string, error) {
+	if testing.Testing() {
+		return filepath.Join(os.TempDir(), "crowddj-test-config"), nil
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, appID), nil
 }
 
 func resolveStreamDeckTargetDir() string {
@@ -56,7 +68,7 @@ func resolveTownCrierNativeTargetDir() string {
 func buildAppSpec() installer.AppSpec {
 	return installer.AppSpec{
 		AppName:       "CrowdDJ",
-		AppID:         config.AppID,
+		AppID:         appID,
 		Description:   "Zero-auth interactive livestream song request & playback system",
 		Publisher:     "mrpoundsign",
 		Version:       AppVersion,
@@ -70,7 +82,7 @@ func buildAppSpec() installer.AppSpec {
 		},
 		DataDirsToPurge: func() []string {
 			var dirs []string
-			if cfgDir, err := config.ConfigDir(); err == nil && cfgDir != "" {
+			if cfgDir, err := configDir(); err == nil && cfgDir != "" {
 				dirs = append(dirs, cfgDir)
 			}
 			return dirs

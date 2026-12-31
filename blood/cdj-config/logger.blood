@@ -1,0 +1,107 @@
+namespace cdj_config
+
+// Structured rotating log line formatter and file writer helper.
+
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 10485760
+pub const DEFAULT_MAX_BACKUPS: u64 = 3
+
+pub struct LogConfig {
+    path: str
+    max_bytes: u64
+    max_backups: u64
+}
+
+pub fn default_log_config(path: str) -> LogConfig {
+    LogConfig {
+        path: path.clone(),
+        max_bytes: DEFAULT_MAX_LOG_BYTES,
+        max_backups: DEFAULT_MAX_BACKUPS,
+    }
+}
+
+pub fn default_log_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = config_dir()?
+    let logs_dir = std.path.join(dir, "logs")
+    std.path.join(logs_dir, "crowddj.log")
+}
+
+pub fn format_log_line(level: str, component: str, message: str, timestamp_ms: i64) -> str {
+    let ts_sec = if (timestamp_ms < 0) { 0 } else { timestamp_ms / 1000 }
+    let ms_rem = if (timestamp_ms < 0) { 0 } else { timestamp_ms % 1000 }
+    let ts = std.time.Timestamp { ns: ts_sec * 1000000000 }
+    let base_iso = std.time.format_rfc3339(ts)
+    let iso = base_iso.clone()
+    if (base_iso.ends_with("Z") && base_iso.len() >= 19u64) {
+        let stem = base_iso[0..base_iso.len() - 1u64]
+        let out = ""
+        out.push(stem)
+        out.push(".")
+        std.text.push_u64_pad_start(mut out, ms_rem.to_u64(), 3u64, std.text.Char('0'))
+        out.push("Z")
+        iso = out
+    }
+    let lvl = std.text.ascii_upper_str(level.trim())
+    let lvl_str = if (lvl.is_empty()) { "INFO" } else { lvl }
+    let comp = component.trim()
+    if (comp.is_empty()) {
+        return "[$iso] [$lvl_str] $message\n"
+    }
+    "[$iso] [$lvl_str] [$comp] $message\n"
+}
+
+priv fn backup_path(base_path: str, index: u64) -> str {
+    "$base_path.$index"
+}
+
+pub fn rotate_if_needed(path: str, max_bytes: u64, max_backups: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (max_bytes == 0u64) {
+        return
+    }
+    if (!(std.sys.Fs.exists(path)?)) {
+        return
+    }
+    let st = std.sys.Fs.stat(path)?
+    if (st.len < max_bytes) {
+        return
+    }
+    if (max_backups == 0u64) {
+        std.sys.Fs.remove(path)?
+        return
+    }
+    let oldest = backup_path(path, max_backups)
+    if (std.sys.Fs.exists(oldest)?) {
+        std.sys.Fs.remove(oldest)?
+    }
+    let idx: u64 = max_backups
+    while (idx > 1u64) {
+        let src = backup_path(path, idx - 1u64)
+        let dst = backup_path(path, idx)
+        if (std.sys.Fs.exists(src)?) {
+            std.sys.Fs.rename(src, dst)?
+        }
+        idx -= 1u64
+    }
+    let first = backup_path(path, 1u64)
+    std.sys.Fs.rename(path, first)?
+}
+
+pub fn append_line(cfg: LogConfig, level: str, component: str, message: str, timestamp_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(cfg.path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(p) {
+        if (!p.is_empty()) {
+            std.sys.Fs.make_dir_all(p)?
+        }
+    }
+    rotate_if_needed(cfg.path, cfg.max_bytes, cfg.max_backups)?
+    let line = format_log_line(level, component, message, timestamp_ms)
+    let bytes = std.bytes.of_str(line)
+    let fd = std.sys.Fs.open(cfg.path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+pub fn append_now(cfg: LogConfig, level: str, component: str, message: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ts = std.sys.Clock.wall()
+    let ms = ts.ns / 1000000
+    append_line(cfg, level, component, message, ms)?
+}

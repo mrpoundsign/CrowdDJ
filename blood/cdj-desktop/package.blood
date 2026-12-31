@@ -1,0 +1,35 @@
+Package {
+    name: "cdj_desktop"
+    version: "0.5.0"
+    entry: "cdj_desktop.main"
+    windows: Windows {
+        icon: "icon.ico"
+        product: "CrowdDJ"
+        description: "CrowdDJ Interactive Livestream Song Request System (Blood)"
+        company: "mrpoundsign"
+        copyright: "AGPL-3.0"
+    }
+    ffi: Ffi {
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "cdj-kit", source: .Path { path: "../cdj-kit" }, allow_ffi: true }
+        Dep { name: "cdj-config", source: .Path { path: "../cdj-config" } }
+        Dep { name: "cdj-secrets", source: .Path { path: "../cdj-secrets" }, allow_ffi: true }
+        Dep { name: "cdj-tls", source: .Path { path: "../cdj-tls" }, allow_ffi: true }
+        Dep { name: "cdj-queue", source: .Path { path: "../cdj-queue" } }
+        Dep { name: "cdj-media", source: .Path { path: "../cdj-media" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "cdj-ytauth", source: .Path { path: "../cdj-ytauth" }, allow_ffi: true }
+        Dep { name: "cdj-audio", source: .Path { path: "../cdj-audio" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "cdj-platform", source: .Path { path: "../cdj-platform" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "cdj-ws", source: .Path { path: "../cdj-ws" }, caps: [.Clock, .Net] }
+        Dep { name: "cdj-integrations", source: .Path { path: "../cdj-integrations" } }
+        Dep { name: "cdj-plugin", source: .Path { path: "../cdj-plugin" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio], allow_ffi: true }
+    ]
+}

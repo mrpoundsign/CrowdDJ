@@ -1,0 +1,1970 @@
+namespace cdj_desktop
+
+// Live runtime helpers & background workers for config persistence, SQLite backup library,
+// unplayable store, rotating debug logger, Stream Deck / TownCrier integrations, audio playback
+// (winmm/PulseAudio + IMFSourceReader + Opus), YouTube Music WebView2 auth, Twitch IRC/EventSub/OAuth,
+// local HTTP/WS/SSE server supervisor, and OS clipboard/URL/file-picker helpers.
+
+pub struct DebugLogger {
+    pub enabled: bool
+    pub cfg_shared: std.sync.Shared<std.sync.Mutex<cdj_config.LogConfig>>
+}
+
+pub fn DebugLogger.disabled() -> DebugLogger {
+    DebugLogger {
+        enabled: false
+        cfg_shared: std.sync.Shared.new_mutex(cdj_config.default_log_config(""))
+    }
+}
+
+pub fn DebugLogger.open(log_path: str) -> DebugLogger {
+    let trimmed = log_path.trim()
+    if (trimmed.is_empty()) {
+        return DebugLogger.disabled()
+    }
+    DebugLogger {
+        enabled: true
+        cfg_shared: std.sync.Shared.new_mutex(cdj_config.default_log_config(trimmed))
+    }
+}
+
+pub fn DebugLogger.share(l: DebugLogger) -> DebugLogger {
+    DebugLogger {
+        enabled: l.enabled
+        cfg_shared: std.sync.Shared.share(l.cfg_shared)
+    }
+}
+
+pub fn DebugLogger.release(move l: DebugLogger) {
+    std.sync.Shared.release_mutex(move l.cfg_shared)
+}
+
+pub fn log_line(l: DebugLogger, level: str, comp: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    if (!l.enabled) { return }
+    std.sync.Shared.with_mutex(l.cfg_shared) { cfg =>
+        if (!cfg.path.is_empty()) {
+            let _ = try {
+                cdj_config.append_now(cfg, level, comp, msg)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+pub fn log_info(l: DebugLogger, comp: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    log_line(l, "INFO", comp, msg)
+}
+
+pub fn log_err(l: DebugLogger, comp: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    log_line(l, "ERROR", comp, msg)
+}
+
+pub fn load_or_default_config() -> (cdj_config.Config, str) needs { std.sys.Env, std.sys.Fs } {
+    let path_opt: Option<str> = try { .Some(cdj_config.config_file_path()?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let path = path_opt ?? ""
+    if (path.is_empty()) {
+        return (cdj_config.default_config(), "")
+    }
+    let cfg_opt: Option<cdj_config.Config> = try {
+        .Some(cdj_config.load_from(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.json.Bad { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match (cfg_opt) {
+        .Some(c) => (c, path)
+        .None => (cdj_config.default_config(), path)
+    }
+}
+
+pub fn save_config_quiet(path: str, cfg: cdj_config.Config) needs { std.sys.Fs } {
+    if (path.is_empty()) { return }
+    let _ = try { cdj_config.save_to(path, cfg)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn load_backup_tracks_from_db_diag(db_path: str) -> Result<Vec<cdj_config.Track>, str> needs { std.sys.Fs } {
+    if (db_path.is_empty()) { return .Ok([]) }
+    let db_res: Result<cdj_media.PlaylistDB, cdj_media.PlaylistDbError> = try {
+        .Ok(cdj_media.PlaylistDB.open_at(db_path)?)
+    } catch { err => .Err(err) }
+    match (move db_res) {
+        .Ok(db) => {
+            let res: Result<Vec<cdj_config.Track>, str> = try {
+                .Ok(db.list_active()?)
+            } catch {
+                cdj_media.PlaylistDbError.OpenFailed(e) => .Err("open: ${e}")
+                cdj_media.PlaylistDbError.QueryFailed(e) => .Err("query: ${e}")
+                cdj_media.PlaylistDbError.InvalidTrack(e) => .Err("invalid: ${e}")
+                cdj_media.PlaylistDbError.IoFailed(e) => .Err("io: ${e}")
+            }
+            db.close()
+            res
+        }
+        .Err(.OpenFailed(e)) => .Err("open: ${e}")
+        .Err(.QueryFailed(e)) => .Err("query: ${e}")
+        .Err(.InvalidTrack(e)) => .Err("invalid: ${e}")
+        .Err(.IoFailed(e)) => .Err("io: ${e}")
+    }
+}
+
+pub fn load_backup_tracks_from_db(db_path: str) -> Vec<cdj_config.Track> needs { std.sys.Fs } {
+    match (load_backup_tracks_from_db_diag(db_path)) {
+        .Ok(rows) => rows
+        .Err(_) => []
+    }
+}
+
+pub fn upsert_backup_track_db(db_path: str, tr: cdj_config.Track, now_ms: i64) needs { std.sys.Fs } {
+    if (db_path.is_empty()) { return }
+    let db_res: Result<cdj_media.PlaylistDB, cdj_media.PlaylistDbError> = try {
+        .Ok(cdj_media.PlaylistDB.open_at(db_path)?)
+    } catch { err => .Err(err) }
+    match (move db_res) {
+        .Ok(db) => {
+            let _ = try { db.upsert_track(tr, now_ms)?; true } catch {
+                cdj_media.PlaylistDbError.OpenFailed(_) => false
+                cdj_media.PlaylistDbError.QueryFailed(_) => false
+                cdj_media.PlaylistDbError.InvalidTrack(_) => false
+                cdj_media.PlaylistDbError.IoFailed(_) => false
+            }
+            db.close()
+        }
+        .Err(_) => ()
+    }
+}
+
+pub fn import_backup_tracks_db(db_path: str, tracks: [cdj_config.Track], now_ms: i64) -> (i64, i64) needs { std.sys.Fs } {
+    if (db_path.is_empty()) { return (0, 0) }
+    let db_res: Result<cdj_media.PlaylistDB, cdj_media.PlaylistDbError> = try {
+        .Ok(cdj_media.PlaylistDB.open_at(db_path)?)
+    } catch { err => .Err(err) }
+    match (move db_res) {
+        .Ok(db) => {
+            let res: (i64, i64) = try {
+                db.import_tracks(tracks, false, now_ms)?
+            } catch {
+                cdj_media.PlaylistDbError.OpenFailed(_) => (0, 0)
+                cdj_media.PlaylistDbError.QueryFailed(_) => (0, 0)
+                cdj_media.PlaylistDbError.InvalidTrack(_) => (0, 0)
+                cdj_media.PlaylistDbError.IoFailed(_) => (0, 0)
+            }
+            db.close()
+            res
+        }
+        .Err(_) => (0, 0)
+    }
+}
+
+pub fn remove_backup_track_db(db_path: str, id_or_url: str) needs { std.sys.Fs } {
+    if (db_path.is_empty()) { return }
+    let db_res: Result<cdj_media.PlaylistDB, cdj_media.PlaylistDbError> = try {
+        .Ok(cdj_media.PlaylistDB.open_at(db_path)?)
+    } catch { err => .Err(err) }
+    match (move db_res) {
+        .Ok(db) => {
+            let _ = try { db.mark_removed(id_or_url)?; true } catch {
+                cdj_media.PlaylistDbError.OpenFailed(_) => false
+                cdj_media.PlaylistDbError.QueryFailed(_) => false
+                cdj_media.PlaylistDbError.InvalidTrack(_) => false
+                cdj_media.PlaylistDbError.IoFailed(_) => false
+            }
+            db.close()
+        }
+        .Err(_) => ()
+    }
+}
+
+pub fn clear_backup_db(db_path: str) needs { std.sys.Fs } {
+    if (db_path.is_empty()) { return }
+    let db_res: Result<cdj_media.PlaylistDB, cdj_media.PlaylistDbError> = try {
+        .Ok(cdj_media.PlaylistDB.open_at(db_path)?)
+    } catch { err => .Err(err) }
+    match (move db_res) {
+        .Ok(db) => {
+            let _ = try { db.clear()?; true } catch {
+                cdj_media.PlaylistDbError.OpenFailed(_) => false
+                cdj_media.PlaylistDbError.QueryFailed(_) => false
+                cdj_media.PlaylistDbError.InvalidTrack(_) => false
+                cdj_media.PlaylistDbError.IoFailed(_) => false
+            }
+            db.close()
+        }
+        .Err(_) => ()
+    }
+}
+
+pub fn load_unplayable_quiet(path: str) -> Vec<cdj_media.UnplayableTrack> needs { std.sys.Fs } {
+    if (path.is_empty()) { return [] }
+    try { cdj_media.load_unplayable_from(path)? } catch {
+        std.sys.IoError { .. } => []
+        std.json.Bad { .. } => []
+        std.Malformed { .. } => []
+    }
+}
+
+pub fn save_unplayable_quiet(path: str, items: [cdj_media.UnplayableTrack]) needs { std.sys.Fs } {
+    if (path.is_empty()) { return }
+    let _ = try { cdj_media.save_unplayable_to(path, items)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn load_yt_cookies() -> Vec<cdj_ytauth.StoredCookie> needs { cdj_secrets.SecretsSys } {
+    match (cdj_ytauth.load_cookie_bundle()) {
+        .Some(b) => b.cookies
+        .None => []
+    }
+}
+
+pub fn detect_audio_ext(raw_bytes: [u8]) -> str {
+    if (raw_bytes.len() >= 8u64) {
+        if (raw_bytes[0u64] == 0x1Au8 && raw_bytes[1u64] == 0x45u8 && raw_bytes[2u64] == 0xDFu8 && raw_bytes[3u64] == 0xA3u8) {
+            return ".webm"
+        }
+        if (raw_bytes[0u64] == 'O' && raw_bytes[1u64] == 'g' && raw_bytes[2u64] == 'g' && raw_bytes[3u64] == 'S') {
+            return ".ogg"
+        }
+        if (raw_bytes[0u64] == 'R' && raw_bytes[1u64] == 'I' && raw_bytes[2u64] == 'F' && raw_bytes[3u64] == 'F') {
+            return ".wav"
+        }
+        let b4 = raw_bytes[4u64]
+        let b5 = raw_bytes[5u64]
+        let b6 = raw_bytes[6u64]
+        let b7 = raw_bytes[7u64]
+        if ((b4 == 'f' && b5 == 't' && b6 == 'y' && b7 == 'p')
+            || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'v')
+            || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'f')
+            || (b4 == 's' && b5 == 'i' && b6 == 'd' && b7 == 'x')) {
+            return ".m4a"
+        }
+    }
+    ".m4a"
+}
+
+pub fn go_secret_keys() -> Vec<str> {
+    [
+        "twitch_access_token"
+        "twitch_refresh_token"
+        "twitch_user_id"
+        "twitch_user_login"
+        "twitch_display_name"
+        "twitch_token_expiry"
+        "youtube_music_cookies"
+    ]
+}
+
+/// Reads Go CrowdDJ's `secrets.json` and imports any missing keys via caller callbacks.
+/// Never logs secret values — only imported key names.
+pub fn import_go_secrets_with(
+    secrets_path: str,
+    has_key: str -> bool,
+    put_key: (str, str) -> bool,
+    logger: DebugLogger,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    if (secrets_path.is_empty()) { return [] }
+    let exists = try { std.sys.Fs.exists(secrets_path)? } catch { std.sys.IoError { .. } => false }
+    if (!exists) { return [] }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(secrets_path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return [] }
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = root_opt else {
+        log_err(logger, "secrets", "Failed to parse Go secrets.json")
+        return []
+    }
+    if (!root.is_object()) { return [] }
+    let imported: Vec<str> = []
+    let keys = go_secret_keys()
+    for k in keys {
+        if (has_key(k)) { continue }
+        if (root.get_view(k) is .Some(v)) {
+            if (v.as_str() is .Some(val)) {
+                if (!val.trim().is_empty()) {
+                    if (put_key(k, val)) {
+                        imported.push(k.clone())
+                    }
+                }
+            }
+        }
+    }
+    if (!imported.is_empty()) {
+        log_info(logger, "secrets", "Imported Go secrets keys: [${std.text.join(imported, ", ")}]")
+    }
+    imported
+}
+
+pub fn sync_go_secrets_json(secrets_path: str, logger: DebugLogger) needs { std.sys.Fs, std.sys.Clock, cdj_secrets.SecretsSys } {
+    let _ = import_go_secrets_with(
+        secrets_path,
+        { k =>
+            match (cdj_secrets.get_secret(k)) {
+                .Some(existing) => !existing.trim().is_empty()
+                .None => false
+            }
+        },
+        { k, val => cdj_secrets.set_secret(k, val) },
+        logger,
+    )
+}
+
+/// Read-only cookie peek from Go CrowdDJ's `secrets.json` (never mutates CredMan/keyring).
+pub fn read_go_secrets_yt_cookies(secrets_path: str) -> (Vec<cdj_ytauth.StoredCookie>, bool, bool) needs { std.sys.Fs } {
+    if (secrets_path.is_empty()) { return ([], false, false) }
+    let exists = try { std.sys.Fs.exists(secrets_path)? } catch { std.sys.IoError { .. } => false }
+    if (!exists) { return ([], false, false) }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(secrets_path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return ([], true, false) }
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = root_opt else { return ([], true, false) }
+    if (root.get_view("youtube_music_cookies") is .Some(v)) {
+        if (v.as_str() is .Some(cookie_json)) {
+            if (cdj_ytauth.decode_cookie_bundle(cookie_json) is .Some(bundle)) {
+                let signed = cdj_ytauth.has_authenticated_cookies(bundle.cookies.view_of())
+                return (bundle.cookies, true, signed)
+            }
+        }
+    }
+    ([], true, false)
+}
+
+pub fn refresh_integrations_status(mut s: AppState) needs { std.sys.Env, std.sys.Fs } {
+    if (s.sd_plugins_dir.is_empty()) {
+        s.sd_plugins_dir = cdj_integrations.default_plugins_dir()
+    }
+    let sd_st = cdj_integrations.check_plugin_status(s.sd_plugins_dir)
+    s.sd_installed = sd_st.installed
+    s.sd_version = if (sd_st.installed && !sd_st.installed_version.is_empty()) {
+        sd_st.installed_version.clone()
+    } else {
+        sd_st.bundled_version.clone()
+    }
+    s.sd_status_text = if (!sd_st.installed) {
+        "Stream Deck plugin not installed"
+    } else if (sd_st.needs_update) {
+        "Update available (v${sd_st.installed_version} -> v${sd_st.bundled_version})"
+    } else {
+        "✓ Stream Deck Plugin v${sd_st.installed_version} installed (up to date)"
+    }
+
+    if (s.tc_native_dir.is_empty()) {
+        s.tc_native_dir = cdj_integrations.default_towncrier_native_dir()
+    }
+    if (s.tc_plugin_dir.is_empty()) {
+        s.tc_plugin_dir = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { .. } => "."
+        }
+    }
+    let tc_st = cdj_integrations.check_link_status(s.tc_native_dir)
+    s.tc_linked = tc_st.linked
+    s.tc_status_text = if (tc_st.linked) {
+        "✓ Linked to TownCrier (${tc_st.plugin_dir}) — approve once in TownCrier -> Settings -> Plugins if updated"
+    } else if (tc_st.towncrier_detected) {
+        "TownCrier detected — click Link TownCrier to register CrowdDJ"
+    } else {
+        "Not linked to TownCrier"
+    }
+}
+
+pub fn refresh_audio_devices_list(mut s: AppState) needs { cdj_audio.WinAudioSys, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let devs: Vec<str> = ["Default Audio Device"]
+    if (cdj_audio.WinAudioSys.available() != 0) {
+        let count = cdj_audio.WinAudioSys.device_count()
+        for i in 0..count {
+            let buf: buf<u8> = std.buf.filled<u8>(256u64, 0u8)
+            let n = {
+                let dst: [u8] = std.buf.slice_mut<u8>(mut buf, 0u64, 256u64)
+                cdj_audio.WinAudioSys.device_name(i, mut dst, 256)
+            }
+            if (n > 0) {
+                let len = std.num.min<u64>(n.to_u64(), 255u64)
+                let slice: [u8] = std.buf.slice<u8>(buf, 0u64, len)
+                let name = std.text.from_utf8_slice(slice) catch {
+                    std.Malformed { .. } => "(device)"
+                }
+                let trimmed = name.trim()
+                if (!trimmed.is_empty() && !devs.contains(trimmed)) {
+                    devs.push(trimmed)
+                }
+            }
+        }
+    } else {
+        let sinks = try { cdj_audio.list_pulse_sinks()? } catch {
+            cdj_audio.PulseError { .. } => []
+        }
+        for sk in sinks {
+            if (!sk.name.is_empty() && !devs.contains(sk.name)) {
+                devs.push(sk.name.clone())
+            }
+        }
+    }
+    s.audio_devices = devs
+}
+
+pub fn play_test_chime_now(vol: f32, muted: bool, device_name: str) -> Result<str, str> needs { cdj_audio.WinAudioSys, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let raw = cdj_audio.synthesize_test_chime()
+    let gain: f32 = if (muted || !(vol > 0.0f32)) { 0.0f32 } else { std.num.clamp<f32>(vol, 0.0f32, 1.0f32) }
+    let scaled: Vec<f32> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        scaled.push(if (gain == 0.0f32) { 0.0f32 } else { raw[i] * gain })
+    }
+    if (cdj_audio.WinAudioSys.available() != 0) {
+        let opened = provide { std.mem.Arena } {
+            let cdev = std.ffi.CStr.from_str(device_name) catch {
+                std.Malformed { .. } => return .Err("invalid audio device name")
+            }
+            cdj_audio.WinAudioSys.open(cdev, cdj_audio.SAMPLE_RATE) != 0
+        }
+        if (!opened) {
+            let e = cdj_audio.winaudio_last_error_str()
+            return .Err("Audio device open failed (\"${device_name}\"): ${e}")
+        }
+        let info = cdj_audio.winaudio_active_info_str()
+        let _ = cdj_audio.WinAudioSys.clear_abort()
+        let wrote = cdj_audio.WinAudioSys.write_f32(scaled.view_of(), scaled.len().to_i32()) != 0
+        if (!wrote) {
+            let e = cdj_audio.winaudio_last_error_str()
+            let _ = cdj_audio.WinAudioSys.flush()
+            let _ = cdj_audio.WinAudioSys.close()
+            return .Err("Audio output write failed: ${e}")
+        }
+        let _ = cdj_audio.WinAudioSys.drain()
+        let _ = cdj_audio.WinAudioSys.close()
+        return .Ok(info)
+    }
+    let sink = if (device_name == "Default Audio Device") { "" } else { device_name }
+    let p_res: Result<cdj_audio.PulsePlayer, cdj_audio.PulseError> = try {
+        .Ok(cdj_audio.PulsePlayer.open("CrowdDJ-Blood", sink)?)
+    } catch { err => .Err(err) }
+    match (move p_res) {
+        .Ok(player) => {
+            let ok = player.write_stereo_f32(scaled.view_of(), false)
+            cdj_audio.PulsePlayer.close(move player)
+            if (ok) { .Ok("PulseAudio sink=\"${device_name}\"") } else { .Err("PulseAudio write failed") }
+        }
+        .Err(err) => .Err("PulseAudio open failed: ${err.message}")
+    }
+}
+
+pub fn pick_local_audio_file() -> Option<str> needs { cdj_audio.WinShellSys } {
+    let buf: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+    let n = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut buf, 0u64, 4096u64)
+        cdj_audio.WinShellSys.win_pick_audio_file(mut dst, 4096)
+    }
+    if (n <= 0) { return .None }
+    let len = std.num.min<u64>(n.to_u64(), 4095u64)
+    let slice: [u8] = std.buf.slice<u8>(buf, 0u64, len)
+    let path = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => return .None
+    }
+    let trimmed = path.trim()
+    if (trimmed.is_empty()) { .None } else { .Some(trimmed) }
+}
+
+pub fn copy_to_clipboard_os(txt: str) needs { cdj_audio.WinShellSys } {
+    let bytes = std.bytes.of_str(txt)
+    let _ = cdj_audio.WinShellSys.clipboard_set(bytes.view_of(), bytes.len().to_i32())
+}
+
+pub fn open_url_os(url: str) needs { cdj_audio.WinShellSys } {
+    let bytes = std.bytes.of_str(url)
+    let _ = cdj_audio.WinShellSys.open_url(bytes.view_of(), bytes.len().to_i32())
+}
+
+pub fn is_local_track(tr: cdj_config.Track) -> bool {
+    let wp = std.text.ascii_lower_str(tr.webpage_url.trim())
+    let st = std.text.ascii_lower_str(tr.stream_url.trim())
+    if (wp.starts_with("file://") || st.starts_with("file://")) { return true }
+    if (!st.is_empty() && !st.starts_with("http")) { return true }
+    if (!wp.is_empty() && !wp.starts_with("http")) { return true }
+    false
+}
+
+pub fn local_track_path(tr: cdj_config.Track) -> str {
+    let candidate = if (!tr.stream_url.trim().is_empty()) { tr.stream_url.trim() } else { tr.webpage_url.trim() }
+    if (candidate.starts_with("file:///") && candidate.len() > 8u64) {
+        let rest = candidate[8u64..candidate.len()].clone()
+        // Windows drive path (e.g. file:///C:/...) vs Unix path
+        if (rest.len() >= 2u64 && rest.byte(1u64) == ':') {
+            return rest
+        }
+        return candidate[7u64..candidate.len()].clone()
+    }
+    if (candidate.starts_with("file://") && candidate.len() > 7u64) {
+        return candidate[7u64..candidate.len()].clone()
+    }
+    candidate
+}
+
+pub fn push_ev(tx: std.sync.Sink<BackendEvent>, move ev: BackendEvent) {
+    let _ = tx.try_send(move ev)
+}
+
+pub fn sync_ws_state(
+    shared: std.sync.Shared<std.sync.Mutex<cdj_ws.WsServerState>>,
+    s: AppState,
+) {
+    let snap = s.queue_mgr.snapshot()
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.cfg = cdj_config.clone_config(s.cfg)
+        st.style = cdj_ws.overlay_style_from_config(s.cfg)
+        st.state = cdj_ws.StateSnapshot {
+            playing: s.is_playing && !s.is_paused
+            paused: s.is_paused
+            stop_after_current: s.stop_after_current
+            volume: s.cfg.volume.to_f32()
+            muted: s.muted
+            accepting_requests: s.cfg.accepting_requests
+            queue_length: snap.request_queue.len().to_i64()
+            backup_length: snap.backup_queue.len().to_i64()
+            elapsed_sec: s.elapsed_ms.to_f64() / 1000.0
+            duration_sec: s.duration_ms.to_f64() / 1000.0
+            current_track: match (snap.current_track) {
+                .Some(tr) => .Some(cdj_config.clone_track(tr))
+                .None => .None
+            }
+        }
+        st.spectrum_bands = s.spectrum_bands.clone()
+        st.sse_rev += 1u64
+        st.style_rev += 1u64
+    }
+}
+
+pub fn now_unix_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn now_unix_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+// =========================================================================
+// Live Background Workers
+// =========================================================================
+
+fn read_live_vol_safe(vol_bits: std.sync.Atomic<u32>) -> f32 {
+    let v = std.f32.from_bits(vol_bits.load(.Relaxed))
+    if (!(v > 0.0f32)) {
+        0.0f32
+    } else if (v > 1.5f32) {
+        1.5f32
+    } else {
+        v
+    }
+}
+
+fn frames_to_ms_48k(frames: u64) -> i64 {
+    (frames.to_i64() * 1000) / cdj_audio.SAMPLE_RATE.to_i64()
+}
+
+fn is_play_aborted(stop_flag: std.sync.Atomic<bool>, play_gen: std.sync.Atomic<u64>, my_gen: u64) -> bool {
+    stop_flag.load(.Acquire) || play_gen.load(.Acquire) != my_gen
+}
+
+fn compute_worker_bands(ring: [f32], ring_pos: u64) -> Vec<f32> {
+    let len = ring.len()
+    if (len == 0u64) {
+        return Vec.filled(cdj_audio.SPECTRUM_BAND_COUNT, 0.0f32)
+    }
+    let ordered: Vec<f32> = Vec.with_capacity(len)
+    let pos = ring_pos % len
+    for i in pos..len { ordered.push(ring[i]) }
+    for i in 0..pos { ordered.push(ring[i]) }
+    cdj_audio.compute_spectrum_bands(ordered.view_of(), cdj_audio.SAMPLE_RATE)
+}
+
+fn close_pulse_opt(move opt: Option<cdj_audio.PulsePlayer>) needs { std.sys.Net } {
+    match (move opt) {
+        .Some(p) => cdj_audio.PulsePlayer.close(move p)
+        .None => ()
+    }
+}
+
+fn open_win_audio_dev(dev_name: str) -> bool needs { cdj_audio.WinAudioSys } {
+    let target = if (dev_name.trim() == "default") { "" } else { dev_name.trim() }
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(target) catch { std.Malformed { .. } => return false }
+        cdj_audio.WinAudioSys.open(cs, cdj_audio.SAMPLE_RATE) != 0
+    }
+}
+
+fn open_mf_reader_file(path: str) -> bool needs { cdj_audio.AudioCodecSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        cdj_audio.AudioCodecSys.mf_reader_open(cs) != 0
+    }
+}
+
+fn play_pcm_worker(
+    pcm_f32: [f32],
+    dev_name: str,
+    mut pulse_opt: Option<cdj_audio.PulsePlayer>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    seek_target_ms: std.sync.Atomic<i64>,
+    my_gen: u64,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    logger: DebugLogger,
+) -> Result<bool, str> needs { cdj_audio.WinAudioSys, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let total_frames = pcm_f32.len() / 2u64
+    let total_ms = frames_to_ms_48k(total_frames)
+    if (total_frames == 0u64) { return .Ok(true) }
+
+    let ring: Vec<f32> = Vec.filled(cdj_audio.SPECTRUM_FFT_SIZE, 0.0f32)
+    let ring_pos: u64 = 0u64
+    let out_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+    let played_frames: u64 = 0u64
+    let offset_frames: u64 = 0u64
+
+    if (cdj_audio.WinAudioSys.available() != 0) {
+        if (!open_win_audio_dev(dev_name)) {
+            let err_str = cdj_audio.winaudio_last_error_str()
+            log_err(logger, "audio", "WinAudio open failed dev=\"${dev_name}\": ${err_str}")
+            return .Err("Audio device open failed (\"${dev_name}\"): ${err_str}")
+        }
+        let info_str = cdj_audio.winaudio_active_info_str()
+        log_info(logger, "audio", "WinAudio opened: ${info_str}")
+        let _ = cdj_audio.WinAudioSys.clear_abort()
+        defer { let _ = cdj_audio.WinAudioSys.close() }
+        let was_paused = false
+        while (offset_frames < total_frames) {
+            if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                log_info(logger, "audio", "WinAudio flushed/aborted gen=${my_gen} at ${frames_to_ms_48k(played_frames)}ms")
+                return .Ok(false)
+            }
+            let req_seek = seek_target_ms.swap(-1i64, .AcqRel)
+            if (req_seek >= 0i64) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                let _ = cdj_audio.WinAudioSys.clear_abort()
+                let target_f = req_seek.to_u64() * 48u64
+                offset_frames = std.num.min<u64>(target_f, total_frames)
+                played_frames = offset_frames
+                push_ev(ev_tx, .PlaybackProgress {
+                    elapsed_ms: frames_to_ms_48k(played_frames)
+                    duration_ms: total_ms
+                    bands: []
+                })
+                log_info(logger, "playback", "Seek applied (PCM) target_ms=${req_seek} frame=${offset_frames}")
+                if (paused_flag.load(.Relaxed)) {
+                    was_paused = true
+                    continue
+                }
+                if (offset_frames >= total_frames) { break }
+            }
+            if (paused_flag.load(.Relaxed)) {
+                if (!was_paused) {
+                    let _ = cdj_audio.WinAudioSys.pause()
+                    log_info(logger, "audio", "WinAudio paused gen=${my_gen}")
+                    was_paused = true
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if (was_paused) {
+                let _ = cdj_audio.WinAudioSys.resume()
+                log_info(logger, "audio", "WinAudio resumed gen=${my_gen}")
+                was_paused = false
+            }
+            let count_frames = std.num.min(cdj_audio.PLAYBACK_CHUNK_FRAMES, total_frames - offset_frames)
+            let src_slice = pcm_f32[offset_frames * 2u64..(offset_frames + count_frames) * 2u64]
+            let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+            let out_s = out_buf.items.slice_mut(0u64, count_frames * 2u64)
+            let written = cdj_audio.apply_gain_and_record(
+                src_slice,
+                read_live_vol_safe(vol_bits),
+                muted_flag.load(.Relaxed),
+                1.0f32,
+                mut ring_s,
+                mut ring_pos,
+                mut out_s,
+            )
+            if (cdj_audio.WinAudioSys.write_f32(out_buf.view_of()[0u64..written * 2u64], (written * 2u64).to_i32()) == 0) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                    log_info(logger, "audio", "WinAudio write interrupted by abort gen=${my_gen}")
+                    return .Ok(false)
+                }
+                let err_str = cdj_audio.winaudio_last_error_str()
+                log_err(logger, "audio", "WinAudio write failed: ${err_str}")
+                return .Err("Audio output write failed: ${err_str}")
+            }
+            offset_frames += written
+            played_frames += written
+            if ((played_frames % (cdj_audio.PLAYBACK_CHUNK_FRAMES * 4u64)) < cdj_audio.PLAYBACK_CHUNK_FRAMES) {
+                push_ev(ev_tx, .PlaybackProgress {
+                    elapsed_ms: frames_to_ms_48k(played_frames)
+                    duration_ms: total_ms
+                    bands: compute_worker_bands(ring.view_of(), ring_pos)
+                })
+            }
+        }
+        let _ = cdj_audio.WinAudioSys.drain()
+        return .Ok(!is_play_aborted(stop_flag, play_gen, my_gen))
+    }
+
+    // Linux path using pre-opened PulsePlayer received over channel (shareable std.sys.Net only!)
+    let taken = std.mem.replace(mut pulse_opt, .None)
+    match (move taken) {
+        .None => .Err("Audio device open failed (PulseAudio unavailable)")
+        .Some(pp) => {
+            let stream_ok = try { let _ = pp.open_stream()?; true } catch { cdj_audio.PulseError { .. } => false }
+            if (!stream_ok) {
+                close_pulse_opt(std.mem.replace(mut pulse_opt, .Some(move pp)))
+                return .Err("Audio output stream open failed (PulseAudio)")
+            }
+            let completed = true
+            let write_failed = false
+            while (offset_frames < total_frames) {
+                if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                    pp.flush()
+                    completed = false
+                    break
+                }
+                let req_seek = seek_target_ms.swap(-1i64, .AcqRel)
+                if (req_seek >= 0i64) {
+                    pp.flush()
+                    let target_f = req_seek.to_u64() * 48u64
+                    offset_frames = std.num.min<u64>(target_f, total_frames)
+                    played_frames = offset_frames
+                    push_ev(ev_tx, .PlaybackProgress {
+                        elapsed_ms: frames_to_ms_48k(played_frames)
+                        duration_ms: total_ms
+                        bands: []
+                    })
+                    if (!paused_flag.load(.Relaxed) && offset_frames >= total_frames) { break }
+                }
+                if (paused_flag.load(.Relaxed)) {
+                    pp.flush()
+                    while (paused_flag.load(.Relaxed)) {
+                        if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                            completed = false
+                            break
+                        }
+                        let p_seek = seek_target_ms.swap(-1i64, .AcqRel)
+                        if (p_seek >= 0i64) {
+                            let target_f = p_seek.to_u64() * 48u64
+                            offset_frames = std.num.min<u64>(target_f, total_frames)
+                            played_frames = offset_frames
+                            push_ev(ev_tx, .PlaybackProgress {
+                                elapsed_ms: frames_to_ms_48k(played_frames)
+                                duration_ms: total_ms
+                                bands: []
+                            })
+                        }
+                        std.sys.Clock.sleep(std.time.millis(20))
+                    }
+                    if (!completed) { break }
+                    if (offset_frames >= total_frames) { break }
+                }
+                let count_frames = std.num.min(cdj_audio.PLAYBACK_CHUNK_FRAMES, total_frames - offset_frames)
+                let src_slice = pcm_f32[offset_frames * 2u64..(offset_frames + count_frames) * 2u64]
+                let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+                let out_s = out_buf.items.slice_mut(0u64, count_frames * 2u64)
+                let written = cdj_audio.apply_gain_and_record(
+                    src_slice,
+                    read_live_vol_safe(vol_bits),
+                    muted_flag.load(.Relaxed),
+                    1.0f32,
+                    mut ring_s,
+                    mut ring_pos,
+                    mut out_s,
+                )
+                if (!pp.write_stereo_f32(out_buf.view_of()[0u64..written * 2u64], false)) {
+                    completed = false
+                    write_failed = !is_play_aborted(stop_flag, play_gen, my_gen)
+                    break
+                }
+                offset_frames += written
+                played_frames += written
+                if ((played_frames % (cdj_audio.PLAYBACK_CHUNK_FRAMES * 4u64)) < cdj_audio.PLAYBACK_CHUNK_FRAMES) {
+                    push_ev(ev_tx, .PlaybackProgress {
+                        elapsed_ms: frames_to_ms_48k(played_frames)
+                        duration_ms: total_ms
+                        bands: compute_worker_bands(ring.view_of(), ring_pos)
+                    })
+                }
+            }
+            pp.delete_stream()
+            close_pulse_opt(std.mem.replace(mut pulse_opt, .Some(move pp)))
+            if (write_failed) {
+                return .Err("Audio output write failed (PulseAudio)")
+            }
+            .Ok(completed && !is_play_aborted(stop_flag, play_gen, my_gen))
+        }
+    }
+}
+
+fn play_local_file_worker(
+    path: str,
+    dev_name: str,
+    mut pulse_opt: Option<cdj_audio.PulsePlayer>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    seek_target_ms: std.sync.Atomic<i64>,
+    my_gen: u64,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    logger: DebugLogger,
+) -> Result<bool, str> needs {
+    cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys, std.sys.Net, std.sys.Fs, std.sys.Clock,
+} {
+    if (cdj_audio.WinAudioSys.available() != 0 && open_mf_reader_file(path)) {
+        defer { cdj_audio.AudioCodecSys.mf_reader_close() }
+        if (!open_win_audio_dev(dev_name)) {
+            let err_str = cdj_audio.winaudio_last_error_str()
+            log_err(logger, "audio", "WinAudio open failed (MFSourceReader) dev=\"${dev_name}\": ${err_str}")
+            return .Err("Audio device open failed (\"${dev_name}\"): ${err_str}")
+        }
+        let info_str = cdj_audio.winaudio_active_info_str()
+        log_info(logger, "audio", "MFSourceReader + WinAudio opened: ${info_str} path=\"${path}\"")
+        let _ = cdj_audio.WinAudioSys.clear_abort()
+        defer { let _ = cdj_audio.WinAudioSys.close() }
+        let read_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+        let out_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+        let ring: Vec<f32> = Vec.filled(cdj_audio.SPECTRUM_FFT_SIZE, 0.0f32)
+        let ring_pos: u64 = 0u64
+        let played_frames: u64 = 0u64
+        let was_paused = false
+        while (true) {
+            if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                log_info(logger, "audio", "MFSourceReader flushed/aborted gen=${my_gen}")
+                return .Ok(false)
+            }
+            let req_seek = seek_target_ms.swap(-1i64, .AcqRel)
+            if (req_seek >= 0i64) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                let _ = cdj_audio.WinAudioSys.clear_abort()
+                let _ = cdj_audio.AudioCodecSys.mf_reader_seek_ms(req_seek)
+                played_frames = req_seek.to_u64() * 48u64
+                push_ev(ev_tx, .PlaybackProgress {
+                    elapsed_ms: frames_to_ms_48k(played_frames)
+                    duration_ms: 0
+                    bands: []
+                })
+                log_info(logger, "playback", "Seek applied (MFSourceReader) pos_ms=${req_seek}")
+                if (paused_flag.load(.Relaxed)) {
+                    was_paused = true
+                    continue
+                }
+            }
+            if (paused_flag.load(.Relaxed)) {
+                if (!was_paused) {
+                    let _ = cdj_audio.WinAudioSys.pause()
+                    log_info(logger, "audio", "MFSourceReader paused gen=${my_gen}")
+                    was_paused = true
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if (was_paused) {
+                let _ = cdj_audio.WinAudioSys.resume()
+                log_info(logger, "audio", "MFSourceReader resumed gen=${my_gen}")
+                was_paused = false
+            }
+            let rb_s = read_buf.items.slice_mut(0u64, cdj_audio.PLAYBACK_CHUNK_FLOATS)
+            let got = cdj_audio.AudioCodecSys.mf_reader_read_f32(mut rb_s, cdj_audio.PLAYBACK_CHUNK_FLOATS.to_i32())
+            if (got <= 0) { break }
+            let pairs = got.to_u64() / 2u64
+            let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+            let out_s = out_buf.items.slice_mut(0u64, pairs * 2u64)
+            let written = cdj_audio.apply_gain_and_record(
+                read_buf.view_of()[0u64..pairs * 2u64],
+                read_live_vol_safe(vol_bits),
+                muted_flag.load(.Relaxed),
+                1.0f32,
+                mut ring_s,
+                mut ring_pos,
+                mut out_s,
+            )
+            if (cdj_audio.WinAudioSys.write_f32(out_buf.view_of()[0u64..written * 2u64], (written * 2u64).to_i32()) == 0) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                    return .Ok(false)
+                }
+                let err_str = cdj_audio.winaudio_last_error_str()
+                log_err(logger, "audio", "MFSourceReader WinAudio write failed: ${err_str}")
+                return .Err("Audio output write failed: ${err_str}")
+            }
+            played_frames += written
+            if ((played_frames % (cdj_audio.PLAYBACK_CHUNK_FRAMES * 4u64)) < cdj_audio.PLAYBACK_CHUNK_FRAMES) {
+                push_ev(ev_tx, .PlaybackProgress {
+                    elapsed_ms: frames_to_ms_48k(played_frames)
+                    duration_ms: 0
+                    bands: compute_worker_bands(ring.view_of(), ring_pos)
+                })
+            }
+        }
+        let _ = cdj_audio.WinAudioSys.drain()
+        return .Ok(!is_play_aborted(stop_flag, play_gen, my_gen))
+    }
+
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read local audio file")
+    }
+    let pcm = cdj_audio.decode_audio_bytes_to_48k_stereo(raw.view_of())?
+    play_pcm_worker(pcm.view_of(), dev_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, seek_target_ms, my_gen, ev_tx, logger)
+}
+
+struct AacTrackBuffer {
+    meta_ready: bool = false
+    sample_rate: i32 = 44100
+    channels: i32 = 2
+    asc: Vec<u8> = []
+    frames: Vec<Vec<u8>> = []
+    total_compressed_bytes: u64 = 0u64
+    eof: bool = false
+    eof_summary: str = ""
+    err: str = ""
+    fallback_pcm: Option<Vec<f32>> = .None
+    fallback_file_path: str = ""
+}
+
+fn AacTrackBuffer.new() -> AacTrackBuffer {
+    AacTrackBuffer {}
+}
+
+fn copy_u8_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+fn is_mp4_container_magic(chunk: [u8]) -> bool {
+    if (chunk.len() < 8u64) { return false }
+    let b4 = chunk[4u64]
+    let b5 = chunk[5u64]
+    let b6 = chunk[6u64]
+    let b7 = chunk[7u64]
+    (b4 == 'f' && b5 == 't' && b6 == 'y' && b7 == 'p')
+        || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'v')
+        || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'f')
+        || (b4 == 's' && b5 == 'i' && b6 == 'd' && b7 == 'x')
+}
+
+fn run_remote_aac_producer(
+    track_id: str,
+    cookies: Vec<cdj_ytauth.StoredCookie>,
+    prefer_aac: bool,
+    webview_dir: str,
+    temp_dir: str,
+    track_buf: std.sync.Shared<std.sync.Mutex<AacTrackBuffer>>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_abort: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    logger: DebugLogger,
+) needs {
+    cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys,
+    cdj_tls.TlsSys, cdj_ytauth.WebViewSys,
+    std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock,
+} {
+    let demux = cdj_audio.StreamingMp4AacDemuxer.new()
+    let checked_fmt = false
+    let is_mp4 = false
+    let sent_meta = false
+    let streamed_any = false
+    let raw_fb = std.bytes.Bytes.new()
+    let max_fb_bytes: u64 = 33_554_432u64
+
+    let stream_res = cdj_media.resolve_and_stream_audio_abortable(
+        track_id,
+        cookies.view_of(),
+        prefer_aac,
+        webview_dir,
+        play_abort,
+        now_unix_sec(),
+        now_unix_ms(),
+    ) { chunk =>
+        if (stop_flag.load(.Acquire) || play_abort.load(.Acquire) || play_gen.load(.Acquire) != my_gen) {
+            return false
+        }
+        if (!checked_fmt && !chunk.is_empty()) {
+            checked_fmt = true
+            is_mp4 = is_mp4_container_magic(chunk)
+        }
+        if (is_mp4) {
+            let aus = demux.feed(chunk)
+            if (!sent_meta && demux.has_moov()) {
+                let sr = demux.sample_rate()
+                let ch = demux.channels()
+                let asc = demux.audio_specific_cfg()
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    b.sample_rate = if (sr > 0) { sr } else { 44100 }
+                    b.channels = if (ch > 0) { ch } else { 2 }
+                    b.asc = asc
+                    b.meta_ready = true
+                }
+                sent_meta = true
+            }
+            if (!aus.is_empty()) {
+                streamed_any = true
+                if (raw_fb.len() > 0u64) {
+                    raw_fb.clear()
+                }
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    for au in aus {
+                        b.total_compressed_bytes += au.len()
+                        b.frames.push(copy_u8_slice(au.view_of()))
+                    }
+                }
+            }
+        }
+        if (!streamed_any && raw_fb.len() < max_fb_bytes) {
+            let room = max_fb_bytes - raw_fb.len()
+            let take = std.num.min<u64>(chunk.len(), room)
+            raw_fb.push_bytes(chunk[0u64..take])
+        }
+        true
+    }
+
+    if (stop_flag.load(.Acquire) || play_abort.load(.Acquire) || play_gen.load(.Acquire) != my_gen) {
+        return
+    }
+    match (stream_res) {
+        .Err(e) => {
+            if (e != "aborted") {
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    b.err = e
+                    b.eof = true
+                }
+            }
+        }
+        .Ok(summary) => {
+            if (streamed_any) {
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    b.eof_summary = summary
+                    b.eof = true
+                }
+                return
+            }
+            if (raw_fb.len() == 0u64) {
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    b.err = "empty audio stream"
+                    b.eof = true
+                }
+                return
+            }
+            let raw_vec = std.bytes.Bytes.into_vec(move raw_fb)
+            if (is_mp4) {
+                let parsed_opt: Option<cdj_audio.Mp4AacStream> = try {
+                    .Some(cdj_audio.demux_mp4_aac(raw_vec.view_of())?)
+                } catch { cdj_audio.Mp4Error { .. } => .None }
+                if (parsed_opt is .Some(parsed)) {
+                    if (!parsed.access_units.is_empty()) {
+                        let sr = if (parsed.meta.sample_rate > 0) { parsed.meta.sample_rate } else { 44100 }
+                        let ch = if (parsed.meta.channels > 0) { parsed.meta.channels } else { 2 }
+                        let asc = parsed.meta.audio_specific_cfg
+                        let aus = parsed.access_units
+                        std.sync.Shared.with_mutex(track_buf) { mut b =>
+                            b.sample_rate = sr
+                            b.channels = ch
+                            b.asc = asc
+                            b.meta_ready = true
+                            for au in aus {
+                                b.total_compressed_bytes += au.len()
+                                b.frames.push(copy_u8_slice(au.view_of()))
+                            }
+                            b.eof_summary = summary
+                            b.eof = true
+                        }
+                        return
+                    }
+                }
+            }
+            match (cdj_audio.decode_audio_bytes_to_48k_stereo(raw_vec.view_of())) {
+                .Ok(pcm) => {
+                    std.sync.Shared.with_mutex(track_buf) { mut b =>
+                        b.fallback_pcm = .Some(pcm)
+                        b.eof_summary = summary
+                        b.eof = true
+                    }
+                }
+                .Err(dec_err) => {
+                    if (cdj_audio.WinAudioSys.available() == 0 || temp_dir.is_empty()) {
+                        std.sync.Shared.with_mutex(track_buf) { mut b =>
+                            b.err = dec_err
+                            b.eof = true
+                        }
+                    } else {
+                        let ext = detect_audio_ext(raw_vec.view_of())
+                        let tmp_path = std.path.join(temp_dir, "cdj-stream-${my_gen}${ext}")
+                        let wr_ok = try {
+                            std.sys.Fs.make_dir_all(temp_dir)?
+                            std.sys.Fs.write(tmp_path, raw_vec)?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        if (!wr_ok) {
+                            std.sync.Shared.with_mutex(track_buf) { mut b =>
+                                b.err = dec_err
+                                b.eof = true
+                            }
+                        } else {
+                            log_info(logger, "playback", "Falling back to MFSourceReader tmp=\"${tmp_path}\"")
+                            std.sync.Shared.with_mutex(track_buf) { mut b =>
+                                b.fallback_file_path = tmp_path
+                                b.eof_summary = summary
+                                b.eof = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_pcm_no_progress_win(
+    pcm_f32: [f32],
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    mut ring: Vec<f32>,
+    mut ring_pos: u64,
+    mut out_buf: Vec<f32>,
+    logger: DebugLogger,
+) -> Result<bool, str> needs { cdj_audio.WinAudioSys, std.sys.Fs, std.sys.Clock } {
+    let total_frames = pcm_f32.len() / 2u64
+    let offset_frames: u64 = 0u64
+    while (offset_frames < total_frames) {
+        if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+            let _ = cdj_audio.WinAudioSys.flush()
+            return .Ok(false)
+        }
+        let count_frames = std.num.min(cdj_audio.PLAYBACK_CHUNK_FRAMES, total_frames - offset_frames)
+        let src_slice = pcm_f32[offset_frames * 2u64..(offset_frames + count_frames) * 2u64]
+        let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+        let out_s = out_buf.items.slice_mut(0u64, count_frames * 2u64)
+        let written = cdj_audio.apply_gain_and_record(
+            src_slice,
+            read_live_vol_safe(vol_bits),
+            muted_flag.load(.Relaxed),
+            1.0f32,
+            mut ring_s,
+            mut ring_pos,
+            mut out_s,
+        )
+        if (cdj_audio.WinAudioSys.write_f32(out_buf.view_of()[0u64..written * 2u64], (written * 2u64).to_i32()) == 0) {
+            let _ = cdj_audio.WinAudioSys.flush()
+            if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                return .Ok(false)
+            }
+            let err_str = cdj_audio.winaudio_last_error_str()
+            log_err(logger, "audio", "WinAudio write failed: ${err_str}")
+            return .Err("Audio output write failed: ${err_str}")
+        }
+        offset_frames += written
+    }
+    .Ok(true)
+}
+
+fn consume_aac_track_worker(
+    tid: str,
+    start_ms: i64,
+    total_ms: i64,
+    dev_name: str,
+    mut pulse_opt: Option<cdj_audio.PulsePlayer>,
+    track_buf: std.sync.Shared<std.sync.Mutex<AacTrackBuffer>>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_abort: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    seek_target_ms: std.sync.Atomic<i64>,
+    my_gen: u64,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    logger: DebugLogger,
+) -> Result<bool, str> needs {
+    cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys, cdj_ytauth.WebViewSys,
+    std.sys.Net, std.sys.Fs, std.sys.Clock,
+} {
+    // Wait until either AAC metadata + >= 1 frame is ready, fallback is populated, or EOF/error.
+    let init_meta_ready = false
+    let init_sr = 44100
+    let init_ch = 2
+    let init_asc: Vec<u8> = []
+    let init_frames_len: u64 = 0u64
+    let init_eof = false
+    let init_err = ""
+    let init_fb_pcm: Option<Vec<f32>> = .None
+    let init_fb_path = ""
+
+    while (true) {
+        if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+            play_abort.store(true, .Release)
+            cdj_ytauth.cancel_webview()
+            return .Ok(false)
+        }
+        let ready = false
+        std.sync.Shared.with_mutex(track_buf) { mut b =>
+            if (b.meta_ready && !b.frames.is_empty()) {
+                init_meta_ready = true
+                init_sr = b.sample_rate
+                init_ch = b.channels
+                init_asc = copy_u8_slice(b.asc.view_of())
+                init_frames_len = b.frames.len()
+                ready = true
+            } else if (b.fallback_pcm is .Some(_)) {
+                init_fb_pcm = std.mem.replace(mut b.fallback_pcm, .None)
+                ready = true
+            } else if (!b.fallback_file_path.is_empty()) {
+                init_fb_path = b.fallback_file_path.clone()
+                b.fallback_file_path = ""
+                ready = true
+            } else if (b.eof || !b.err.is_empty()) {
+                init_eof = b.eof
+                init_err = b.err.clone()
+                init_frames_len = b.frames.len()
+                ready = true
+            }
+        }
+        if (ready) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+
+    if (init_fb_pcm is .Some(fb_pcm)) {
+        log_info(logger, "playback", "Playing fallback PCM id=${tid} floats=${fb_pcm.len()} ttfa_ms=${now_unix_ms() - start_ms}")
+        return play_pcm_worker(
+            fb_pcm.view_of(), dev_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, seek_target_ms, my_gen, ev_tx, logger,
+        )
+    }
+    if (!init_fb_path.is_empty()) {
+        log_info(logger, "playback", "Playing fallback MFSourceReader id=${tid} path=\"${init_fb_path}\" ttfa_ms=${now_unix_ms() - start_ms}")
+        let mr = play_local_file_worker(
+            init_fb_path, dev_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, seek_target_ms, my_gen, ev_tx, logger,
+        )
+        let _ = try { std.sys.Fs.remove(init_fb_path)?; true } catch { std.sys.IoError { .. } => false }
+        return mr
+    }
+    if (!init_meta_ready || init_frames_len == 0u64) {
+        if (!init_err.is_empty()) {
+            return .Err(init_err)
+        }
+        if (init_eof) {
+            return .Err("empty audio stream")
+        }
+        return .Err("AAC stream missing moov metadata")
+    }
+
+    if (cdj_audio.WinAudioSys.available() == 0 || cdj_audio.AudioCodecSys.mf_aac_available() == 0) {
+        play_abort.store(true, .Release)
+        cdj_ytauth.cancel_webview()
+        return .Err("Windows Media Foundation AAC decoder not available")
+    }
+    if (cdj_audio.AudioCodecSys.mf_aac_open(init_sr, init_ch, init_asc.view_of(), init_asc.len().to_i32()) == 0) {
+        play_abort.store(true, .Release)
+        cdj_ytauth.cancel_webview()
+        return .Err("failed to open Media Foundation AAC MFT")
+    }
+    defer { cdj_audio.AudioCodecSys.mf_aac_close() }
+
+    if (!open_win_audio_dev(dev_name)) {
+        let err_str = cdj_audio.winaudio_last_error_str()
+        play_abort.store(true, .Release)
+        cdj_ytauth.cancel_webview()
+        return .Err("Audio device open failed (\"${dev_name}\"): ${err_str}")
+    }
+    let _ = cdj_audio.WinAudioSys.clear_abort()
+    defer { let _ = cdj_audio.WinAudioSys.close() }
+
+    log_info(logger, "playback", "First audio ready id=${tid} ttfa_ms=${now_unix_ms() - start_ms} sr=${init_sr} ch=${init_ch} aus=${init_frames_len}")
+    log_info(logger, "audio", "WinAudio opened (AAC streaming): ${cdj_audio.winaudio_active_info_str()}")
+
+    let scratch: Vec<f32> = Vec.filled(65536u64, 0.0f32)
+    let ring: Vec<f32> = Vec.filled(cdj_audio.SPECTRUM_FFT_SIZE, 0.0f32)
+    let ring_pos: u64 = 0u64
+    let out_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+    let out_sr = init_sr
+    let out_ch = init_ch
+    let cur_au: u64 = 0u64
+    let was_paused = false
+
+    while (true) {
+        if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+            play_abort.store(true, .Release)
+            cdj_ytauth.cancel_webview()
+            let _ = cdj_audio.WinAudioSys.flush()
+            return .Ok(false)
+        }
+        let req_seek = seek_target_ms.swap(-1i64, .AcqRel)
+        if (req_seek >= 0i64) {
+            let _ = cdj_audio.WinAudioSys.flush()
+            let _ = cdj_audio.WinAudioSys.clear_abort()
+            let _ = cdj_audio.AudioCodecSys.mf_aac_flush()
+            let cur_req_ms = req_seek
+            let target_au = cdj_audio.aac_ms_to_au_index(cur_req_ms, out_sr)
+            let seek_aborted = false
+            let seek_frames_len: u64 = 0u64
+            let seek_eof = false
+            while (true) {
+                if (is_play_aborted(stop_flag, play_gen, my_gen)) {
+                    seek_aborted = true
+                    break
+                }
+                let newer_seek = seek_target_ms.swap(-1i64, .AcqRel)
+                if (newer_seek >= 0i64) {
+                    cur_req_ms = newer_seek
+                    target_au = cdj_audio.aac_ms_to_au_index(cur_req_ms, out_sr)
+                }
+                std.sync.Shared.with_mutex(track_buf) { b =>
+                    seek_frames_len = b.frames.len()
+                    seek_eof = b.eof
+                }
+                if (seek_frames_len > target_au || seek_eof) { break }
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            if (seek_aborted) {
+                play_abort.store(true, .Release)
+                cdj_ytauth.cancel_webview()
+                let _ = cdj_audio.WinAudioSys.flush()
+                return .Ok(false)
+            }
+            if (seek_eof && target_au >= seek_frames_len) {
+                target_au = if (seek_frames_len > 0u64) { seek_frames_len - 1u64 } else { 0u64 }
+            }
+            // Pre-roll up to 2 frames before target_au so MDCT overlap is warm (zero click/pop).
+            let preroll_start = if (target_au >= 2u64) { target_au - 2u64 } else { 0u64 }
+            let pre_idx = preroll_start
+            while (pre_idx < target_au) {
+                let pre_au: Vec<u8> = []
+                std.sync.Shared.with_mutex(track_buf) { b =>
+                    if (pre_idx < b.frames.len()) {
+                        pre_au = copy_u8_slice(b.frames[pre_idx].view_of())
+                    }
+                }
+                if (!pre_au.is_empty()) {
+                    let _ = cdj_audio.decode_single_aac_au_to_48k_stereo(pre_au.view_of(), mut scratch, mut out_sr, mut out_ch)
+                }
+                pre_idx += 1u64
+            }
+            cur_au = target_au
+            push_ev(ev_tx, .PlaybackProgress {
+                elapsed_ms: cdj_audio.aac_au_index_to_ms(cur_au, out_sr)
+                duration_ms: total_ms
+                bands: []
+            })
+            log_info(logger, "playback", "Seek applied id=${tid} target_ms=${cur_req_ms} au=${cur_au}")
+            if (paused_flag.load(.Relaxed)) {
+                was_paused = true
+            }
+            continue
+        }
+        if (paused_flag.load(.Relaxed)) {
+            if (!was_paused) {
+                let _ = cdj_audio.WinAudioSys.pause()
+                log_info(logger, "audio", "WinAudio paused gen=${my_gen}")
+                was_paused = true
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        if (was_paused) {
+            let _ = cdj_audio.WinAudioSys.resume()
+            log_info(logger, "audio", "WinAudio resumed gen=${my_gen}")
+            was_paused = false
+        }
+
+        let got_au = false
+        let au: Vec<u8> = []
+        let cur_frames_len: u64 = 0u64
+        let comp_bytes: u64 = 0u64
+        let is_eof = false
+        let eof_summary = ""
+        let err_str = ""
+        std.sync.Shared.with_mutex(track_buf) { b =>
+            cur_frames_len = b.frames.len()
+            comp_bytes = b.total_compressed_bytes
+            is_eof = b.eof
+            if (cur_au < cur_frames_len) {
+                au = copy_u8_slice(b.frames[cur_au].view_of())
+                got_au = true
+            } else {
+                eof_summary = b.eof_summary.clone()
+                err_str = b.err.clone()
+            }
+        }
+        if (!got_au) {
+            if (is_eof) {
+                if (!err_str.is_empty()) {
+                    return .Err(err_str)
+                }
+                let _ = cdj_audio.WinAudioSys.drain()
+                log_info(logger, "playback", "Stream EOF id=${tid} ${eof_summary} aus=${cur_frames_len} compressed_bytes=${comp_bytes}")
+                return .Ok(!is_play_aborted(stop_flag, play_gen, my_gen))
+            }
+            if (!err_str.is_empty()) {
+                return .Err(err_str)
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+
+        let pcm = cdj_audio.decode_single_aac_au_to_48k_stereo(au.view_of(), mut scratch, mut out_sr, mut out_ch)
+        if (!pcm.is_empty()) {
+            match (write_pcm_no_progress_win(
+                pcm.view_of(), vol_bits, muted_flag, stop_flag, play_gen, my_gen,
+                mut ring, mut ring_pos, mut out_buf, logger,
+            )) {
+                .Ok(keep) => {
+                    if (!keep) {
+                        play_abort.store(true, .Release)
+                        cdj_ytauth.cancel_webview()
+                        return .Ok(false)
+                    }
+                }
+                .Err(e) => {
+                    play_abort.store(true, .Release)
+                    cdj_ytauth.cancel_webview()
+                    return .Err(e)
+                }
+            }
+        }
+        cur_au += 1u64
+        if ((cur_au % 4u64) == 0u64) {
+            push_ev(ev_tx, .PlaybackProgress {
+                elapsed_ms: cdj_audio.aac_au_index_to_ms(cur_au, out_sr)
+                duration_ms: total_ms
+                bands: compute_worker_bands(ring.view_of(), ring_pos)
+            })
+        }
+    }
+    .Ok(false)
+}
+
+pub fn run_playback_worker(
+    play_rx: std.sync.Channel<PlayCmd>,
+    pulse_rx: std.sync.Channel<cdj_audio.PulsePlayer>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_abort: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    seek_target_ms: std.sync.Atomic<i64>,
+    webview_dir: str,
+    temp_dir: str,
+    logger: DebugLogger,
+) needs {
+    cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys,
+    cdj_secrets.SecretsSys, cdj_tls.TlsSys, cdj_ytauth.WebViewSys,
+    std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let pulse_opt: Option<cdj_audio.PulsePlayer> = match (pulse_rx.try_recv()) {
+        .Ok(p) => .Some(move p)
+        .Err(.Empty) => .None
+        .Err(.Closed) => .None
+    }
+    let running = true
+    while (running) {
+        match (pulse_rx.try_recv()) {
+            .Ok(next_p) => close_pulse_opt(std.mem.replace(mut pulse_opt, .Some(move next_p)))
+            .Err(.Empty) => ()
+            .Err(.Closed) => ()
+        }
+        match (play_rx.try_recv()) {
+            .Ok(.Shutdown) => { running = false }
+            .Ok(.Stop) => ()
+            .Ok(.Play { track, my_gen, device_name }) => {
+                if (stop_flag.load(.Acquire) || play_gen.load(.Acquire) != my_gen) {
+                    log_info(logger, "playback", "Skipping stale PlayCmd gen=${my_gen} id=${track.id}")
+                    continue
+                }
+                play_abort.store(false, .Release)
+                if (stop_flag.load(.Acquire) || play_gen.load(.Acquire) != my_gen) {
+                    play_abort.store(true, .Release)
+                    continue
+                }
+                let tid = track.id.clone()
+                let t_start0 = now_unix_ms()
+                log_info(logger, "playback", "Start gen=${my_gen} id=${tid} title=\"${track.title}\" dev=\"${device_name}\"")
+                push_ev(ev_tx, .PlaybackStarted(tid.clone(), track.duration_ms))
+
+                let play_res: Result<bool, str> = if (is_local_track(track)) {
+                    let fpath = local_track_path(track)
+                    log_info(logger, "playback", "Playing local file path=\"${fpath}\"")
+                    play_local_file_worker(
+                        fpath, device_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, seek_target_ms, my_gen, ev_tx, logger,
+                    )
+                } else {
+                    let cookies = load_yt_cookies()
+                    let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+                    log_info(logger, "playback", "Streaming (compressed AAC) id=${tid} cookies=${cookies.len()} prefer_aac=${prefer_aac}")
+                    let track_buf = std.sync.Shared.new_mutex(AacTrackBuffer.new())
+                    let prod_tid = tid.clone()
+                    let out_res: Result<bool, str> = .Ok(false)
+                    scope {
+                        let prod_task = fork {
+                            let p_buf = std.sync.Shared.share(track_buf)
+                            let p_log = DebugLogger.share(logger)
+                            run_remote_aac_producer(
+                                prod_tid, cookies, prefer_aac, webview_dir, temp_dir, p_buf,
+                                stop_flag, play_abort, play_gen, my_gen, p_log,
+                            )
+                            DebugLogger.release(move p_log)
+                            std.sync.Shared.release_mutex(move p_buf)
+                        }
+                        out_res = consume_aac_track_worker(
+                            tid, t_start0, track.duration_ms, device_name, mut pulse_opt, track_buf,
+                            vol_bits, muted_flag, paused_flag, stop_flag, play_abort, play_gen, seek_target_ms, my_gen, ev_tx, logger,
+                        )
+                        let _ = std.tasks.Task.join_ok(move prod_task)
+                    }
+                    std.sync.Shared.release_mutex(move track_buf)
+                    out_res
+                }
+
+                if (stop_flag.load(.Acquire) || play_gen.load(.Acquire) != my_gen || play_abort.load(.Acquire)) {
+                    log_info(logger, "playback", "Playback stopped/aborted gen=${my_gen} id=${tid}")
+                    continue
+                }
+                match (play_res) {
+                    .Ok(completed) => {
+                        if (completed) {
+                            log_info(logger, "playback", "Finished gen=${my_gen} id=${tid}")
+                            push_ev(ev_tx, .PlaybackFinished(tid))
+                        }
+                    }
+                    .Err(reason) => {
+                        if (reason == "aborted") {
+                            log_info(logger, "playback", "Playback aborted gen=${my_gen} id=${tid}")
+                        } else {
+                            log_err(logger, "playback", "Playback failed gen=${my_gen} id=${tid}: ${reason}")
+                            push_ev(ev_tx, .PlaybackFailed(cdj_config.clone_track(track), reason))
+                        }
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(25))
+            .Err(.Closed) => { running = false }
+        }
+    }
+    close_pulse_opt(move pulse_opt)
+    log_info(logger, "playback", "Playback worker stopped")
+}
+
+pub fn run_bg_cmd_worker(
+    bg_rx: std.sync.Channel<BgCmd>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    db_path: str,
+    unp_path: str,
+    logger: DebugLogger,
+) needs {
+    cdj_audio.WinAudioSys, cdj_secrets.SecretsSys, cdj_tls.TlsSys,
+    std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock,
+} {
+    let running = true
+    while (running) {
+        match (bg_rx.try_recv()) {
+            .Ok(.Shutdown) => { running = false }
+            .Ok(.PlayTestChime { vol, muted, device_name }) => {
+                let raw = cdj_audio.synthesize_test_chime()
+                let gain: f32 = if (muted || !(vol > 0.0f32)) { 0.0f32 } else { std.num.clamp<f32>(vol, 0.0f32, 1.0f32) }
+                let scaled: Vec<f32> = Vec.with_capacity(raw.len())
+                for i in 0..raw.len() {
+                    scaled.push(if (gain == 0.0f32) { 0.0f32 } else { raw[i] * gain })
+                }
+                if (cdj_audio.WinAudioSys.available() != 0) {
+                    match (cdj_audio.winaudio_play_chime_oneshot(device_name, scaled.view_of())) {
+                        .Ok(info) => {
+                            log_info(logger, "audio", "Test chime OK: ${info}")
+                        }
+                        .Err(err) => {
+                            log_err(logger, "audio", "Test chime FAIL: ${err}")
+                            push_ev(ev_tx, .Toast("Test chime failed: ${err}", true))
+                        }
+                    }
+                } else {
+                    log_info(logger, "audio", "Test chime requested on non-Windows device=\"${device_name}\"")
+                }
+            }
+            .Ok(.SaveUnplayable(items)) => {
+                save_unplayable_quiet(unp_path, items.view_of())
+            }
+            .Ok(.QuickAdd { query, limit_to_music, prefer_aac }) => {
+                let cookies = load_yt_cookies()
+                let res = cdj_media.resolve_playable_track(
+                    query,
+                    limit_to_music,
+                    cookies.view_of(),
+                    prefer_aac,
+                    now_unix_sec(),
+                    now_unix_ms(),
+                )
+                match (res) {
+                    .Ok((tr, _fmt)) => {
+                        push_ev(ev_tx, .TrackResolved { query: query.clone(), track: tr, auto_play: false })
+                    }
+                    .Err(err) => {
+                        push_ev(ev_tx, .TrackResolveFailed(query.clone(), err))
+                    }
+                }
+            }
+            .Ok(.ResolveChatRequest { username, roles, query, is_paid, origin, limit_to_music, prefer_aac }) => {
+                let cookies = load_yt_cookies()
+                let res = cdj_media.resolve_playable_track(
+                    query,
+                    limit_to_music,
+                    cookies.view_of(),
+                    prefer_aac,
+                    now_unix_sec(),
+                    now_unix_ms(),
+                )
+                match (res) {
+                    .Ok((tr, _fmt)) => {
+                        push_ev(ev_tx, .ChatTrackResolved {
+                            username: username.clone()
+                            roles: roles.clone()
+                            query: query.clone()
+                            is_paid: is_paid
+                            origin: origin.clone()
+                            track: tr
+                        })
+                    }
+                    .Err(err) => {
+                        push_ev(ev_tx, .ChatTrackResolveFailed {
+                            username: username.clone()
+                            query: query.clone()
+                            is_paid: is_paid
+                            origin: origin.clone()
+                            reason: err
+                        })
+                    }
+                }
+            }
+            .Ok(.ImportPlaylist { url }) => {
+                let cookies = load_yt_cookies()
+                let now_ms = now_unix_ms()
+                let res = cdj_media.fetch_playlist(url, cookies.view_of(), now_unix_sec(), now_ms)
+                match (res) {
+                    .Ok(raw_tracks) => {
+                        let (playable, bad) = cdj_media.partition_playlist_tracks(raw_tracks.view_of(), now_ms)
+                        let (added, skipped) = import_backup_tracks_db(db_path, playable.view_of(), now_ms)
+                        let all_active = load_backup_tracks_from_db(db_path)
+                        let final_tracks = if (!all_active.is_empty()) { all_active } else { playable }
+                        push_ev(ev_tx, .PlaylistImported {
+                            added: added
+                            skipped: skipped
+                            tracks: final_tracks
+                            unplayable: bad
+                        })
+                    }
+                    .Err(err) => {
+                        push_ev(ev_tx, .PlaylistImportFailed(err))
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(25))
+            .Err(.Closed) => { running = false }
+        }
+    }
+}
+
+pub fn run_auth_cmd_worker(
+    auth_rx: std.sync.Channel<AuthCmd>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs {
+    cdj_secrets.SecretsSys, cdj_tls.TlsSys, cdj_ytauth.WebViewSys, cdj_audio.WinShellSys,
+    std.sys.Net, std.sys.Dns, std.sys.Clock,
+} {
+    let running = true
+    while (running && !stop_flag.load(.Acquire)) {
+        match (auth_rx.try_recv()) {
+            .Ok(.Shutdown) => { running = false }
+            .Ok(.YtSignIn { data_dir }) => {
+                match (cdj_ytauth.sign_in(data_dir)) {
+                    .Ok(bundle) => {
+                        let saved = cdj_ytauth.save_cookie_bundle(bundle)
+                        if (saved) {
+                            push_ev(ev_tx, .YtAuthUpdated {
+                                signed_in: true
+                                status: "YouTube Music: Signed in"
+                                is_err: false
+                                toast: "Signed in to YouTube Music"
+                            })
+                        } else {
+                            push_ev(ev_tx, .YtAuthUpdated {
+                                signed_in: false
+                                status: "YouTube Music: Failed to save session cookies"
+                                is_err: true
+                                toast: "Failed to persist YouTube cookies in keyring"
+                            })
+                        }
+                    }
+                    .Err(err) => {
+                        push_ev(ev_tx, .YtAuthUpdated {
+                            signed_in: false
+                            status: "YouTube Music: ${err}"
+                            is_err: true
+                            toast: "YouTube sign-in failed: ${err}"
+                        })
+                    }
+                }
+            }
+            .Ok(.YtRefresh { data_dir }) => {
+                match (cdj_ytauth.refresh_session(data_dir)) {
+                    .Ok(bundle) => {
+                        let saved = cdj_ytauth.save_cookie_bundle(bundle)
+                        if (saved) {
+                            push_ev(ev_tx, .YtAuthUpdated {
+                                signed_in: true
+                                status: "YouTube Music: Signed in (refreshed)"
+                                is_err: false
+                                toast: "Refreshed YouTube Music session"
+                            })
+                        } else {
+                            push_ev(ev_tx, .YtAuthUpdated {
+                                signed_in: false
+                                status: "YouTube Music: Failed to save refreshed cookies"
+                                is_err: true
+                                toast: "Failed to persist refreshed YouTube cookies"
+                            })
+                        }
+                    }
+                    .Err(err) => {
+                        push_ev(ev_tx, .YtAuthUpdated {
+                            signed_in: false
+                            status: "YouTube Music: Refresh failed (${err})"
+                            is_err: true
+                            toast: "YouTube refresh failed: ${err}"
+                        })
+                    }
+                }
+            }
+            .Ok(.TwitchOAuthStart { client_id }) => {
+                let eff_cid = cdj_platform.effective_client_id(client_id)
+                let dev_res = cdj_platform.request_device_code(eff_cid, cdj_platform.DEFAULT_TWITCH_SCOPES)
+                match (dev_res) {
+                    .Err(err) => push_ev(ev_tx, .TwitchOAuthError(err))
+                    .Ok(dc) => {
+                        push_ev(ev_tx, .TwitchDeviceCode(dc.user_code.clone(), dc.verification_uri.clone()))
+                        open_url_os(dc.verification_uri)
+                        let interval_ms: u64 = if (dc.interval > 0) { (dc.interval * 1000).to_u64() } else { 5000u64 }
+                        let deadline_sec = now_unix_sec() + (if (dc.expires_in > 0) { dc.expires_in } else { 600 })
+                        let cur_interval = interval_ms
+                        while (!stop_flag.load(.Acquire) && now_unix_sec() < deadline_sec) {
+                            // Sleep in small increments so shutdown exits promptly
+                            let slept: u64 = 0u64
+                            while (slept < cur_interval && !stop_flag.load(.Acquire)) {
+                                std.sys.Clock.sleep(std.time.millis(200))
+                                slept += 200u64
+                            }
+                            if (stop_flag.load(.Acquire)) { break }
+                            match (cdj_platform.poll_device_token_once(eff_cid, dc.device_code, cdj_platform.DEFAULT_TWITCH_SCOPES)) {
+                                .Pending => ()
+                                .SlowDown => { cur_interval += 5000u64 }
+                                .Authorized(tok) => {
+                                    let _ = cdj_platform.keyring_save_tokens(tok, now_unix_sec())
+                                    match (cdj_platform.fetch_authenticated_user(eff_cid, tok.access_token)) {
+                                        .Ok(user) => {
+                                            cdj_platform.keyring_save_user(user)
+                                            let handle = if (!user.login.is_empty()) { user.login.clone() } else { user.display_name.clone() }
+                                            push_ev(ev_tx, .TwitchOAuthLinked(handle))
+                                        }
+                                        .Err(e) => push_ev(ev_tx, .TwitchOAuthError("fetch user: ${e}"))
+                                    }
+                                    break
+                                }
+                                .Denied(msg) => {
+                                    push_ev(ev_tx, .TwitchOAuthError("denied: ${msg}"))
+                                    break
+                                }
+                                .Expired => {
+                                    push_ev(ev_tx, .TwitchOAuthError("device code expired"))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(50))
+            .Err(.Closed) => { running = false }
+        }
+    }
+}
+
+pub fn run_twitch_irc_supervisor(
+    ctrl_rx: std.sync.Channel<Option<cdj_platform.TwitchIrcConfig>>,
+    out_rx: std.sync.Channel<str>,
+    tw_stop: std.sync.Atomic<bool>,
+    app_stop: std.sync.Atomic<bool>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) needs { cdj_tls.TlsSys, std.sys.Clock } {
+    let active: Option<cdj_platform.TwitchIrcConfig> = .None
+    let backoff = cdj_platform.BackoffSupervisor.new(1000u64, 30000u64)
+
+    while (!app_stop.load(.Acquire)) {
+        match (ctrl_rx.try_recv()) {
+            .Ok(.Some(cfg)) => {
+                if (!app_stop.load(.Acquire)) {
+                    active = .Some(cfg)
+                    backoff.reset()
+                    tw_stop.store(false, .Release)
+                }
+            }
+            .Ok(.None) => {
+                active = .None
+                push_ev(ev_tx, .TwitchStatus(false, "Disconnected"))
+            }
+            .Err(.Empty) => ()
+            .Err(.Closed) => break
+        }
+        if (active is .Some(cfg)) {
+            if (!tw_stop.load(.Acquire) && !app_stop.load(.Acquire)) {
+                let ok = cdj_platform.run_twitch_irc_session(
+                    cfg,
+                    tw_stop,
+                    out_rx,
+                    { connected, detail =>
+                        if (connected) { backoff.reset() }
+                        push_ev(ev_tx, .TwitchStatus(connected, detail.clone()))
+                    },
+                    { msg =>
+                        push_ev(ev_tx, .TwitchIncomingMsg(msg.clone()))
+                    },
+                )
+                if (!ok && !tw_stop.load(.Acquire) && !app_stop.load(.Acquire)) {
+                    let wait_ms = backoff.next_delay_ms()
+                    let slept: u64 = 0u64
+                    while (slept < wait_ms && !tw_stop.load(.Acquire) && !app_stop.load(.Acquire)) {
+                        std.sys.Clock.sleep(std.time.millis(100))
+                        slept += 100u64
+                    }
+                }
+            } else {
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+}
+
+@derive(Eq)
+pub struct EventSubCfg {
+    pub client_id: str
+    pub access_token: str
+    pub broadcaster_id: str
+    pub reward_title: str
+}
+
+pub fn run_twitch_eventsub_supervisor(
+    ctrl_rx: std.sync.Channel<Option<EventSubCfg>>,
+    es_stop: std.sync.Atomic<bool>,
+    app_stop: std.sync.Atomic<bool>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let active: Option<EventSubCfg> = .None
+    let backoff = cdj_platform.BackoffSupervisor.new(1000u64, 30000u64)
+
+    while (!app_stop.load(.Acquire)) {
+        match (ctrl_rx.try_recv()) {
+            .Ok(.Some(cfg)) => {
+                if (!app_stop.load(.Acquire)) {
+                    active = .Some(cfg)
+                    backoff.reset()
+                    es_stop.store(false, .Release)
+                }
+            }
+            .Ok(.None) => { active = .None }
+            .Err(.Empty) => ()
+            .Err(.Closed) => break
+        }
+        if (active is .Some(cfg)) {
+            if (!es_stop.load(.Acquire) && !app_stop.load(.Acquire)) {
+                let ok = cdj_platform.run_eventsub_session(
+                    cdj_platform.DEFAULT_EVENTSUB_WS_URL,
+                    cfg.client_id,
+                    cfg.access_token,
+                    cfg.broadcaster_id,
+                    cfg.reward_title,
+                    es_stop,
+                    { connected, _detail =>
+                        if (connected) { backoff.reset() }
+                    },
+                    { red =>
+                        push_ev(ev_tx, .TwitchRedemption(red.clone()))
+                    },
+                )
+                if (!ok && !es_stop.load(.Acquire) && !app_stop.load(.Acquire)) {
+                    let wait_ms = backoff.next_delay_ms()
+                    let slept: u64 = 0u64
+                    while (slept < wait_ms && !es_stop.load(.Acquire) && !app_stop.load(.Acquire)) {
+                        std.sys.Clock.sleep(std.time.millis(100))
+                        slept += 100u64
+                    }
+                }
+            } else {
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+}
+
+pub fn run_ws_supervisor(
+    ws_shared: std.sync.Shared<std.sync.Mutex<cdj_ws.WsServerState>>,
+    ws_cfg_shared: std.sync.Shared<std.sync.Mutex<(bool, str, u16)>>,
+    ws_stop_cur: std.sync.Atomic<bool>,
+    ws_restart: std.sync.Atomic<bool>,
+    app_stop: std.sync.Atomic<bool>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Clock } {
+    while (!app_stop.load(.Acquire)) {
+        let (enabled, host, port) = std.sync.Shared.with_mutex(ws_cfg_shared) { c =>
+            (c.0, c.1.clone(), c.2)
+        }
+        ws_restart.store(false, .Release)
+        if (!enabled) {
+            push_ev(ev_tx, .WsStatus(false, 0u64, "Local server stopped"))
+            while (!app_stop.load(.Acquire) && !ws_restart.load(.Acquire)) {
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            continue
+        }
+        if (app_stop.load(.Acquire)) { break }
+        ws_stop_cur.store(false, .Release)
+        if (app_stop.load(.Acquire)) { break }
+        cdj_ws.start_server(host.clone(), port, ws_shared, ws_stop_cur) { ok, bound_port, detail =>
+            push_ev(ev_tx, .WsStatus(ok, 0u64, if (ok) {
+                "Listening on http://${host}:${bound_port} [Control API / Stream Deck / OBS]"
+            } else {
+                detail.clone()
+            }))
+        }
+        if (!app_stop.load(.Acquire) && !ws_restart.load(.Acquire)) {
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    }
+}

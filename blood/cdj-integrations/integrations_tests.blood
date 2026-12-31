@@ -1,0 +1,105 @@
+namespace cdj_integrations
+
+test "compare_dot_versions handles prefixes and differing lengths" {
+    assert compare_dot_versions("1.0.1.0", "1.0.0.0") == 1
+    assert compare_dot_versions("1.0.0.0", "1.0.1.0") == -1
+    assert compare_dot_versions("1.0.1.0", "1.0.1.0") == 0
+    assert compare_dot_versions("v1.2", "1.2.0.0") == 0
+    assert compare_dot_versions("1.10.0", "1.9.5") == 1
+    assert compare_dot_versions("0.9", "1.0") == -1
+}
+
+test "streamdeck install check status and upgrade detection in TempDir" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cdj-sd-")?
+        defer tmp.close()?
+        let plugins_dir = std.path.join(tmp.path(), "Elgato/StreamDeck/Plugins")
+
+        assert !is_elgato_installed(plugins_dir)
+        assert !is_plugin_installed(plugins_dir)
+        let st0 = check_plugin_status(plugins_dir)
+        assert !st0.installed
+        assert st0.bundled_version == "1.0.1.0"
+
+        let installed_dir = install_plugin(plugins_dir)?
+        assert is_elgato_installed(plugins_dir)
+        assert is_plugin_installed(plugins_dir)
+
+        let st1 = check_plugin_status(plugins_dir)
+        assert st1.installed
+        assert st1.installed_version == "1.0.1.0"
+        assert !st1.needs_update
+
+        // Verify literal '$' survived escaping inside manifest.json and plugin.js
+        let mf = std.sys.Fs.read_text(std.path.join(installed_dir, "manifest.json"))?
+        assert mf.contains("$$B1")
+        let pjs = std.sys.Fs.read_text(std.path.join(installed_dir, "bin/plugin.js"))?
+        assert pjs.contains("$${")
+
+        // Verify all expected bundle files exist
+        let files: Vec<str> = [
+            "manifest.json",
+            "bin/plugin.js",
+            "property-inspector/index.html",
+            "property-inspector/pi.js",
+            "imgs/plugin.svg",
+            "imgs/playpause.svg",
+            "imgs/requests.svg",
+            "imgs/skip.svg",
+            "imgs/volume.svg",
+        ]
+        for i in 0..files.len() {
+            assert std.sys.Fs.exists(std.path.join(installed_dir, files[i]))?
+        }
+
+        // Downgrade manifest version to verify needs_update detection
+        let mpath = std.path.join(installed_dir, "manifest.json")
+        std.sys.write_text(mpath, "{\"Version\":\"1.0.0.0\"}")?
+        let st2 = check_plugin_status(plugins_dir)
+        assert st2.installed
+        assert st2.installed_version == "1.0.0.0"
+        assert st2.needs_update
+    }
+}
+
+test "towncrierlink manifest install status and remove in TempDir" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cdj-tc-")?
+        defer tmp.close()?
+        let plugin_dir = std.path.join(tmp.path(), "app")
+        let native_dir = std.path.join(tmp.path(), "tc/plugins/native")
+        std.sys.Fs.make_dir_all(plugin_dir)?
+
+        assert !is_towncrier_installed(native_dir)
+        let (l0, _) = is_linked(native_dir)
+        assert !l0
+
+        // Ensure manifest creates plugin.json with custom exe name
+        ensure_plugin_manifest(plugin_dir, "custom-crowddj")?
+        let m_text = std.sys.Fs.read_text(std.path.join(plugin_dir, MANIFEST_FILE_NAME))?
+        assert m_text.contains(TOWNCRIER_PLUGIN_UUID)
+        assert m_text.contains("custom-crowddj")
+
+        // Calling again must not overwrite existing plugin.json
+        let custom = "{\"uuid\":\"keep-me\"}"
+        std.sys.write_text(std.path.join(plugin_dir, MANIFEST_FILE_NAME), custom)?
+        ensure_plugin_manifest(plugin_dir, "other")?
+        let kept = std.sys.Fs.read_text(std.path.join(plugin_dir, MANIFEST_FILE_NAME))?
+        assert kept == custom
+
+        // Install link and inspect status
+        let link_path = install_link(plugin_dir, native_dir)?
+        assert link_path.ends_with(LINK_FILE_NAME)
+        let st = check_link_status(native_dir)
+        assert st.towncrier_detected
+        assert st.linked
+        assert st.link_path == link_path
+
+        // Remove link
+        remove_link(native_dir)?
+        let (l1, _) = is_linked(native_dir)
+        assert !l1
+        // Removing again is idempotent
+        remove_link(native_dir)?
+    }
+}

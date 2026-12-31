@@ -1,0 +1,11 @@
+.blood/
+target/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.a
+*.obj
+screenshots_tmp/

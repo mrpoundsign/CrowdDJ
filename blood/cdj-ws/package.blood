@@ -1,0 +1,8 @@
+Package {
+    name: "cdj_ws"
+    version: "0.5.0"
+    deps: [
+        Dep { name: "cdj-config", source: .Path { path: "../cdj-config" } }
+        Dep { name: "cdj-queue", source: .Path { path: "../cdj-queue" } }
+    ]
+}

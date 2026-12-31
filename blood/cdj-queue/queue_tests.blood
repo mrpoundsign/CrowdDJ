@@ -1,0 +1,303 @@
+namespace cdj_queue
+
+priv fn make_track(id: str, requester: str, duration_ms: i64) -> cdj_config.Track {
+    cdj_config.Track {
+        id: id.clone(),
+        title: "Title $id",
+        artist: "Artist",
+        duration_ms: duration_ms,
+        requester: requester.clone(),
+        webpage_url: "https://youtube.com/watch?v=$id",
+    }
+}
+
+priv fn make_origin_track(id: str, requester: str) -> cdj_config.Track {
+    cdj_config.Track {
+        id: id.clone(),
+        title: "Origin $id",
+        requester: requester.clone(),
+        origin_platform: "twitch",
+        origin_channel: "chan1",
+        origin_user_id: "uid-7",
+        origin_display_name: "DispUser",
+        origin_message_id: "msg-9",
+        origin_reward_id: "rwd-3",
+        origin_reward_title: "Song Request",
+        origin_redemption_id: "red-5",
+        request_query: "cool song",
+    }
+}
+
+test "add_request gating user limits and approval flow" {
+    let cfg = cdj_config.default_config()
+    cfg.accepting_requests = false
+    let mgr = QueueManager.new(move cfg)
+    let disabled_err = try {
+        let _ = mgr.add_request(make_track("1", "alice", 10000), ["everyone"])?
+        false
+    } catch {
+        QueueError.RequestsDisabled => true
+        QueueError.QueueFull => false
+        QueueError.UserLimitReached => false
+        QueueError.TrackNotFound => false
+        QueueError.UserLevelTooLow => false
+    }
+    assert disabled_err
+
+    let cfg2 = cdj_config.default_config()
+    cfg2.minimum_user_level = cdj_config.USER_LEVEL_SUBSCRIBER
+    let mgr2 = QueueManager.new(move cfg2)
+    let level_err = try {
+        let _ = mgr2.add_request(make_track("1", "alice", 10000), ["regular"])?
+        false
+    } catch {
+        QueueError.UserLevelTooLow => true
+        QueueError.RequestsDisabled => false
+        QueueError.QueueFull => false
+        QueueError.UserLimitReached => false
+        QueueError.TrackNotFound => false
+    }
+    assert level_err
+
+    let cfg3 = cdj_config.default_config()
+    cfg3.queue_limit = 3
+    cfg3.max_free_requests_per_user = 1
+    cfg3.approve_requests_first = true
+    let mgr3 = QueueManager.new(move cfg3)
+
+    let (pos, pending) = mgr3.add_request(make_origin_track("o1", "Alice"), ["everyone"], 12345)?
+    assert pos == 1u64
+    assert pending
+
+    let approved = mgr3.approve("o1")?
+    assert approved.origin_redemption_id == "red-5"
+    assert approved.origin_message_id == "msg-9"
+    assert approved.request_query == "cool song"
+    assert approved.added_at_ms == 12345
+
+    // Second request from same non-exempt user hits limit
+    let limit_err = try {
+        let _ = mgr3.add_request(make_track("o2", "@alice", 10000), ["everyone"])?
+        false
+    } catch {
+        QueueError.UserLimitReached => true
+        QueueError.RequestsDisabled => false
+        QueueError.QueueFull => false
+        QueueError.TrackNotFound => false
+        QueueError.UserLevelTooLow => false
+    }
+    assert limit_err
+
+    // Exempt subscriber bypasses per-user limit
+    let sub_t = make_track("o3", "alice", 10000)
+    let (pos2, pending2) = mgr3.add_request(move sub_t, ["subscriber"])?
+    assert pos2 == 1u64
+    assert pending2
+    let rejected = mgr3.reject("o3")?
+    assert rejected.id == "o3"
+
+    // Streamer request bypasses all gates
+    let spos = mgr3.add_streamer_request(make_track("s1", "", 5000), 999)
+    assert spos == 2u64
+    let snap = mgr3.snapshot()
+    assert snap.total_request_count == 2u64
+    assert snap.request_queue[1u64].requester == "Streamer"
+    assert snap.request_queue[1u64].paid
+}
+
+test "remove bump clear wait time and next_up_track" {
+    let cfg = cdj_config.default_config()
+    cfg.max_free_requests_per_user = 5
+    let mgr = QueueManager.new(move cfg)
+    let _ = mgr.add_request(make_track("a", "alice", 60000), ["everyone"])?
+    let _ = mgr.add_request(make_track("b", "bob", 30000), ["everyone"])?
+    let _ = mgr.add_request(make_track("c", "alice", 45000), ["everyone"])?
+
+    mgr.set_current_track(.Some(make_track("cur", "dj", 20000)))
+    assert mgr.get_user_active_request_count("ALICE") == 2u64
+    let (pos, wait, maybe_t, found) = mgr.get_estimated_wait_time("bob")
+    assert found
+    assert pos == 2u64
+    assert wait == 80000
+    assert maybe_t is .Some(_)
+    if maybe_t is .Some(bt) {
+        assert bt.id == "b"
+    }
+
+    mgr.bump_to_top("c")?
+    let nu = mgr.next_up_track()
+    assert nu is .Some(_)
+    if nu is .Some(nt) {
+        assert nt.id == "c"
+    }
+
+    let last = mgr.remove_user_last_request("@alice")?
+    assert last.id == "a"
+
+    let rem = mgr.remove_request("b")?
+    assert rem.id == "b"
+
+    let cleared = mgr.clear_requests()
+    assert cleared == 1u64
+    assert mgr.snapshot().total_request_count == 0u64
+}
+
+test "backup playlist blacklist deterministic shuffle remove and history cap" {
+    let cfg = cdj_config.default_config()
+    cfg.video_blacklist.push("blk")
+    cfg.requests_cut_in = true
+    cfg.shuffle_backup = false
+    let mgr = QueueManager.with_seed(move cfg, 42u64)
+
+    let tracks: Vec<cdj_config.Track> = [
+        make_track("b1", "", 1000),
+        make_track("blk", "", 1000),
+        make_track("b2", "", 1000),
+        make_track("b3", "", 1000),
+    ]
+    mgr.set_backup_playlist(tracks.view_of(), false)
+    assert mgr.snapshot().total_backup_count == 3u64
+    assert mgr.has_backup_track("b2")
+    assert !mgr.has_backup_track("blk")
+
+    let (t1, intr1) = mgr.next_track()
+    assert !intr1
+    assert t1 is .Some(_)
+    if t1 is .Some(bt1) {
+        assert bt1.id == "b1"
+        mgr.set_current_track(.Some(bt1))
+    }
+
+    // Remove track before backup_index adjusts index properly
+    assert mgr.remove_backup_track("b1")
+    assert mgr.snapshot().backup_index == 0u64
+
+    // Request interrupts playing backup when requests_cut_in = true
+    let _ = mgr.add_request(make_origin_track("r1", "bob"), ["everyone"])?
+    let (rt, intr2) = mgr.next_track()
+    assert intr2
+    assert rt is .Some(_)
+    if rt is .Some(req_t) {
+        assert req_t.origin_platform == "twitch"
+    }
+
+    // Deterministic shuffle
+    let cfg_s1 = cdj_config.default_config()
+    let cfg_s2 = cdj_config.default_config()
+    let m1 = QueueManager.with_seed(move cfg_s1, 1337u64)
+    let m2 = QueueManager.with_seed(move cfg_s2, 1337u64)
+    let list: Vec<cdj_config.Track> = [
+        make_track("1", "", 1000),
+        make_track("2", "", 1000),
+        make_track("3", "", 1000),
+        make_track("4", "", 1000),
+        make_track("5", "", 1000),
+    ]
+    m1.set_backup_playlist(list.view_of(), true)
+    m2.set_backup_playlist(list.view_of(), true)
+    let s1 = m1.snapshot()
+    let s2 = m2.snapshot()
+    for i in 0..5u64 {
+        assert s1.backup_queue[i].id == s2.backup_queue[i].id
+    }
+
+    // History cap at 100 and discard_current_track
+    for i in 0..105u64 {
+        mgr.set_current_track(.Some(make_track("h$i", "dj", 1000)))
+    }
+    assert mgr.snapshot().history.len() == MAX_HISTORY
+    assert mgr.snapshot().history[0u64].id == "h103"
+    mgr.discard_current_track()
+    assert mgr.current_track() is .None
+    assert mgr.snapshot().history.len() == MAX_HISTORY
+}
+
+test "VoteSkip deduplicates resets on track change and triggers" {
+    let vs = VoteSkip.new()
+    let (c0, _, t0) = vs.cast_vote("t1", "   ", 2)
+    assert c0 == 0u64
+    assert !t0
+
+    let (c1, n1, t1) = vs.cast_vote("t1", "Alice", 2)
+    assert c1 == 1u64
+    assert n1 == 2
+    assert !t1
+
+    // Duplicate vote from same user normalized
+    let (c2, _, t2) = vs.cast_vote("t1", "@alice", 2)
+    assert c2 == 1u64
+    assert !t2
+
+    let (c3, _, t3) = vs.cast_vote("t1", "Bob", 2)
+    assert c3 == 2u64
+    assert t3
+    assert vs.vote_count() == 2u64
+
+    // Track change resets votes
+    let (c4, _, t4) = vs.cast_vote("t2", "Carol", 2)
+    assert c4 == 1u64
+    assert !t4
+
+    vs.reset("t2")
+    assert vs.vote_count() == 0u64
+}
+
+test "requeue_current_track restores request FIFO dedupes and steps back backup" {
+    let cfg = cdj_config.default_config()
+    cfg.max_free_requests_per_user = 5
+    cfg.shuffle_backup = false
+    let mgr = QueueManager.with_seed(move cfg, 7u64)
+
+    // No-op when nothing is playing
+    mgr.requeue_current_track()
+    assert mgr.current_track() is .None
+    assert mgr.snapshot().history.len() == 0u64
+
+    // Request requeue preserves [cur, next], PR #13 origin metadata, and does not push to history
+    let _ = mgr.add_request(make_origin_track("r1", "alice"), ["everyone"])?
+    let _ = mgr.add_request(make_track("r2", "bob", 15000), ["everyone"])?
+    let (picked, _) = mgr.next_track()
+    mgr.set_current_track(move picked)
+    assert mgr.snapshot().total_request_count == 1u64
+    assert mgr.snapshot().history.len() == 0u64
+
+    mgr.requeue_current_track()
+    assert mgr.current_track() is .None
+    let snap = mgr.snapshot()
+    assert snap.history.len() == 0u64
+    assert snap.total_request_count == 2u64
+    assert snap.request_queue[0u64].id == "r1"
+    assert snap.request_queue[0u64].origin_redemption_id == "red-5"
+    assert snap.request_queue[1u64].id == "r2"
+
+    // Does not duplicate if already present in requests
+    mgr.set_current_track(.Some(make_track("r2", "bob", 15000)))
+    mgr.requeue_current_track()
+    let snap_dedup = mgr.snapshot()
+    assert snap_dedup.total_request_count == 2u64
+    assert snap_dedup.request_queue[0u64].id == "r1"
+    assert snap_dedup.request_queue[1u64].id == "r2"
+
+    // Drain requests, play backup track, requeue steps backup_index back by 1
+    let _ = mgr.clear_requests()
+    let backups: Vec<cdj_config.Track> = [
+        make_track("b1", "", 10000),
+        make_track("b2", "", 10000),
+    ]
+    mgr.set_backup_playlist(backups.view_of(), false)
+    let (bt1_opt, _) = mgr.next_track()
+    mgr.set_current_track(move bt1_opt)
+    assert mgr.snapshot().backup_index == 1u64
+
+    mgr.requeue_current_track()
+    assert mgr.current_track() is .None
+    assert !mgr.snapshot().is_playing_backup
+    assert mgr.snapshot().backup_index == 0u64
+    assert mgr.snapshot().history.len() == 0u64
+
+    let (bt_again, _) = mgr.next_track()
+    assert bt_again is .Some(_)
+    if bt_again is .Some(b) {
+        assert b.id == "b1"
+    }
+}

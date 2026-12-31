@@ -6,10 +6,15 @@ on:
       - main
       - dev
     paths:
-      - '**.go'
+      - 'blood/**'
+      - 'cmd/installer/**'
+      - 'internal/**'
+      - 'assets/**'
+      - 'plugin.json'
+      - 'FyneApp.toml'
+      - 'build.sh'
       - 'go.mod'
       - 'go.sum'
-      - 'build.sh'
       - '.golangci.yml'
       - '.github/workflows/ci.yml'
   pull_request:
@@ -17,10 +22,15 @@ on:
       - main
       - dev
     paths:
-      - '**.go'
+      - 'blood/**'
+      - 'cmd/installer/**'
+      - 'internal/**'
+      - 'assets/**'
+      - 'plugin.json'
+      - 'FyneApp.toml'
+      - 'build.sh'
       - 'go.mod'
       - 'go.sum'
-      - 'build.sh'
       - '.golangci.yml'
       - '.github/workflows/ci.yml'
   workflow_dispatch:
@@ -33,15 +43,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality-gate:
-    name: Lint & Test Suite (Quality Gate)
+  blood-linux-gate:
+    name: Blood Linux Gate (Check, Test, Lint, Build, Smoke)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Install Clang & Linux GUI/Audio Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang lld pkg-config libvulkan-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxinerama-dev libwayland-dev \
+            libxkbcommon-dev libasound2-dev libgl1-mesa-dev xorg-dev \
+            fonts-dejavu-core
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch, Check, Test, Lint, Build & Smoke Test
+        run: |
+          mkdir -p build/bin
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test --timeout 60
+          blood lint
+          blood build --release cdj-desktop -o ../build/bin/crowddj
+          ../build/bin/crowddj --smoke
+
+  go-installer-gate:
+    name: Go Installer Gate (Lint & Test Suite)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -72,3 +115,97 @@ jobs:
 
       - name: Run Full Test Suite
         run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+  blood-windows-build:
+    name: Blood Windows Build & Smoke Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Install Blood 0.0.28
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:TEMP "blood-install.ps1"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $p
+          & $p -Version 0.0.28
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+          }
+
+      - name: Fetch, Build & Smoke Test (Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build\bin | Out-Null
+          cd blood
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build --release cdj-desktop -o ..\build\bin\CrowdDJ.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ..\build\bin\CrowdDJ.exe --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  blood-macos-build:
+    name: Blood macOS Build & Smoke Test
+    runs-on: macos-15
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch, Check, Test, Build & Smoke Test (macOS)
+        run: |
+          mkdir -p build/bin
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test --timeout 60
+          blood build --release cdj-desktop -o ../build/bin/crowddj
+          ../build/bin/crowddj --smoke
+
+  blood-macos-build-fallback:
+    name: Blood macOS Build & Smoke Test (Fallback)
+    needs: [blood-macos-build]
+    if: >-
+      !cancelled() &&
+      needs.blood-macos-build.result != 'success' &&
+      needs.blood-macos-build.outputs.runner_acquired != 'true'
+    runs-on: macos-26
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch, Check, Test, Build & Smoke Test (macOS Fallback)
+        run: |
+          mkdir -p build/bin
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test --timeout 60
+          blood build --release cdj-desktop -o ../build/bin/crowddj
+          ../build/bin/crowddj --smoke

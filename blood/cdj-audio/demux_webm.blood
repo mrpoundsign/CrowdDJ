@@ -1,0 +1,393 @@
+namespace cdj_audio
+
+// Pure-Blood EBML/Matroska/WebM demuxer extracting Opus audio track metadata
+// and raw Opus packets from Cluster SimpleBlock / BlockGroup elements.
+// Direct port of internal/audio/webm.go EBML parser and lacing logic.
+
+const EBML_ID_SEGMENT: u64 = 0x18538067u64
+const EBML_ID_TRACKS: u64 = 0x1654AE6Bu64
+const EBML_ID_TRACK_ENTRY: u64 = 0xAEu64
+const EBML_ID_TRACK_NUMBER: u64 = 0xD7u64
+const EBML_ID_TRACK_TYPE: u64 = 0x83u64
+const EBML_ID_CODEC_ID: u64 = 0x86u64
+const EBML_ID_CODEC_PRIVATE: u64 = 0x63A2u64
+const EBML_ID_AUDIO: u64 = 0xE1u64
+const EBML_ID_CHANNELS: u64 = 0x9Fu64
+const EBML_ID_CLUSTER: u64 = 0x1F43B675u64
+const EBML_ID_SIMPLE_BLOCK: u64 = 0xA3u64
+const EBML_ID_BLOCK_GROUP: u64 = 0xA0u64
+const EBML_ID_BLOCK: u64 = 0xA1u64
+
+const MKV_TRACK_TYPE_AUDIO: u64 = 2u64
+
+@derive(Eq, Show)
+pub struct WebmError {
+    pub message: str
+}
+
+pub struct WebmOpusStream {
+    pub audio_track_num: u64
+    pub channels: i32
+    pub pre_skip: i32
+    pub codec_id: str
+    pub codec_private: Vec<u8>
+    pub packets: Vec<Vec<u8>>
+}
+
+// Parses an EBML Element ID (keeps the marker bit).
+// Returns (id, bytes_consumed).
+pub fn read_ebml_id(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    if (pos >= data.len()) { return .None }
+    let first = data[pos]
+    if (first == 0u8) { return .None }
+    let length: u64 = 1
+    let mask: u8 = 0x80u8
+    while (mask != 0u8 && (first & mask) == 0u8) {
+        length += 1
+        mask = mask >> 1
+    }
+    if (length > 8 || pos + length > data.len()) { return .None }
+    let val = first.to_u64()
+    for i in 1..length {
+        val = (val << 8) | data[pos + i].to_u64()
+    }
+    .Some((val, length))
+}
+
+// Parses an EBML VINT (strips the marker bit).
+// Returns (value, bytes_consumed, is_unknown_size).
+pub fn read_ebml_vint(data: [u8], pos: u64) -> Option<(u64, u64, bool)> {
+    if (pos >= data.len()) { return .None }
+    let first = data[pos]
+    if (first == 0u8) { return .None }
+    let length: u64 = 1
+    let mask: u8 = 0x80u8
+    while (mask != 0u8 && (first & mask) == 0u8) {
+        length += 1
+        mask = mask >> 1
+    }
+    if (length > 8 || pos + length > data.len()) { return .None }
+    let low_bits = first & (mask - 1u8)
+    let val = low_bits.to_u64()
+    let all_ones = low_bits == (mask - 1u8)
+    for i in 1..length {
+        let b = data[pos + i]
+        if (b != 0xFFu8) { all_ones = false }
+        val = (val << 8) | b.to_u64()
+    }
+    .Some((val, length, all_ones))
+}
+
+// Parses a signed EBML lacing VINT delta.
+pub fn read_ebml_signed_vint(data: [u8], pos: u64) -> Option<(i64, u64)> {
+    let .Some((uval, len, _unk)) = read_ebml_vint(data, pos) else { return .None }
+    let shift = (7u64 * len) - 1u64
+    let bias = (1i64 << shift.to_i64()) - 1i64
+    .Some((uval.to_i64() - bias, len))
+}
+
+fn read_ebml_uint(data: [u8], pos: u64, n: u64) -> u64 {
+    if (n == 0 || n > 8 || pos + n > data.len()) { return 0u64 }
+    let val: u64 = 0
+    for i in 0..n {
+        val = (val << 8) | data[pos + i].to_u64()
+    }
+    val
+}
+
+fn read_trimmed_ascii(data: [u8], pos: u64, n: u64) -> str {
+    let end = pos + n
+    if (end > data.len()) { end = data.len() }
+    while (end > pos && data[end - 1] == 0u8) {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - pos)
+    for i in pos..end {
+        let ch = data[i]
+        if (ch > 0x7Fu8) { return "" }
+        out.push_byte(ch)
+    }
+    out.to_str() ?? ""
+}
+
+fn extract_laced_packets(payload: [u8], lacing: u8, mut out: Vec<Vec<u8>>) {
+    if (payload.len() == 0) { return }
+    if (lacing == 0u8) {
+        out.push(copy_bytes(payload))
+        return
+    }
+    if (payload.len() < 2) { return }
+    let num_frames = payload[0].to_u64() + 1
+
+    if (lacing == 1u8) {
+        // Xiph lacing
+        let pos: u64 = 1
+        let sizes: Vec<u64> = []
+        let total: u64 = 0
+        for _ in 0..(num_frames - 1) {
+            let sz: u64 = 0
+            while (true) {
+                if (pos >= payload.len()) { return }
+                let b = payload[pos].to_u64()
+                pos += 1
+                sz += b
+                if (b < 255) { break }
+            }
+            sizes.push(sz)
+            total += sz
+        }
+        if (pos + total > payload.len()) { return }
+        sizes.push(payload.len() - pos - total)
+        let off = pos
+        for sz in sizes.view_of() {
+            if (sz > 0 && off + sz <= payload.len()) {
+                out.push(copy_bytes(payload[off..off + sz]))
+                off += sz
+            }
+        }
+        return
+    }
+
+    if (lacing == 2u8) {
+        // Fixed-size lacing
+        let data_len = payload.len() - 1
+        if ((data_len % num_frames) != 0) { return }
+        let fsz = data_len / num_frames
+        let off: u64 = 1
+        for _ in 0..num_frames {
+            if (fsz > 0 && off + fsz <= payload.len()) {
+                out.push(copy_bytes(payload[off..off + fsz]))
+            }
+            off += fsz
+        }
+        return
+    }
+
+    if (lacing == 3u8) {
+        // EBML lacing
+        let pos: u64 = 1
+        let .Some((first_sz, n0, _)) = read_ebml_vint(payload, pos) else { return }
+        pos += n0
+        let sizes: Vec<u64> = [first_sz]
+        let prev = first_sz.to_i64()
+        let total = first_sz
+        for _ in 1..(num_frames - 1) {
+            let .Some((delta, dn)) = read_ebml_signed_vint(payload, pos) else { return }
+            pos += dn
+            let cur = prev + delta
+            if (cur < 0) { return }
+            prev = cur
+            let cur_u = cur.to_u64()
+            sizes.push(cur_u)
+            total += cur_u
+        }
+        if (pos + total > payload.len()) { return }
+        sizes.push(payload.len() - pos - total)
+        let off = pos
+        for sz in sizes.view_of() {
+            if (sz > 0 && off + sz <= payload.len()) {
+                out.push(copy_bytes(payload[off..off + sz]))
+                off += sz
+            }
+        }
+    }
+}
+
+fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        v.push(b)
+    }
+    v
+}
+
+struct WebmParserState {
+    audio_track_num: u64 = 0
+    channels: i32 = 2
+    pre_skip: i32 = 0
+    codec_id: str = ""
+    codec_private: Vec<u8> = []
+    packets: Vec<Vec<u8>> = []
+
+    cur_track_num: u64 = 0
+    cur_track_type: u64 = 0
+    cur_codec_id: str = ""
+    cur_channels: i32 = 2
+    cur_private: Vec<u8> = []
+}
+
+fn parse_webm_block(mut st: WebmParserState, block: [u8]) {
+    if (block.len() < 4) { return }
+    let .Some((track_num, vint_len, _)) = read_ebml_vint(block, 0) else { return }
+    if (block.len() < vint_len + 3) { return }
+    if (st.audio_track_num != 0 && track_num != st.audio_track_num) { return }
+    let flags = block[vint_len + 2]
+    let lacing = (flags >> 1) & 0x03u8
+    let payload = block[vint_len + 3..block.len()]
+    extract_laced_packets(payload, lacing, mut st.packets)
+}
+
+fn parse_webm_range(mut st: WebmParserState, data: [u8], start: u64, end: u64) {
+    let pos = start
+    while (pos < end && pos < data.len()) {
+        let .Some((elem_id, id_len)) = read_ebml_id(data, pos) else { return }
+        pos += id_len
+        let .Some((data_size, sz_len, is_unk)) = read_ebml_vint(data, pos) else { return }
+        pos += sz_len
+
+        let child_end = if (is_unk) {
+            end
+        } else if (data_size > end - pos) {
+            end
+        } else {
+            pos + data_size
+        }
+
+        if (elem_id == EBML_ID_SEGMENT || elem_id == EBML_ID_TRACKS || elem_id == EBML_ID_CLUSTER || elem_id == EBML_ID_BLOCK_GROUP || elem_id == EBML_ID_AUDIO) {
+            parse_webm_range(mut st, data, pos, child_end)
+        } else if (elem_id == EBML_ID_TRACK_ENTRY) {
+            st.cur_track_num = 0
+            st.cur_track_type = 0
+            st.cur_codec_id = ""
+            st.cur_channels = 2
+            st.cur_private = []
+            parse_webm_range(mut st, data, pos, child_end)
+            if (st.cur_track_type == MKV_TRACK_TYPE_AUDIO && (st.cur_codec_id == "A_OPUS" || st.audio_track_num == 0)) {
+                st.audio_track_num = st.cur_track_num
+                st.codec_id = st.cur_codec_id.clone()
+                if (st.cur_channels == 1 || st.cur_channels == 2) {
+                    st.channels = st.cur_channels
+                }
+                if (st.cur_private.len() > 0) {
+                    st.codec_private = copy_bytes(st.cur_private.view_of())
+                    // RFC 7845 OpusHead check
+                    if (st.cur_private.len() >= 18 &&
+                        st.cur_private[0] == 'O' && st.cur_private[1] == 'p' &&
+                        st.cur_private[2] == 'u' && st.cur_private[3] == 's' &&
+                        st.cur_private[4] == 'H' && st.cur_private[5] == 'e' &&
+                        st.cur_private[6] == 'a' && st.cur_private[7] == 'd') {
+                        let ch = st.cur_private[9].to_i32()
+                        if (ch == 1 || ch == 2) { st.channels = ch }
+                        st.pre_skip = st.cur_private[10].to_i32() | (st.cur_private[11].to_i32() << 8)
+                    }
+                }
+            }
+        } else if (elem_id == EBML_ID_TRACK_NUMBER) {
+            st.cur_track_num = read_ebml_uint(data, pos, child_end - pos)
+        } else if (elem_id == EBML_ID_TRACK_TYPE) {
+            st.cur_track_type = read_ebml_uint(data, pos, child_end - pos)
+        } else if (elem_id == EBML_ID_CHANNELS) {
+            st.cur_channels = read_ebml_uint(data, pos, child_end - pos).to_i32()
+        } else if (elem_id == EBML_ID_CODEC_ID) {
+            st.cur_codec_id = read_trimmed_ascii(data, pos, child_end - pos)
+        } else if (elem_id == EBML_ID_CODEC_PRIVATE) {
+            st.cur_private = copy_bytes(data[pos..child_end])
+        } else if (elem_id == EBML_ID_SIMPLE_BLOCK || elem_id == EBML_ID_BLOCK) {
+            parse_webm_block(mut st, data[pos..child_end])
+        }
+
+        if (child_end <= pos) {
+            break
+        }
+        pos = child_end
+    }
+}
+
+pub fn demux_webm_opus(data: [u8]) -> WebmOpusStream fails { WebmError } {
+    if (data.len() < 4 || data[0] != 0x1Au8 || data[1] != 0x45u8 || data[2] != 0xDFu8 || data[3] != 0xA3u8) {
+        fail WebmError { message: "invalid EBML/WebM header" }
+    }
+    let st = WebmParserState {}
+    parse_webm_range(mut st, data, 0, data.len())
+    WebmOpusStream {
+        audio_track_num: st.audio_track_num
+        channels: st.channels
+        pre_skip: st.pre_skip
+        codec_id: st.codec_id
+        codec_private: st.codec_private
+        packets: st.packets
+    }
+}
+
+fn push_ebml_elem(mut out: std.bytes.Bytes, id: [u8], payload: [u8]) {
+    out.push_bytes(id)
+    // 1-byte VINT size (< 127)
+    out.push_byte((0x80u8 | payload.len().to_u8()))
+    out.push_bytes(payload)
+}
+
+test "webm ebml vint and signed vint parsing" {
+    let b1: Vec<u8> = [0x85u8]
+    let .Some((v1, l1, u1)) = read_ebml_vint(b1.view_of(), 0) else { assert false }
+    assert v1 == 5 && l1 == 1 && !u1
+
+    let b2: Vec<u8> = [0x40u8, 0x05u8]
+    let .Some((v2, l2, u2)) = read_ebml_vint(b2.view_of(), 0) else { assert false }
+    assert v2 == 5 && l2 == 2 && !u2
+
+    let unk: Vec<u8> = [0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let .Some((_vu, lu, uu)) = read_ebml_vint(unk.view_of(), 0) else { assert false }
+    assert lu == 8 && uu
+
+    // Signed 1-byte VINT: bias = 63, value 0x80|65 = 65 -> +2
+    let sv: Vec<u8> = [0xC1u8]
+    let .Some((sval, slen)) = read_ebml_signed_vint(sv.view_of(), 0) else { assert false }
+    assert sval == 2 && slen == 1
+}
+
+test "webm demux extracts opus track metadata and simpleblock/blockgroup packets" {
+    // Build minimal EBML Header + Segment(Tracks(TrackEntry(A_OPUS, OpusHead, ch=2)) + Cluster(SimpleBlock, BlockGroup(Block)))
+    let opus_head = std.bytes.Bytes.with_capacity(19)
+    opus_head.push_str("OpusHead")
+    opus_head.push_byte(1u8) // version
+    opus_head.push_byte(2u8) // channels
+    opus_head.push_u16_le(312u16) // pre-skip
+    opus_head.push_u32_le(48000u32)
+    opus_head.push_u16_le(0u16)
+    opus_head.push_byte(0u8)
+
+    let audio_el = std.bytes.Bytes.new()
+    push_ebml_elem(mut audio_el, [0x9Fu8], [2u8]) // channels = 2
+
+    let te = std.bytes.Bytes.new()
+    push_ebml_elem(mut te, [0xD7u8], [1u8]) // TrackNumber = 1
+    push_ebml_elem(mut te, [0x83u8], [2u8]) // TrackType = audio
+    push_ebml_elem(mut te, [0x86u8], std.bytes.of_str("A_OPUS").view_of())
+    push_ebml_elem(mut te, [0x63u8, 0xA2u8], opus_head.view_of())
+    push_ebml_elem(mut te, [0xE1u8], audio_el.view_of())
+
+    let tracks = std.bytes.Bytes.new()
+    push_ebml_elem(mut tracks, [0xAEu8], te.view_of())
+
+    // SimpleBlock for track 1 (0x81), ts=0 (0x00,0x00), flags=0x80 (keyframe, no lace), payload=[0xAA, 0xBB, 0xCC]
+    let sb = std.bytes.Bytes.new()
+    sb.push_bytes([0x81u8, 0x00u8, 0x00u8, 0x80u8, 0xAAu8, 0xBBu8, 0xCCu8])
+
+    // BlockGroup -> Block for track 1, fixed-size lacing (flags=0x04), 2 frames of 2 bytes: [0x11, 0x22], [0x33, 0x44]
+    let blk = std.bytes.Bytes.new()
+    blk.push_bytes([0x81u8, 0x00u8, 0x14u8, 0x04u8, 0x01u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    let bg = std.bytes.Bytes.new()
+    push_ebml_elem(mut bg, [0xA1u8], blk.view_of())
+
+    let cluster = std.bytes.Bytes.new()
+    push_ebml_elem(mut cluster, [0xA3u8], sb.view_of())
+    push_ebml_elem(mut cluster, [0xA0u8], bg.view_of())
+
+    let seg_body = std.bytes.Bytes.new()
+    push_ebml_elem(mut seg_body, [0x16u8, 0x54u8, 0xAEu8, 0x6Bu8], tracks.view_of())
+    push_ebml_elem(mut seg_body, [0x1Fu8, 0x43u8, 0xB6u8, 0x75u8], cluster.view_of())
+
+    let file = std.bytes.Bytes.new()
+    push_ebml_elem(mut file, [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8], [0x42u8, 0x86u8, 0x81u8, 0x01u8])
+    push_ebml_elem(mut file, [0x18u8, 0x53u8, 0x80u8, 0x67u8], seg_body.view_of())
+
+    let res = demux_webm_opus(file.view_of())?
+    assert res.audio_track_num == 1
+    assert res.codec_id == "A_OPUS"
+    assert res.channels == 2
+    assert res.pre_skip == 312
+    assert res.packets.len() == 3
+    assert res.packets[0].len() == 3 && res.packets[0][0] == 0xAAu8 && res.packets[0][2] == 0xCCu8
+    assert res.packets[1].len() == 2 && res.packets[1][0] == 0x11u8 && res.packets[1][1] == 0x22u8
+    assert res.packets[2].len() == 2 && res.packets[2][0] == 0x33u8 && res.packets[2][1] == 0x44u8
+}

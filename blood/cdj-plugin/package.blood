@@ -1,0 +1,15 @@
+Package {
+    name: "cdj_plugin"
+    version: "0.5.0"
+    deps: [
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "cdj-config", source: .Path { path: "../cdj-config" } }
+        Dep { name: "cdj-secrets", source: .Path { path: "../cdj-secrets" }, allow_ffi: true }
+        Dep { name: "cdj-tls", source: .Path { path: "../cdj-tls" }, allow_ffi: true }
+        Dep { name: "cdj-queue", source: .Path { path: "../cdj-queue" } }
+        Dep { name: "cdj-media", source: .Path { path: "../cdj-media" }, caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "cdj-ytauth", source: .Path { path: "../cdj-ytauth" }, allow_ffi: true }
+        Dep { name: "cdj-audio", source: .Path { path: "../cdj-audio" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "cdj-platform", source: .Path { path: "../cdj-platform" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio], allow_ffi: true }
+    ]
+}

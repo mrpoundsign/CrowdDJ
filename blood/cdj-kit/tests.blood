@@ -1,0 +1,306 @@
+namespace cdj_kit
+
+@derive(Eq, Show)
+enum KitMsg {
+    Clicked
+    ToggleDd
+    PickDd(u64)
+    FlipCheck
+    FlipToggle
+    PickRadio(u64)
+    Slide(f32)
+    Seek(f32)
+    TextChanged(str)
+    TextSubmit
+    TextClear
+    ToggleReveal
+    BannerAction
+    OpenModal
+    OpenConfirm
+    CloseModal
+    ConfirmModal
+    DismissToast
+}
+
+struct KitState {
+    clicks: u64 = 0
+    dd_open: bool = false
+    dd_idx: u64 = 0
+    checked: bool = false
+    toggled: bool = false
+    radio_idx: u64 = 2
+    slider_val: f32 = 0.72
+    seek_val: f32 = 0.42
+    query: str = ""
+    secret: str = "secret-token-123"
+    revealed: bool = false
+    modal_open: bool = false
+    confirm_open: bool = false
+    banner_clicks: u64 = 0
+    toast_open: bool = false
+}
+
+fn draw_kit_demo(s: KitState, mut v: ui.View<KitMsg>) {
+    let bg_st = v.style(ui.Style { bg: .Some(bg()) })
+    v.stack("window", ui.Box.fill().with_style(bg_st)) { mut v =>
+        // Overlay backdrop declared BEFORE root so it sits ABOVE non-overlay content
+        // in root, and BELOW any overlay:true dropdown menus declared inside root.
+        dropdown_backdrop(mut v, "dd_backdrop", s.dd_open, .ToggleDd)
+        v.col("root", ui.Box.fill()) { mut v =>
+        // Nav tab row
+        v.row("nav", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_pad_xy(10.0, 4.0)) { mut v =>
+            btn(mut v, "tab_player", "Player", .NavTab, .Some(.MusicNote), true, .Clicked)
+            btn(mut v, "tab_settings", "Settings", .NavTab, .Some(.Settings), false, .Clicked)
+            btn(mut v, "tab_conn", "Connections", .NavTab, .Some(.Users), false, .Clicked)
+            btn(mut v, "tab_sim", "Chat Simulator", .NavTab, .Some(.Terminal), false, .Clicked)
+            btn(mut v, "tab_obs", "OBS & Stream Deck", .NavTab, .Some(.Broadcast), false, .Clicked)
+            v.space()
+            btn(mut v, "open_modal", "Modal", .Ghost, .None, false, .OpenModal)
+            btn(mut v, "open_confirm", "Confirm", .Ghost, .None, false, .OpenConfirm)
+            status_pill(mut v, "pill", green(), "Accepting Requests", green_bg(), fg(), .Some(green_border()))
+        }
+        card(mut v, "c", .Fill, .Fill, 8.0, 12.0) { mut v =>
+            section_header(mut v, "hdr", "Queue", "Manage viewer requests") { mut v =>
+                sub_tab(mut v, "st_q", "Queue", true, .Normal, .Clicked)
+                sub_tab(mut v, "st_h", "History", false, .Normal, .Clicked)
+                sub_tab(mut v, "st_u", "Unplayable (2)", false, .Amber, .Clicked)
+            }
+            v.row("acts", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                btn(mut v, "bp", "Add media", .Primary, .Some(.Plus), false, .Clicked)
+                btn(mut v, "bs", "Refresh", .Secondary, .Some(.Refresh), false, .Clicked)
+                btn(mut v, "bg", "Help", .Ghost, .Some(.HelpCircle), false, .Clicked)
+                btn(mut v, "bd", "Ban", .Danger, .Some(.Ban), false, .Clicked)
+                btn(mut v, "ba", "Warn", .Amber, .Some(.Warning), false, .Clicked)
+                btn(mut v, "bi", "", .IconBtn, .Some(.ArrowUp), false, .Clicked)
+                badge(mut v, "bdg", "UP NEXT", primary_tint(), primary_hover(), .Some(primary()), false)
+            }
+            checkbox(mut v, "ck", "Approve requests first", s.checked, .FlipCheck)
+            toggle(mut v, "tg", "Enable overlay", s.toggled, .FlipToggle)
+            radio_group(mut v, "rg", ["Free (In chat with !sr)", "With a tip / Channel Points", "Both"], s.radio_idx, true) { i => .PickRadio(i) }
+            text_input_submit(mut v, "ti", "Paste a YouTube link...", s.query, .Fill, { move t => .TextChanged(t) }, .TextSubmit, .Some(.TextClear))
+            password_input(mut v, "pw", "Auth token...", s.secret, s.revealed, .Fill, { move t => .TextChanged(t) }, .ToggleReveal, .Some(.TextClear))
+            form_row(mut v, "fr", "Output:", 120.0) { mut v =>
+                dropdown(
+                    mut v, "dd",
+                    ["Opt 0", "Opt 1", "Opt 2", "Opt 3", "Opt 4", "Opt 5", "Opt 6", "Opt 7", "Opt 8", "Opt 9", "Opt 10", "Opt 11", "Opt 12", "Opt 13", "Opt 14", "Opt 15"],
+                    s.dd_idx, s.dd_open, 200.0, .ToggleDd,
+                ) { i => .PickDd(i) }
+            }
+            banner(mut v, "bn", "2 song(s) could not be played (e.g. region or availability issues).", true, "Review & Remove", .BannerAction)
+            seek_bar(mut v, "sk", s.seek_val) { r => .Seek(r) }
+            slider(mut v, "sl", "Vol:", s.slider_val, 0.0, 1.0, 0.05, 140.0) { val => .Slide(val) }
+            v.row("arts", ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                cover_art(mut v, "a0", "track-vinyl-a", 40.0)
+                cover_art(mut v, "a1", "track-eq-b", 40.0)
+                cover_art(mut v, "a2", "track-sun-c", 40.0)
+                spectrum_bars(mut v, "spec", [0.2, 0.5, 0.85, 0.7, 0.4, 0.65, 0.9, 0.55, 0.3, 0.6, 0.45, 0.15], 120.0, 28.0)
+            }
+        }
+        }
+        confirm_modal(mut v, "cm", s.confirm_open, "Clear Queue", "Remove all queued requests?", "Clear", .CloseModal, .ConfirmModal)
+        modal(mut v, "md", s.modal_open, "Info", 320.0, .CloseModal) { mut v =>
+            v.text("mt", "Modal body", st_body(mut v))
+        }
+        if (s.toast_open) {
+            toast(mut v, "tst", "Copied URL!", false, .DismissToast)
+        }
+    }
+}
+
+fn on_kit_demo(mut s: KitState, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) -> ui.Cmds<KitMsg> {
+    match (msg) {
+        .Clicked => s.clicks += 1
+        .ToggleDd => s.dd_open = !s.dd_open
+        .PickDd(i) => { s.dd_idx = i; s.dd_open = false }
+        .FlipCheck => s.checked = !s.checked
+        .FlipToggle => s.toggled = !s.toggled
+        .PickRadio(i) => s.radio_idx = i
+        .Slide(val) => s.slider_val = val
+        .Seek(r) => s.seek_val = r
+        .TextChanged(t) => s.query = t
+        .TextSubmit => s.clicks += 10
+        .TextClear => s.query = ""
+        .ToggleReveal => s.revealed = !s.revealed
+        .BannerAction => s.banner_clicks += 1
+        .OpenModal => { s.modal_open = true; s.toast_open = true }
+        .OpenConfirm => { s.modal_open = false; s.toast_open = false; s.confirm_open = true }
+        .CloseModal => { s.modal_open = false; s.confirm_open = false }
+        .ConfirmModal => { s.clicks += 100; s.confirm_open = false }
+        .DismissToast => s.toast_open = false
+    }
+    move cmds
+}
+
+fn draw_all_icons(s: KitState, mut v: ui.View<KitMsg>) {
+    let icons = all_icons()
+    v.row("ic_grid", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        for i in 0..icons.len() {
+            draw_icon(mut v, "i_${i}", icons[i], 16.0, fg())
+        }
+    }
+    let _ = s.clicks
+}
+
+test "cdj_kit exact palette tokens match CrowdDJ theme" {
+    assert bg() == ui.Color.from_rgb(0x12141Au32, 1.0)
+    assert surface() == ui.Color.from_rgb(0x181B24u32, 1.0)
+    assert card_bg() == ui.Color.from_rgb(0x1A1D26u32, 1.0)
+    assert card_elevated() == ui.Color.from_rgb(0x1F2330u32, 1.0)
+    assert input_bg() == ui.Color.from_rgb(0x1A1D26u32, 1.0)
+    assert btn_bg() == ui.Color.from_rgb(0x222634u32, 1.0)
+    assert btn_hover() == ui.Color.from_rgb(0x2D3347u32, 1.0)
+    assert primary() == ui.Color.from_rgb(0x646CFFu32, 1.0)
+    assert primary_hover() == ui.Color.from_rgb(0x747BFFu32, 1.0)
+    assert fg() == ui.Color.from_rgb(0xF0F2F5u32, 1.0)
+    assert fg_secondary() == ui.Color.from_rgb(0xC4C9D6u32, 1.0)
+    assert muted() == ui.Color.from_rgb(0x70788Cu32, 1.0)
+    assert border() == ui.Color.from_rgb(0x2A2F3Fu32, 1.0)
+    assert border_subtle() == ui.Color.from_rgb(0x222633u32, 1.0)
+    assert green() == ui.Color.from_rgb(0x10B981u32, 1.0)
+    assert green_bg() == ui.Color.from_rgb(0x0E2A22u32, 1.0)
+    assert amber() == ui.Color.from_rgb(0xF59E0Bu32, 1.0)
+    assert amber_bg() == ui.Color.from_rgb(0x2E220Du32, 1.0)
+    assert red() == ui.Color.from_rgb(0xEF4444u32, 1.0)
+    assert red_bg() == ui.Color.from_rgb(0x2D1518u32, 1.0)
+}
+
+test "cdj_kit covers all required vector icons and renders headlessly" {
+    let icons = all_icons()
+    assert icons.len() >= 35u64
+    let s = KitState {}
+    let w = ui.Scene.open<KitMsg>(256, 1280.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_all_icons)
+    w.close()
+}
+
+test "cdj_kit cover_art_variant is deterministic and covers all 3 variants" {
+    let v_a1 = cover_art_variant("Nightcall-Kavinsky")
+    let v_a2 = cover_art_variant("Nightcall-Kavinsky")
+    assert v_a1 == v_a2
+    assert v_a1 < 3u64
+    let seen0 = false
+    let seen1 = false
+    let seen2 = false
+    for i in 0..30u64 {
+        let vt = cover_art_variant("track_${i}")
+        assert vt < 3u64
+        if (vt == 0u64) { seen0 = true }
+        else if (vt == 1u64) { seen1 = true }
+        else { seen2 = true }
+    }
+    assert seen0 && seen1 && seen2
+}
+
+test "cdj_kit widgets render headlessly and dispatch interactions incl 16-item dropdown" {
+    let s = KitState {}
+    let w = ui.Scene.open<KitMsg>(2048, 1280.0, 860.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+
+    w.input_with(mut s, .Activate { id: ui.key("window").child("root").child("c").child("acts").child("bp") }, draw_kit_demo, on_kit_demo)
+    assert s.clicks == 1
+
+    w.input_with(mut s, .Activate { id: ui.key("window").child("root").child("c").child("ck") }, draw_kit_demo, on_kit_demo)
+    assert s.checked
+
+    w.input_with(mut s, .Activate { id: ui.key("window").child("root").child("c").child("tg") }, draw_kit_demo, on_kit_demo)
+    assert s.toggled
+
+    w.input_with(mut s, .Activate { id: ui.key("window").child("root").child("c").child("rg").child("opt_1") }, draw_kit_demo, on_kit_demo)
+    assert s.radio_idx == 1
+
+    w.input_with(mut s, .Activate { id: ui.key("window").child("root").child("c").child("bn").child("act") }, draw_kit_demo, on_kit_demo)
+    assert s.banner_clicks == 1
+
+    w.input_with(mut s, .Activate { id: ui.key("window").child("root").child("c").child("pw").child("eye") }, draw_kit_demo, on_kit_demo)
+    assert s.revealed
+
+    // Dropdown opens, selects item index 10 cleanly
+    let dd_key = ui.key("window").child("root").child("c").child("fr").child("ctl_box").child("dd")
+    w.input_with(mut s, .Activate { id: dd_key.child("trig") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("menu").child("sc").child("opt_10") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_idx == 10 && !s.dd_open
+
+    // Dropdown scrolls down to reveal item index 15 (beyond old 12-item cap!)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("trig") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    let .Some(sc_rect) = w.rect_of(dd_key.child("menu").child("sc")) else {
+        assert false
+        return
+    }
+    w.input_with(mut s, .Wheel {
+        x: sc_rect.x + sc_rect.w * 0.5
+        y: sc_rect.y + sc_rect.h * 0.5
+        dy: 500.0
+        dx: 0.0
+        phase: .None
+        momentum_phase: .None
+        precise: true
+    }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("menu").child("sc").child("opt_15") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_idx == 15 && !s.dd_open
+
+    // Dropdown full-window click-outside backdrop dismissal
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("trig") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: ui.key("window").child("dd_backdrop") }, draw_kit_demo, on_kit_demo)
+    assert !s.dd_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+
+    // Open modal + toast via message dispatch, close modal via its close button, then test confirm_modal
+    let nav_key = ui.key("window").child("root").child("nav")
+    w.input_with(mut s, .Activate { id: nav_key.child("open_modal") }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    assert s.modal_open && s.toast_open
+
+    w.input_with(mut s, .Activate { id: ui.key("window").child("md").child("ctr").child("mid").child("panel").child("hdr").child("cls") }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    assert !s.modal_open
+
+    w.input_with(mut s, .Activate { id: nav_key.child("open_confirm") }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    assert s.confirm_open
+    w.input_with(mut s, .Activate { id: ui.key("window").child("cm").child("ctr").child("mid").child("panel").child("btns").child("confirm") }, draw_kit_demo, on_kit_demo)
+    assert !s.confirm_open && s.clicks == 101
+    w.close()
+}
+
+test "cdj_kit utf8 safe slicing and truncation handle emoji and CJK without trap" {
+    assert safe_slice_chars("PixelKnight", 5u64) == "Pixel"
+    assert safe_slice_chars("X", 2u64) == "X"
+    assert safe_slice_chars("", 3u64) == ""
+    assert safe_slice_chars("🎵Nightcall", 3u64) == "🎵Ni"
+    assert safe_slice_chars("日本語テスト", 3u64) == "日本語"
+    assert safe_truncate("Hello", 10u64) == "Hello"
+    assert safe_truncate("🎵日本語テスト", 5u64) == "🎵日..."
+    assert safe_initials("🎮Arcade", 2u64) == "🎮A"
+    assert safe_slice_chars("e\u{0301}clair", 1u64) == "e\u{0301}"
+    assert safe_truncate("e\u{0301}clair", 5u64) == "e\u{0301}c..."
+    assert safe_slice_chars("🇺🇸🇬🇧", 1u64) == "🇺🇸"
+}
+
+fn draw_cover_art_fallback(s: KitState, mut v: ui.View<KitMsg>) {
+    v.row("art_row", ui.Box.row(8.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+        cover_art_or_image(mut v, "fb", "Nightcall-Kavinsky", 44.0, ui.ImageId.none())
+    }
+    let _ = s.clicks
+}
+
+test "cdj_kit cover_art_or_image renders procedural fallback for ImageId.none" {
+    let s = KitState {}
+    let w = ui.Scene.open<KitMsg>(64, 320.0, 160.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_cover_art_fallback)
+    let fb_key = ui.key("art_row").child("fb")
+    assert w.rect_of(fb_key).is_some()
+    assert w.rect_of(fb_key.child("art")).is_some()
+    w.close()
+}

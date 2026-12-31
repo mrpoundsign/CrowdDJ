@@ -1,0 +1,8 @@
+namespace cdj_ytauth
+
+// NOTE: cdj-ytauth declares `ffi` (webview2_bridge.c). Downstream packages importing
+// cdj-ytauth (cdj-media, cdj-plugin, cdj-desktop) need `allow_ffi: true` on their Dep.
+
+pub fn version() -> str {
+    cdj_config.version()
+}

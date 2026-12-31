@@ -1,0 +1,801 @@
+namespace cdj_plugin
+
+test "cdj_plugin version and PR13 subscribed events" {
+    assert version() == "0.5.0"
+    let evs = subscribed_events()
+    assert evs.len() == 2u64
+    assert evs[0] == "tts_lifecycle"
+    assert evs[1] == "mic_activity"
+}
+
+test "TCRP 12-byte preamble, len frame, and token compare" {
+    let pre = encode_preamble(ABI_MAJOR, MIN_HOST_MINOR, "tok-secret-123")?
+    assert pre.len() == 12u64 + 14u64
+    assert pre[0] == 0x54u8 && pre[1] == 0x43u8 && pre[2] == 0x52u8 && pre[3] == 0x50u8
+    assert pre[4] == 0u8 && pre[5] == 1u8
+    assert pre[6] == 0u8 && pre[7] == 1u8
+    assert pre[8] == 0u8 && pre[9] == 0u8 && pre[10] == 0u8 && pre[11] == 14u8
+
+    let (parsed, cons) = decode_preamble(pre.view_of())?
+    assert cons == pre.len()
+    assert parsed.major == 1u16 && parsed.min_host_minor == 1u16 && parsed.token == "tok-secret-123"
+    assert constant_time_token_eq(parsed.token, "tok-secret-123")
+    assert !constant_time_token_eq(parsed.token, "tok-secret-124")
+    assert !constant_time_token_eq(parsed.token, "short")
+
+    let packed = pack_abi_version(1u32, 1u32)
+    let (maj, min_m) = unpack_abi_version(packed)
+    assert maj == 1u32 && min_m == 1u32
+
+    let bad_magic: Vec<u8> = [0x41u8, 0x42u8, 0x43u8, 0x44u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    let got_bad = try {
+        let _ = decode_preamble(bad_magic.view_of())?
+        false
+    } catch {
+        TcrpError.BadMagic => true
+        TcrpError.Truncated => false
+        TcrpError.PayloadTooLarge => false
+        TcrpError.TokenTooLong => false
+        TcrpError.MalformedAddr => false
+        TcrpError.IoFailed => false
+    }
+    assert got_bad
+
+    let payload: Vec<u8> = [0x12u8, 0x00u8, 0x08u8, 0x01u8]
+    let frame = encode_frame(payload.view_of())?
+    assert frame.len() == 8u64
+    let (dec_payload, fcons) = decode_frame(frame.view_of())?
+    assert fcons == 8u64
+    assert dec_payload == payload
+}
+
+test "proto_v1 Go wire compatibility and BloodSimple auto-detection" {
+    // Go GetManifest HostEnvelope: request_id=42, get_manifest={} (field 2 empty message)
+    let gm = HostEnvelope { request_id: 42u64, payload: .GetManifest }
+    let gm_wire = encode_host_envelope_v1(gm)
+    assert detect_envelope_mode(gm_wire.view_of()) == .GoV1
+    let gm_dec = decode_host_envelope_v1(gm_wire.view_of())?
+    assert gm_dec.request_id == 42u64
+    assert gm_dec.payload is .GetManifest
+
+    // BloodSimple HostEnvelope: request_id=7, kind="get_manifest"
+    let sh = SimpleHostEnvelope { request_id: 7u64, kind: "get_manifest", payload: "{}" }
+    let sh_wire = encode_simple_host_envelope(sh)
+    assert detect_envelope_mode(sh_wire.view_of()) == .BloodSimple
+    let sh_dec = decode_simple_host_envelope(sh_wire.view_of())?
+    assert sh_dec == sh
+
+    // OnEvent TTSSpeechLifecycleEvent & MicActivityEvent
+    let tts_env = HostEnvelope {
+        request_id: 9u64
+        payload: .OnEvent(.TtsLifecycle(TTSSpeechLifecycleEvent {
+            id: "utt-1", text: "Hello", voice_id: "af_heart", username: "viewer1", platform: "twitch", finished: false
+        }))
+    }
+    let tts_dec = decode_host_envelope_v1(encode_host_envelope_v1(tts_env).view_of())?
+    assert tts_dec == tts_env
+
+    let mic_env = HostEnvelope {
+        request_id: 10u64
+        payload: .OnEvent(.MicActivity(MicActivityEvent { active: true, level_db: -24.5f32, timestamp_unix_ms: 1700000000 }))
+    }
+    let mic_dec = decode_host_envelope_v1(encode_host_envelope_v1(mic_env).view_of())?
+    assert mic_dec == mic_env
+
+    // RunActionRequest / RunActionResponse with UpdatedArgs
+    let ra_args = action_args_new()
+    action_args_set_str(mut ra_args, "query", "never gonna give you up")
+    action_args_set_bool(mut ra_args, "paid", true)
+    let ra_req = RunActionRequest { action_id: "request_song", args: ra_args }
+    let ra_dec = decode_run_action_request(encode_run_action_request(ra_req).view_of())?
+    assert ra_dec.action_id == "request_song"
+    assert action_args_get_str(ra_dec.args, "query", "") == "never gonna give you up"
+    assert action_args_get_bool(ra_dec.args, "paid") == .Some(true)
+
+    let ra_res = RunActionResponse { continue_chain: true, updated_args: ra_dec.args }
+    let ra_res_dec = decode_run_action_response(encode_run_action_response(ra_res).view_of())?
+    assert ra_res_dec.continue_chain
+    assert action_args_get_str(ra_res_dec.updated_args, "query", "") == "never gonna give you up"
+
+    // ActionVisualState, EmitTrigger, SendChat, OverlayBroadcast, GetOverlayAssetResponse
+    let av = ActionVisualState { action_id: "play_pause", title: "Playing", subtitle: "Test", color: "#22C55E", background_color: "#0F172A", image_data_uri: "data:image/svg+xml;utf8,x", state: 1, has_progress: true, progress_percent: 80, feedback_value: "80%" }
+    assert decode_action_visual_state(encode_action_visual_state(av).view_of())? == av
+
+    let et_args = action_args_new()
+    action_args_set_str(mut et_args, "status", "queued")
+    let et = EmitTriggerRequest { trigger_id: TRIGGER_SONG_REQUEST, args: et_args }
+    assert decode_emit_trigger_request(encode_emit_trigger_request(et).view_of())? == et
+
+    let sc = SendChatRequest { platform: "twitch", channel: "mrpoundsign", text: "Added!", reply_to_message_id: "m1" }
+    assert decode_send_chat_request(encode_send_chat_request(sc).view_of())? == sc
+
+    let ob = OverlayBroadcastRequest { event_name: "now_playing", json_payload: "{\"playing\":true}" }
+    assert decode_overlay_broadcast_request(encode_overlay_broadcast_request(ob).view_of())? == ob
+
+    let ga = GetOverlayAssetResponse { found: true, content_type: "text/html; charset=utf-8", body: [60u8, 104u8, 116u8, 109u8, 108u8, 62u8] }
+    assert decode_get_overlay_asset_response(encode_get_overlay_asset_response(ga).view_of())? == ga
+
+    // UISnapshot & UIEvent round-trip
+    let snap = UISnapshot { view_id: "player", revision: 3u64, root: .Some(ui_text_styled("t1", "hi", TextStyle { bold: true, tone: TONE_ACCENT })) }
+    let snap_dec = decode_ui_snapshot(encode_ui_snapshot(snap).view_of())?
+    assert snap_dec.view_id == "player" && snap_dec.revision == 3u64 && snap_dec.root is .Some(_)
+
+    let uev = UIEvent { view_id: "player", node_id: "vol-slider", kind: UI_EVENT_CHANGE, number_value: 65.0 }
+    assert decode_ui_event(encode_ui_event(uev).view_of())? == uev
+}
+
+test "PR13 trigger catalog has all 16 triggers and all 9 bot actions" {
+    let plugin = CrowdDJPlugin.with_default_config()
+    let m = plugin.manifest()
+
+    assert m.uuid == PLUGIN_UUID
+    assert m.subscribed_events.len() == 2u64
+    assert m.subscribed_events[0] == "tts_lifecycle"
+    assert m.subscribed_events[1] == "mic_activity"
+    assert m.triggers.len() == 16u64
+
+    let want_triggers = all_trigger_ids()
+    assert want_triggers.len() == 16u64
+    for wt in want_triggers {
+        let found = false
+        for mt in m.triggers {
+            if (mt.id == wt) {
+                found = true
+                assert mt.args.len() >= 2u64
+                assert mt.category == "CrowdDJ"
+            }
+        }
+        assert found
+    }
+
+    let want_bot_actions = bot_automation_action_ids()
+    assert want_bot_actions.len() == 9u64
+    for ba in want_bot_actions {
+        let found = false
+        for ma in m.actions {
+            if (ma.id == ba) { found = true }
+        }
+        assert found
+    }
+
+    // Verify Manifest protobuf round-trip preserves all 16 triggers
+    let wire = encode_manifest(m)
+    let dec = decode_manifest(wire.view_of())?
+    assert dec.uuid == PLUGIN_UUID
+    assert dec.triggers.len() == 16u64
+    assert dec.subscribed_events.len() == 2u64
+}
+
+test "visuals SVG tiles are borderless 144x144 Obsidian Slate with UTF-8 truncation" {
+    assert truncate_tile_label("Hello World", 16u64) == "Hello World"
+    let trunc = truncate_tile_label("Synthwave 🎵 Midnight Drive", 12u64)
+    assert trunc.ends_with("…")
+    assert html_escape("A < B & \"C\"") == "A &lt; B &amp; &quot;C&quot;"
+
+    let visuals = compute_action_visuals(VisualStateInput {
+        phase: .Playing, stop_after_current: true, accepting_requests: true
+        vol_pct: 75, muted: false, current_title: "Neon <Drive>"
+        has_curr: true, request_count: 3u64, already_saved: false
+    })
+    assert visuals.len() == 8u64
+
+    let seen: Set<str> = Set.new()
+    for v in visuals {
+        let _ = seen.insert(v.action_id.clone())
+        assert v.background_color == "#0F172A"
+        assert v.image_data_uri.starts_with("data:image/svg+xml;utf8,")
+        assert v.image_data_uri.contains("144")
+    }
+    assert seen.contains("play_pause")
+    assert seen.contains("skip")
+    assert seen.contains("toggle_requests")
+    assert seen.contains("volume")
+    assert seen.contains("stop")
+    assert seen.contains("stop_after_current")
+    assert seen.contains("save_backup")
+    assert seen.contains("mute_toggle")
+
+    assert visuals[0].title == "Playing" && visuals[0].state == 1 && visuals[0].color == "#22C55E"
+    assert visuals[3].has_progress && visuals[3].progress_percent == 75 && visuals[3].feedback_value == "75%"
+    assert visuals[6].subtitle == "ARMED" && visuals[6].state == 1
+}
+
+test "ducking controller handles dual TTS + mic, ramps, mute silence, and play_mode" {
+    let d = DuckingController.new(0.8f32)
+    assert d.effective_volume() > 0.79f32 && d.effective_volume() < 0.81f32
+
+    // TTS start ducks to 25% of 0.8 = 0.2
+    let (ch1, t1, r1) = d.on_tts_lifecycle("utt-1", false)
+    assert ch1 && t1 > 0.19f32 && t1 < 0.21f32 && r1.len() == DUCK_DOWN_STEPS
+
+    // Second concurrent TTS keeps factor at 25%
+    let (ch2, _, r2) = d.on_tts_lifecycle("utt-2", false)
+    assert !ch2 && r2.is_empty()
+
+    // Mic active with deeper duck (10%) wins
+    let _ = d.apply_settings(DuckingSettings { duck_enabled: true, duck_percent: 25.0, mic_duck_enabled: true, mic_duck_percent: 10.0 })
+    let (ch3, t3, _) = d.on_mic_activity(true)
+    assert ch3 && t3 > 0.07f32 && t3 < 0.09f32
+
+    // Finish utt-1 while utt-2 & mic still active -> stays at 10%
+    let (ch4, _, _) = d.on_tts_lifecycle("utt-1", true)
+    assert !ch4
+
+    // Release mic -> rises to TTS 25%
+    let (ch5, t5, r5) = d.on_mic_activity(false)
+    assert ch5 && t5 > 0.19f32 && t5 < 0.21f32 && r5.len() == DUCK_UP_STEPS
+
+    // Finish utt-2 -> restores full 0.8
+    let (ch6, t6, _) = d.on_tts_lifecycle("utt-2", true)
+    assert ch6 && t6 > 0.79f32 && t6 < 0.81f32
+
+    // Strict mute / 0% => exact 0.0
+    assert d.set_user_volume(0.0f32) == 0.0f32
+    assert d.is_muted()
+    let eng = cdj_audio.AudioEngine.new("default")
+    d.apply_to_audio_engine(mut eng)
+    assert eng.effective_gain() == 0.0f32
+
+    // Toggle mute restores last_unmuted (0.8)
+    let restored = d.toggle_mute()
+    assert restored > 0.79f32 && restored < 0.81f32
+    assert !d.is_muted()
+}
+
+test "overlay asset, style clamping, visibility modes, and credits" {
+    let asset = get_overlay_asset("now_playing.html")
+    assert asset.found
+    assert asset.content_type == "text/html; charset=utf-8"
+    let html = std.text.from_utf8(asset.body)?
+    assert html.contains("CrowdDJ")
+    assert html.contains("TownCrierOverlay.connect")
+    // Verify $$ escape preserved literal regex $
+    assert html.contains("/^[0-9a-fA-F]{6}$/")
+
+    let missing = get_overlay_asset("nope.js")
+    assert !missing.found
+
+    assert should_overlay_be_visible("While Playing", .Playing, true)
+    assert !should_overlay_be_visible("While Playing", .Paused, true)
+    assert should_overlay_be_visible("Hide When Stopped", .Paused, true)
+    assert !should_overlay_be_visible("Hide When Stopped", .Stopped, true)
+    assert should_overlay_be_visible("Always", .Stopped, false)
+
+    let cfg = cdj_config.default_config()
+    let sm = SettingsMap {}
+    settings_set_str(mut sm, "accent_color", "#FF00AA")
+    settings_set_number(mut sm, "bg_opacity", 150.0)
+    settings_set_number(mut sm, "scale", 20.0)
+    settings_set_str(mut sm, "display_mode", "Always")
+    settings_set_bool(mut sm, "show_progress", false)
+    apply_overlay_style_changed(mut cfg, OnOverlayStyleChangedRequest {
+        widget_id: "now_playing", values: sm, custom_css: ".card { border: none; }"
+    })
+    assert cfg.web_server.overlay_accent_color == "#FF00AA"
+    assert cfg.web_server.overlay_bg_opacity == 100
+    assert cfg.web_server.overlay_scale == 50
+    assert cfg.web_server.overlay_display_mode == "Always"
+    assert !cfg.web_server.overlay_show_progress
+    assert cfg.web_server.overlay_custom_css == ".card { border: none; }"
+
+    let tr = cdj_config.Track { id: "abc", title: "Track", artist: "Art", duration_ms: 180000, requester: "@viewer1", discovered_by: "owl" }
+    assert format_track_credit(tr) == "Requested by @viewer1 • Discovered by @owl"
+    let json = encode_now_playing_state(cfg, .Playing, .Some(tr), 12.5, 2u64)
+    assert json.contains("\"playing\":true") && json.contains("\"track_id\":\"abc\"")
+}
+
+test "UI adapter tabs, backup filter, ducking patch, and two-step clear" {
+    let p = CrowdDJPlugin.with_default_config()
+    p.queue_mgr.add_backup_track(cdj_config.Track { id: "b1", title: "Midnight Drive", artist: "Neon", discovered_by: "alice" })
+    p.queue_mgr.add_backup_track(cdj_config.Track { id: "b2", title: "Sunny Walk", artist: "Breeze", discovered_by: "bob" })
+
+    let snap = p.render_view("player")
+    assert snap.view_id == "player" && snap.revision == 1u64
+    assert snap.root is .Some(_)
+
+    // Switch tab
+    let _ = p.on_ui_event(UIEvent { node_id: "crowddj-tabs", kind: UI_EVENT_TAB_SELECTED, string_value: "tab-settings" })
+    assert p.active_tab == "tab-settings"
+    let _ = p.on_ui_event(UIEvent { node_id: "crowddj-tabs", kind: UI_EVENT_TAB_SELECTED, string_value: "tab-overlay" })
+    assert p.active_tab == "tab-overlay"
+
+    // Ducking slider returns patch
+    let (batch, _) = p.on_ui_event(UIEvent { node_id: "set-duck-slider", kind: UI_EVENT_CHANGE, number_value: 35.0 })
+    assert batch is .Some(_)
+    assert p.ducking.duck_percent > 34.9 && p.ducking.duck_percent < 35.1
+
+    // Backup filter
+    let filtered = filter_backup_tracks(p.queue_mgr.snapshot().backup_queue.view_of(), 0u64, "@alice")
+    assert filtered.len() == 1u64 && filtered[0].id == "b1"
+
+    // Two-step backup clear
+    let _ = p.on_ui_event(UIEvent { node_id: "set-bkp-clear", kind: UI_EVENT_CLICK })
+    assert p.confirm_clear_backup
+    assert p.queue_mgr.snapshot().total_backup_count == 2u64
+    let _ = p.on_ui_event(UIEvent { node_id: "set-bkp-clear", kind: UI_EVENT_CLICK })
+    assert !p.confirm_clear_backup
+    assert p.queue_mgr.snapshot().total_backup_count == 0u64
+}
+
+priv fn run_mock_host(listener: std.os.Fd, token: str) -> Result<(), str> needs { std.sys.Net } {
+    let conn = std.sys.Net.accept(listener) catch {
+        std.sys.IoError { .. } => return .Err("accept failed")
+    }
+    defer { std.sys.Net.close_quiet(move conn) }
+
+    // 1. Verify 12-byte TCRP preamble + bearer token
+    let pre = read_preamble_fd(conn) catch {
+        err => return .Err("preamble failed: ${err}")
+    }
+    if (pre.major != ABI_MAJOR || pre.min_host_minor != MIN_HOST_MINOR) {
+        return .Err("ABI mismatch")
+    }
+    if (!constant_time_token_eq(pre.token, token)) {
+        return .Err("token mismatch")
+    }
+
+    // 1b. Send HandshakeResponse matching TownCrier host protocol
+    let hs_wire = encode_handshake_response(HandshakeResponse {
+        ok: true
+        host_major: 1u32
+        host_minor: 7u32
+        host_patch: 0u32
+        supported_capabilities: ["core.v1", "events.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1", "bot.actions.v1"]
+    })
+    write_frame_fd(conn, hs_wire.view_of()) catch {
+        err => return .Err("write handshake response failed: ${err}")
+    }
+
+    // 2. GetManifest
+    let gm_wire = encode_host_envelope_v1(HostEnvelope { request_id: 1u64, payload: .GetManifest })
+    write_frame_fd(conn, gm_wire.view_of()) catch {
+        err => return .Err("write gm failed: ${err}")
+    }
+    let gm_bytes = read_frame_fd(conn) catch {
+        err => return .Err("read gm failed: ${err}")
+    }
+    let gm_rep = decode_plugin_envelope_v1(gm_bytes.view_of()) catch {
+        err => return .Err("decode gm failed: ${err}")
+    }
+    if (gm_rep.request_id != 1u64) { return .Err("bad gm request_id") }
+    let .Manifest(mr) = gm_rep.payload else { return .Err("expected ManifestResponse") }
+    let .Some(m) = mr.manifest else { return .Err("expected manifest") }
+    if (m.uuid != PLUGIN_UUID) { return .Err("bad uuid") }
+    if (m.triggers.len() != 16u64) { return .Err("expected 16 triggers") }
+    if (m.subscribed_events.len() != 2u64 || m.subscribed_events[0] != "tts_lifecycle" || m.subscribed_events[1] != "mic_activity") {
+        return .Err("bad subscribed_events")
+    }
+
+    // 3. Init
+    let init_wire = encode_host_envelope_v1(HostEnvelope {
+        request_id: 2u64
+        payload: .Init(InitRequest { host_app_version: "1.0.0" })
+    })
+    write_frame_fd(conn, init_wire.view_of()) catch {
+        err => return .Err("write init failed: ${err}")
+    }
+    let saw_init_ack = false
+    loop {
+        let rb = read_frame_fd(conn) catch {
+            err => return .Err("read init reply failed: ${err}")
+        }
+        let rep = decode_plugin_envelope_v1(rb.view_of()) catch {
+            err => return .Err("decode init reply failed: ${err}")
+        }
+        if (rep.request_id == 2u64) {
+            if (!(rep.payload is .Ack(_))) { return .Err("expected Init Ack") }
+            saw_init_ack = true
+        }
+        if (saw_init_ack && rep.payload is .UpdateActionVisual(av) && av.action_id == "save_backup") {
+            let hcr_wire = encode_host_envelope_v1(HostEnvelope { request_id: 0u64, payload: .HostCallResponse })
+            write_frame_fd(conn, hcr_wire.view_of()) catch {
+                err => return .Err("write host_call_response failed: ${err}")
+            }
+            break
+        }
+    }
+
+    // 4. RunAction("request_song") -> expect RunActionResponse + EmitTrigger("crowddj_song_request") + EmitTrigger("crowddj_song_requested")
+    let req_args = action_args_new()
+    action_args_set_str(mut req_args, "query", "synthwave")
+    action_args_set_str(mut req_args, "user", "viewer42")
+    action_args_set_str(mut req_args, "platform", "twitch")
+    action_args_set_str(mut req_args, "channel", "mrpoundsign")
+    action_args_set_str(mut req_args, "messageId", "msg-99")
+    let ra_wire = encode_host_envelope_v1(HostEnvelope {
+        request_id: 3u64
+        payload: .RunAction(RunActionRequest { action_id: "request_song", args: req_args })
+    })
+    write_frame_fd(conn, ra_wire.view_of()) catch {
+        err => return .Err("write ra failed: ${err}")
+    }
+
+    let saw_ra_res = false
+    let saw_unified_trig = false
+    let saw_added_trig = false
+    loop {
+        let rb = read_frame_fd(conn) catch {
+            err => return .Err("read ra reply failed: ${err}")
+        }
+        let rep = decode_plugin_envelope_v1(rb.view_of()) catch {
+            err => return .Err("decode ra reply failed: ${err}")
+        }
+        match (rep.payload) {
+            .RunActionResponse(rar) => {
+                if (rep.request_id != 3u64 || !rar.continue_chain) { return .Err("bad ra response") }
+                if (action_args_get_str(rar.updated_args, "status", "") != "queued") { return .Err("bad status") }
+                if (action_args_get_str(rar.updated_args, "outcome", "") != "queued") { return .Err("bad outcome") }
+                if (action_args_get_bool(rar.updated_args, "success") != .Some(true)) { return .Err("bad success") }
+                if (action_args_get_str(rar.updated_args, "trackId", "") != "sw-1") { return .Err("bad trackId") }
+                saw_ra_res = true
+            }
+            .EmitTrigger(et) => {
+                if (et.trigger_id == TRIGGER_SONG_REQUEST) {
+                    if (action_args_get_str(et.args, "platform", "") != "twitch" || action_args_get_str(et.args, "messageId", "") != "msg-99") {
+                        return .Err("bad trigger origin")
+                    }
+                    saw_unified_trig = true
+                }
+                if (et.trigger_id == TRIGGER_SONG_REQUESTED) {
+                    saw_added_trig = true
+                }
+            }
+            .UpdateActionVisual(_) => ()
+            .Ack(_) => return .Err("unexpected spurious Ack (likely from HostCallResponse)")
+            _ => ()
+        }
+        if (saw_ra_res && saw_unified_trig && saw_added_trig) {
+            break
+        }
+    }
+    if (!(saw_ra_res && saw_unified_trig && saw_added_trig)) {
+        return .Err("missing expected request_song emits")
+    }
+
+    // 5. OnEvent(tts_lifecycle) -> ducks music (skip any trailing unsolicited frames)
+    let tts_wire = encode_host_envelope_v1(HostEnvelope {
+        request_id: 4u64
+        payload: .OnEvent(.TtsLifecycle(TTSSpeechLifecycleEvent { id: "tts-1", finished: false }))
+    })
+    write_frame_fd(conn, tts_wire.view_of()) catch {
+        err => return .Err("write tts failed: ${err}")
+    }
+    loop {
+        let tts_bytes = read_frame_fd(conn) catch {
+            err => return .Err("read tts failed: ${err}")
+        }
+        let tts_rep = decode_plugin_envelope_v1(tts_bytes.view_of()) catch {
+            err => return .Err("decode tts failed: ${err}")
+        }
+        if (tts_rep.request_id == 4u64) {
+            if (!(tts_rep.payload is .Ack(_))) {
+                return .Err("expected TTS Ack")
+            }
+            break
+        }
+    }
+
+    // 6. Shutdown
+    let sd_wire = encode_host_envelope_v1(HostEnvelope { request_id: 5u64, payload: .Shutdown })
+    write_frame_fd(conn, sd_wire.view_of()) catch {
+        err => return .Err("write shutdown failed: ${err}")
+    }
+    loop {
+        let sd_bytes = read_frame_fd(conn) catch {
+            err => return .Err("read shutdown failed: ${err}")
+        }
+        let sd_rep = decode_plugin_envelope_v1(sd_bytes.view_of()) catch {
+            err => return .Err("decode shutdown failed: ${err}")
+        }
+        if (sd_rep.request_id == 5u64) {
+            if (!(sd_rep.payload is .Ack(_))) {
+                return .Err("expected Shutdown Ack")
+            }
+            break
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_reject_handshake_host(listener: std.os.Fd) -> Result<(), str> needs { std.sys.Net } {
+    let conn = std.sys.Net.accept(listener) catch {
+        std.sys.IoError { .. } => return .Err("accept failed")
+    }
+    defer { std.sys.Net.close_quiet(move conn) }
+    let _ = read_preamble_fd(conn) catch {
+        err => return .Err("preamble failed: ${err}")
+    }
+    let rej_wire = encode_handshake_response(HandshakeResponse {
+        ok: false
+        error: .Some(APIError { code: ERROR_CODE_UNSUPPORTED_API_VERSION, message: "bad version" })
+        host_major: 1u32
+        host_minor: 7u32
+    })
+    write_frame_fd(conn, rej_wire.view_of()) catch {
+        err => return .Err("write rej failed: ${err}")
+    }
+    .Ok(())
+}
+
+test "HandshakeResponse codec round-trips and rejected handshake stops run_plugin_tcp" {
+    let orig = HandshakeResponse {
+        ok: false
+        error: .Some(APIError { code: ERROR_CODE_UNSUPPORTED_API_VERSION, message: "bad version", required_major: 2u32, required_minor: 0u32 })
+        host_major: 1u32
+        host_minor: 7u32
+        host_patch: 3u32
+        supported_capabilities: ["core.v1", "ui.v1"]
+    }
+    let dec = decode_handshake_response(encode_handshake_response(orig).view_of())?
+    assert dec == orig
+
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listen_addr = std.sys.SocketAddr.localhost(0u16)
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let addr_str = "127.0.0.1:${port}"
+        scope {
+            let host_task = fork {
+                run_reject_handshake_host(listener)
+            }
+            let plugin = CrowdDJPlugin.with_default_config()
+            let res = plugin.run_plugin_tcp(addr_str, "tok")
+            match (res) {
+                .Ok(_) => assert false
+                .Err(msg) => assert msg.contains("bad version")
+            }
+            assert host_task.join() is .Ok(_)
+        }
+    }
+}
+
+test "loopback TCP mock host: TCRP, GetManifest, Init, RunAction, EmitTrigger, TTS ducking, Shutdown" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listen_addr = std.sys.SocketAddr.localhost(0u16)
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let addr_str = "127.0.0.1:${port}"
+        let token = "mock-host-secret-token"
+
+        // Spawn mock TownCrier host on loopback TCP
+        scope {
+            let host_task = fork {
+                run_mock_host(listener, token)
+            }
+
+            // Run plugin TCP client
+            let plugin = CrowdDJPlugin.with_default_config()
+            plugin.register_mock_track("synthwave", cdj_config.Track {
+                id: "sw-1", title: "Midnight Neon", artist: "Pulse", duration_ms: 215000
+            })
+            let res = plugin.run_plugin_tcp(addr_str, token)
+            assert res is .Ok(_)
+            assert plugin.shutdown_requested
+            // Verify TTS ducking took effect (0.8 * 0.25 = 0.2)
+            assert plugin.ducking.effective_volume() > 0.19f32 && plugin.ducking.effective_volume() < 0.21f32
+
+            let host_res = host_task.join()
+            assert host_res is .Ok(_)
+        }
+    }
+}
+
+test "BloodSimple envelope bridge dispatches manifest, action, and TTS event" {
+    let p = CrowdDJPlugin.with_default_config()
+    p.register_mock_track("lofi", cdj_config.Track { id: "lf-1", title: "Rainy Beats", artist: "Lofi", duration_ms: 180000 })
+
+    let m_reps = p.dispatch_simple_host_envelope(SimpleHostEnvelope { request_id: 1u64, kind: "get_manifest", payload: "{}" })
+    assert m_reps.len() == 1u64
+    assert m_reps[0].kind == "manifest"
+    assert m_reps[0].payload.contains("\"triggers_count\":16")
+    assert m_reps[0].payload.contains("\"bot_actions_count\":9")
+
+    let a_reps = p.dispatch_simple_host_envelope(SimpleHostEnvelope {
+        request_id: 2u64
+        kind: "run_action"
+        payload: "{\"action_id\":\"request_song\",\"query\":\"lofi\",\"user\":\"alice\"}"
+    })
+    assert a_reps.len() >= 2u64
+    assert a_reps[0].kind == "run_action_response"
+    assert a_reps[1].kind == "bot.emit_trigger"
+
+    let e_reps = p.dispatch_simple_host_envelope(SimpleHostEnvelope {
+        request_id: 3u64
+        kind: "on_event"
+        payload: "{\"event_type\":\"tts_lifecycle\",\"id\":\"u1\",\"finished\":false}"
+    })
+    assert e_reps[0].kind == "ack"
+    assert p.ducking.effective_volume() > 0.19f32 && p.ducking.effective_volume() < 0.21f32
+}
+
+test "live resolver mode flag defaults off and quick-add uses mock tracks offline" {
+    let p_off = CrowdDJPlugin.with_default_config()
+    assert !p_off.live_resolve
+    p_off.register_mock_track("synthwave", cdj_config.Track {
+        id: "qa-1", title: "Sunset Overdrive", artist: "Vector", duration_ms: 200000
+    })
+
+    // Offline quick-add submit resolves from mock_tracks and emits PR #13 request triggers
+    let (_, emits) = p_off.on_ui_event(UIEvent { node_id: "quick-add-input", kind: UI_EVENT_SUBMIT, string_value: "synthwave" })
+    assert p_off.quick_add_text.is_empty()
+    assert p_off.queue_mgr.snapshot().total_request_count == 1u64
+    let saw_req = false
+    let saw_added = false
+    for e in emits {
+        if e.payload is .EmitTrigger(et) {
+            if (et.trigger_id == TRIGGER_SONG_REQUEST) { saw_req = true }
+            if (et.trigger_id == TRIGGER_SONG_REQUESTED) { saw_added = true }
+        }
+    }
+    assert saw_req && saw_added
+
+    // enable_live_resolver / with_live_resolver flip live_resolve without hitting the network
+    let p_live = CrowdDJPlugin.with_live_resolver(cdj_config.default_config())
+    assert p_live.live_resolve
+    p_off.enable_live_resolver()
+    assert p_off.live_resolve
+}
+
+test "manual stop requeues current request without history while non-manual stop records history" {
+    let p = CrowdDJPlugin.with_default_config()
+    let a = cdj_config.Track { id: "req-a", title: "Track A", artist: "Art A", duration_ms: 180000, requester: "alice" }
+    let b = cdj_config.Track { id: "req-b", title: "Track B", artist: "Art B", duration_ms: 200000, requester: "bob" }
+    let _ = p.queue_mgr.add_streamer_request(a)
+    let _ = p.queue_mgr.add_streamer_request(b)
+
+    // Start playing A (B remains at index 0)
+    let _ = p.run_action(RunActionRequest { action_id: "play_pause", args: action_args_new() })
+    assert p.is_playing()
+    let .Some(cur1) = p.queue_mgr.current_track() else { assert false; return }
+    assert cur1.id == "req-a"
+    assert p.queue_mgr.snapshot().request_queue.len() == 1u64
+
+    // Manual stop requeues A ahead of B without pushing to history
+    let (_, stop_emits) = p.run_action(RunActionRequest { action_id: "stop", args: action_args_new() })
+    assert !p.is_playing()
+    assert p.queue_mgr.current_track() is .None
+    let snap_after = p.queue_mgr.snapshot()
+    assert snap_after.history.is_empty()
+    assert snap_after.request_queue.len() == 2u64
+    assert snap_after.request_queue[0].id == "req-a"
+    assert snap_after.request_queue[1].id == "req-b"
+
+    let saw_stopped = false
+    for e in stop_emits {
+        if e.payload is .EmitTrigger(et) {
+            if (et.trigger_id == TRIGGER_PLAYBACK_STOPPED) {
+                assert action_args_get_str(et.args, "reason", "") == "manual"
+                assert action_args_get_str(et.args, "trackId", "") == "req-a"
+                saw_stopped = true
+            }
+        }
+    }
+    assert saw_stopped
+
+    // Play again resumes A with B still queued
+    let _ = p.run_action(RunActionRequest { action_id: "play_pause", args: action_args_new() })
+    let .Some(cur2) = p.queue_mgr.current_track() else { assert false; return }
+    assert cur2.id == "req-a"
+    assert p.queue_mgr.snapshot().request_queue.len() == 1u64
+    assert p.queue_mgr.snapshot().request_queue[0].id == "req-b"
+
+    // Non-manual stop records A in history and does not requeue it
+    let _ = stop_playback(mut p, "error")
+    let snap_err = p.queue_mgr.snapshot()
+    assert snap_err.history.len() == 1u64 && snap_err.history[0].id == "req-a"
+    assert snap_err.request_queue.len() == 1u64 && snap_err.request_queue[0].id == "req-b"
+
+    // Cued-paused manual stop discards without requeuing or pushing to history
+    let _ = p.run_action(RunActionRequest { action_id: "play_pause", args: action_args_new() })
+    let _ = p.run_action(RunActionRequest { action_id: "play_pause", args: action_args_new() }) // pause -> cued_paused = true
+    assert p.is_paused()
+    let _ = p.run_action(RunActionRequest { action_id: "stop", args: action_args_new() })
+    let snap_cued = p.queue_mgr.snapshot()
+    assert snap_cued.current_track is .None
+    assert snap_cued.request_queue.is_empty()
+    assert snap_cued.history.len() == 1u64 && snap_cued.history[0].id == "req-a"
+}
+
+priv fn run_delayed_sender(addr: std.sys.SocketAddr) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let cli = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 })) catch {
+        std.sys.IoError { .. } => return .Err("connect failed")
+    }
+    defer { std.sys.Net.close_quiet(move cli) }
+    // Stay silent longer than receiver's 40ms timeout, then send a complete frame.
+    std.sys.Clock.sleep(std.time.millis(120))
+    let payload: Vec<u8> = [0x12u8, 0x00u8, 0x08u8, 0x2Au8]
+    write_frame_fd(cli, payload.view_of()) catch {
+        err => return .Err("write failed: ${err}")
+    }
+    .Ok(())
+}
+
+priv fn run_timeout_receiver(listener: std.os.Fd) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock } {
+    let conn = std.sys.Net.accept(listener) catch {
+        std.sys.IoError { .. } => return .Err("accept failed")
+    }
+    defer { std.sys.Net.close_quiet(move conn) }
+    std.sys.Net.set_nonblocking(conn, true) catch {
+        std.sys.IoError { .. } => return .Err("set_nonblocking failed")
+    }
+    let idle = read_frame_fd_timeout(conn, 40) catch {
+        err => return .Err("idle read failed: ${err}")
+    }
+    if (!(idle is .None)) {
+        return .Err("expected timeout None")
+    }
+    let got: Option<Vec<u8>> = .None
+    for _ in 0..20 {
+        let r = read_frame_fd_timeout(conn, 30) catch {
+            err => return .Err("frame read failed: ${err}")
+        }
+        if r is .Some(frame) {
+            got = .Some(frame)
+            break
+        }
+    }
+    match (got) {
+        .Some(frame) => .Ok(frame)
+        .None => .Err("did not receive subsequent frame")
+    }
+}
+
+test "read_frame_fd_timeout returns None on idle socket without corrupting subsequent frame" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listen_addr = std.sys.SocketAddr.localhost(0u16)
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+
+        let test_res: Result<Vec<u8>, str> = scope {
+            let sender = fork {
+                run_delayed_sender(addr)
+            }
+            let inner = run_timeout_receiver(listener)
+            let sres = sender.join()
+            assert sres is .Ok(_)
+            inner
+        }
+        let .Ok(frame) = test_res else {
+            assert false
+            fail TcrpError.Truncated
+        }
+        assert frame == [0x12u8, 0x00u8, 0x08u8, 0x2Au8]
+    }
+}
+
+test "sync_ducking_atomics steps ramp smoothly and enforces instant mute silence" {
+    let d = DuckingController.new(0.8f32)
+    let ramp = PluginDuckingRamp.new(d.effective_volume())
+    let vol_bits = std.sync.Atomic.new(0u32)
+    let muted_flag = std.sync.Atomic.new(false)
+
+    let g0 = sync_ducking_atomics(d, mut ramp, vol_bits, muted_flag)
+    assert g0 > 0.79f32 && g0 < 0.81f32
+    assert !muted_flag.load(.Acquire)
+
+    // Trigger TTS duck down (6 steps from 0.8 -> 0.2)
+    let (changed, target, steps) = d.on_tts_lifecycle("utt-1", false)
+    assert changed && steps.len() == DUCK_DOWN_STEPS && target > 0.19f32 && target < 0.21f32
+
+    let first_step = sync_ducking_atomics(d, mut ramp, vol_bits, muted_flag)
+    assert first_step < 0.79f32 && first_step > 0.21f32
+    let first_atom = std.f32.from_bits(vol_bits.load(.Acquire))
+    assert first_atom > first_step - 0.001f32 && first_atom < first_step + 0.001f32
+
+    let last_step: f32 = first_step
+    for _ in 0..DUCK_DOWN_STEPS {
+        last_step = sync_ducking_atomics(d, mut ramp, vol_bits, muted_flag)
+    }
+    assert last_step > 0.19f32 && last_step < 0.21f32
+
+    // Instant mute forces exact 0.0f32 immediately
+    let _ = d.set_user_volume(0.0f32)
+    let gm = sync_ducking_atomics(d, mut ramp, vol_bits, muted_flag)
+    assert gm == 0.0f32
+    assert muted_flag.load(.Acquire)
+    assert std.f32.from_bits(vol_bits.load(.Acquire)) == 0.0f32
+}

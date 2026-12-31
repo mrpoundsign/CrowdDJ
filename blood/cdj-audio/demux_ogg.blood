@@ -1,0 +1,172 @@
+namespace cdj_audio
+
+// Pure-Blood RFC 3533 / RFC 7845 Ogg Opus page parser and packet extractor.
+// Skips OpusHead & OpusTags headers and reassembles multi-segment / multi-page laced packets.
+
+@derive(Eq, Show)
+pub struct OggError {
+    pub message: str
+}
+
+pub struct OggOpusStream {
+    pub channels: i32
+    pub pre_skip: i32
+    pub input_sample_rate: u32
+    pub serial: u32
+    pub packets: Vec<Vec<u8>>
+}
+
+fn ogg_u16_le(buf: [u8], off: u64) -> u16 {
+    if (off + 2 > buf.len()) { return 0u16 }
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+fn ogg_u32_le(buf: [u8], off: u64) -> u32 {
+    if (off + 4 > buf.len()) { return 0u32 }
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+fn ogg_starts_with(buf: [u8], magic: str) -> bool {
+    if (buf.len() < magic.len()) { return false }
+    for i in 0..magic.len() {
+        if (buf[i] != magic.byte(i)) { return false }
+    }
+    true
+}
+
+// Parses an Ogg container byte slice, skipping OpusHead/OpusTags header packets
+// and returning extracted raw Opus audio packets.
+pub fn demux_ogg_opus(data: [u8]) -> OggOpusStream fails { OggError } {
+    if (data.len() < 27 || !ogg_starts_with(data, "OggS")) {
+        fail OggError { message: "invalid OggS header" }
+    }
+
+    let channels: i32 = 2
+    let pre_skip: i32 = 0
+    let input_sr: u32 = 48000u32
+    let serial: u32 = 0u32
+    let packets: Vec<Vec<u8>> = []
+    let pending: Vec<u8> = []
+    let pos: u64 = 0
+
+    while (pos + 27 <= data.len()) {
+        if (!ogg_starts_with(data[pos..data.len()], "OggS")) {
+            break
+        }
+        let header_type = data[pos + 5]
+        let is_continued = (header_type & 0x01u8) != 0u8
+        if (serial == 0u32) {
+            serial = ogg_u32_le(data, pos + 14)
+        }
+        let page_segments = data[pos + 26].to_u64()
+        let seg_table_start = pos + 27
+        let body_start = seg_table_start + page_segments
+        if (body_start > data.len()) {
+            break
+        }
+
+        if (!is_continued && pending.len() > 0) {
+            pending.clear()
+        }
+
+        let body_off = body_start
+        for i in 0..page_segments {
+            let seg_len = data[seg_table_start + i].to_u64()
+            if (body_off + seg_len > data.len()) {
+                fail OggError { message: "truncated ogg page body" }
+            }
+            for j in 0..seg_len {
+                pending.push(data[body_off + j])
+            }
+            body_off += seg_len
+
+            // A segment length < 255 terminates the current packet.
+            if (seg_len < 255) {
+                if (pending.len() > 0) {
+                    let pv = pending.view_of()
+                    if (ogg_starts_with(pv, "OpusHead") && pv.len() >= 19) {
+                        let ch = pv[9].to_i32()
+                        if (ch == 1 || ch == 2) { channels = ch }
+                        pre_skip = ogg_u16_le(pv, 10).to_i32()
+                        input_sr = ogg_u32_le(pv, 12)
+                    } else if (ogg_starts_with(pv, "OpusTags")) {
+                        // Skip metadata header packet
+                    } else {
+                        let pkt: Vec<u8> = Vec.with_capacity(pv.len())
+                        for b in pv { pkt.push(b) }
+                        packets.push(pkt)
+                    }
+                    pending.clear()
+                }
+            }
+        }
+        pos = body_off
+    }
+
+    OggOpusStream {
+        channels: channels
+        pre_skip: pre_skip
+        input_sample_rate: input_sr
+        serial: serial
+        packets: packets
+    }
+}
+
+fn push_ogg_page(mut out: std.bytes.Bytes, header_type: u8, serial: u32, seq: u32, segs: [u8], body: [u8]) {
+    out.push_str("OggS")
+    out.push_byte(0u8) // version
+    out.push_byte(header_type)
+    out.push_u64_le(0u64) // granule pos
+    out.push_u32_le(serial)
+    out.push_u32_le(seq)
+    out.push_u32_le(0u32) // CRC placeholder (not validated during demux)
+    out.push_byte(segs.len().to_u8())
+    out.push_bytes(segs)
+    out.push_bytes(body)
+}
+
+test "ogg opus demux skips headers and reassembles multi-segment lacing" {
+    let file = std.bytes.Bytes.new()
+
+    // Page 0: OpusHead (19 bytes)
+    let head = std.bytes.Bytes.new()
+    head.push_str("OpusHead")
+    head.push_byte(1u8)
+    head.push_byte(2u8)
+    head.push_u16_le(384u16)
+    head.push_u32_le(44100u32)
+    head.push_u16_le(0u16)
+    head.push_byte(0u8)
+    push_ogg_page(mut file, 0x02u8, 42u32, 0u32, [19u8], head.view_of())
+
+    // Page 1: OpusTags (16 bytes)
+    let tags = std.bytes.Bytes.new()
+    tags.push_str("OpusTags")
+    tags.push_u32_le(0u32)
+    tags.push_u32_le(0u32)
+    push_ogg_page(mut file, 0x00u8, 42u32, 1u32, [16u8], tags.view_of())
+
+    // Page 2: One packet spanning 255 + 10 = 265 bytes (continued across Page 3!)
+    let p2_body: Vec<u8> = Vec.filled(255, 0x5Au8)
+    push_ogg_page(mut file, 0x00u8, 42u32, 2u32, [255u8], p2_body.view_of())
+
+    // Page 3: Continuation (10 bytes of 0x5A) + second short packet [0xDE, 0xAD, 0xBE, 0xEF]
+    let p3_body = std.bytes.Bytes.new()
+    for _ in 0..10 { p3_body.push_byte(0x5Au8) }
+    p3_body.push_bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    push_ogg_page(mut file, 0x05u8, 42u32, 3u32, [10u8, 4u8], p3_body.view_of())
+
+    let stream = demux_ogg_opus(file.view_of())?
+    assert stream.serial == 42u32
+    assert stream.channels == 2
+    assert stream.pre_skip == 384
+    assert stream.input_sample_rate == 44100u32
+    assert stream.packets.len() == 2
+    assert stream.packets[0].len() == 265
+    assert stream.packets[0][0] == 0x5Au8 && stream.packets[0][264] == 0x5Au8
+    assert stream.packets[1].len() == 4
+    assert stream.packets[1][0] == 0xDEu8 && stream.packets[1][3] == 0xEFu8
+}

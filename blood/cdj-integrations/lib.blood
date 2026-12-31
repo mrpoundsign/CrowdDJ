@@ -1,0 +1,7 @@
+namespace cdj_integrations
+
+// Elgato Stream Deck plugin installer/version checker and TownCrier native .link.json registration.
+
+pub fn version() -> str {
+    cdj_config.version()
+}

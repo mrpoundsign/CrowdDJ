@@ -1,0 +1,104 @@
+namespace cdj_media
+
+// Track content filter and duration/view/tag evaluation.
+// Direct port of internal/media/filter.go.
+
+@derive(std.Eq, Show)
+pub struct FilterResult {
+    pub allowed: bool
+    pub reason: str
+}
+
+// Reports whether a YouTube video category corresponds to Music.
+pub fn is_music_category(category: str) -> bool {
+    let cat_lower = std.text.ascii_lower_str(category.trim())
+    cat_lower == "music" || cat_lower.contains("music")
+}
+
+// Evaluates whether track meets all configured content filters and limits.
+pub fn evaluate_track(track: cdj_config.Track, cfg: cdj_config.Config) -> FilterResult {
+    // 1. Check user ban
+    if (cdj_config.is_user_banned(cfg, track.requester)) {
+        return FilterResult {
+            allowed: false,
+            reason: "user @${track.requester} is banned from requesting songs",
+        }
+    }
+
+    // 2. Check video blacklist
+    if (cdj_config.is_video_blacklisted(cfg, track.id, track.webpage_url)) {
+        return FilterResult {
+            allowed: false,
+            reason: "this video is blacklisted",
+        }
+    }
+
+    // 3. Check max free duration (exempt if paid or requester meets exempt role)
+    let role_exempt = if (!track.requester_role.is_empty()) {
+        let roles: Vec<str> = [track.requester_role.clone()]
+        cdj_config.meets_user_level(roles.view_of(), cfg.exempt_user_level)
+    } else {
+        false
+    }
+    let is_exempt = track.paid || role_exempt
+    if (!is_exempt) {
+        let max_dur = cdj_config.max_free_duration_ms(cfg)
+        if (max_dur > 0 && track.duration_ms > max_dur) {
+            let dur_s = track.duration_string()
+            let max_s = cdj_config.format_time_ms(max_dur)
+            return FilterResult {
+                allowed: false,
+                reason: "song duration ($dur_s) exceeds maximum allowed duration ($max_s)",
+            }
+        }
+    }
+
+    // 4. Check "Limit to music"
+    if (cfg.limit_to_music) {
+        if (!track.category.trim().is_empty() && !is_music_category(track.category)) {
+            return FilterResult {
+                allowed: false,
+                reason: "video category \"${track.category}\" is not in YouTube's Music category",
+            }
+        }
+    }
+
+    // 5. Auto Filter views thresholds
+    let af = std.text.ascii_lower_str(cfg.auto_filter.trim())
+    if (af == cdj_config.AUTO_FILTER_LOW) {
+        if (track.view_count > 0 && track.view_count < 5000) {
+            return FilterResult {
+                allowed: false,
+                reason: "video views (${track.view_count}) below minimum threshold (5,000)",
+            }
+        }
+    } else if (af == cdj_config.AUTO_FILTER_MEDIUM) {
+        if (track.view_count > 0 && track.view_count < 25000) {
+            return FilterResult {
+                allowed: false,
+                reason: "video views (${track.view_count}) below medium threshold (25,000)",
+            }
+        }
+    } else if (af == cdj_config.AUTO_FILTER_HIGH) {
+        if (track.view_count > 0 && track.view_count < 100000) {
+            return FilterResult {
+                allowed: false,
+                reason: "video views (${track.view_count}) below high threshold (100,000)",
+            }
+        }
+    }
+
+    // 6. Check banned tags
+    let (has_banned, tag) = cdj_config.has_banned_tag(cfg, track.tags.view_of())
+    if (has_banned) {
+        return FilterResult {
+            allowed: false,
+            reason: "video contains banned tag \"$tag\"",
+        }
+    }
+
+    FilterResult {
+        allowed: true,
+        reason: "passed",
+    }
+}

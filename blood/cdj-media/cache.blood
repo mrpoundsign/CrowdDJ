@@ -1,0 +1,241 @@
+namespace cdj_media
+
+// Backup playlist JSON cache helpers (matching internal/media/cache.go)
+// plus an in-memory TTL + capacity-bounded metadata and stream-URL cache.
+
+pub fn backup_playlist_cache_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = cdj_config.config_dir()?
+    std.path.join(dir, "backup_playlist.json")
+}
+
+pub fn save_backup_playlist_cache_to(path: str, tracks: [cdj_config.Track]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound => .None }
+    if (parent_opt is .Some(p)) {
+        if (!p.is_empty()) {
+            std.sys.Fs.make_dir_all(p)?
+        }
+    }
+    let copied: Vec<cdj_config.Track> = Vec.with_capacity(tracks.len())
+    for t in tracks {
+        copied.push(cdj_config.clone_track(t))
+    }
+    let raw = std.json.encode(copied)
+    let pretty = std.json.format_pretty(raw) ?? raw
+    let bytes = std.bytes.of_str(pretty)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+pub fn load_backup_playlist_cache_from(path: str) -> Vec<cdj_config.Track> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if (!std.sys.Fs.exists(path)?) {
+        return []
+    }
+    let raw = std.sys.Fs.read_text(path)?
+    if (raw.trim().is_empty()) {
+        return []
+    }
+    std.json.decode<Vec<cdj_config.Track>>(raw)?
+}
+
+pub fn remove_track_from_backup_cache_at(path: str, track_id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let tracks = load_backup_playlist_cache_from(path)?
+    if (tracks.len() == 0u64) {
+        return false
+    }
+    let filtered: Vec<cdj_config.Track> = []
+    for t in tracks {
+        if (t.id == track_id || (!track_id.is_empty() && t.webpage_url == track_id)) {
+            continue
+        }
+        filtered.push(cdj_config.clone_track(t))
+    }
+    if (filtered.len() != tracks.len()) {
+        save_backup_playlist_cache_to(path, filtered.view_of())?
+        return true
+    }
+    false
+}
+
+// Generic TTL + capacity-bounded entry for metadata/stream caches.
+pub struct TrackCacheEntry {
+    pub key: str
+    pub track: cdj_config.Track
+    pub expires_at_ms: i64
+}
+
+pub struct StreamUrlCacheEntry {
+    pub key: str
+    pub url: str
+    pub user_agent: str
+    pub expires_at_ms: i64
+}
+
+// In-memory cache for resolved Track metadata and stream URLs with TTL and capacity cap.
+pub struct MediaCache {
+    priv max_entries: u64
+    priv ttl_ms: i64
+    priv tracks: Vec<TrackCacheEntry>
+    priv stream_urls: Vec<StreamUrlCacheEntry>
+}
+
+pub fn MediaCache.new(max_entries: u64, ttl_ms: i64) -> MediaCache {
+    let cap = if (max_entries == 0u64) { 1u64 } else { max_entries }
+    let ttl = if (ttl_ms < 0) { 0 } else { ttl_ms }
+    MediaCache {
+        max_entries: cap,
+        ttl_ms: ttl,
+        tracks: [],
+        stream_urls: [],
+    }
+}
+
+pub fn MediaCache.default() -> MediaCache {
+    // 256 entries, 30-minute default TTL for track metadata / stream URLs.
+    MediaCache.new(256u64, 1800000)
+}
+
+fn clone_track_entry(e: TrackCacheEntry) -> TrackCacheEntry {
+    TrackCacheEntry {
+        key: e.key.clone(),
+        track: cdj_config.clone_track(e.track),
+        expires_at_ms: e.expires_at_ms,
+    }
+}
+
+fn clone_url_entry(e: StreamUrlCacheEntry) -> StreamUrlCacheEntry {
+    StreamUrlCacheEntry {
+        key: e.key.clone(),
+        url: e.url.clone(),
+        user_agent: e.user_agent.clone(),
+        expires_at_ms: e.expires_at_ms,
+    }
+}
+
+pub fn MediaCache.evict_expired(mut c: MediaCache, now_ms: i64) {
+    let keep_t: Vec<TrackCacheEntry> = []
+    for e in c.tracks {
+        if (e.expires_at_ms > now_ms) {
+            keep_t.push(clone_track_entry(e))
+        }
+    }
+    c.tracks = keep_t
+
+    let keep_u: Vec<StreamUrlCacheEntry> = []
+    for e in c.stream_urls {
+        if (e.expires_at_ms > now_ms) {
+            keep_u.push(clone_url_entry(e))
+        }
+    }
+    c.stream_urls = keep_u
+}
+
+pub fn MediaCache.put_track(mut c: MediaCache, key: str, track: cdj_config.Track, now_ms: i64) {
+    let k = key.trim()
+    if (k.is_empty() || c.ttl_ms <= 0) {
+        return
+    }
+    c.evict_expired(now_ms)
+    let kept: Vec<TrackCacheEntry> = []
+    for e in c.tracks {
+        if (e.key != k) {
+            kept.push(clone_track_entry(e))
+        }
+    }
+    while (kept.len() >= c.max_entries) {
+        // Evict oldest (index 0)
+        let next: Vec<TrackCacheEntry> = Vec.with_capacity(kept.len() - 1u64)
+        for i in 1..kept.len() {
+            next.push(clone_track_entry(kept[i]))
+        }
+        kept = next
+    }
+    kept.push(TrackCacheEntry {
+        key: k,
+        track: cdj_config.clone_track(track),
+        expires_at_ms: now_ms + c.ttl_ms,
+    })
+    c.tracks = kept
+}
+
+pub fn MediaCache.get_track(mut c: MediaCache, key: str, now_ms: i64) -> Option<cdj_config.Track> {
+    let k = key.trim()
+    if (k.is_empty()) {
+        return .None
+    }
+    c.evict_expired(now_ms)
+    for e in c.tracks {
+        if (e.key == k && e.expires_at_ms > now_ms) {
+            return .Some(cdj_config.clone_track(e.track))
+        }
+    }
+    .None
+}
+
+pub fn MediaCache.put_stream_url(mut c: MediaCache, key: str, url: str, user_agent: str, now_ms: i64, custom_ttl_ms: i64) {
+    let k = key.trim()
+    let ttl = if (custom_ttl_ms > 0) { custom_ttl_ms } else { c.ttl_ms }
+    if (k.is_empty() || url.trim().is_empty() || ttl <= 0) {
+        return
+    }
+    c.evict_expired(now_ms)
+    let kept: Vec<StreamUrlCacheEntry> = []
+    for e in c.stream_urls {
+        if (e.key != k) {
+            kept.push(clone_url_entry(e))
+        }
+    }
+    while (kept.len() >= c.max_entries) {
+        let next: Vec<StreamUrlCacheEntry> = Vec.with_capacity(kept.len() - 1u64)
+        for i in 1..kept.len() {
+            next.push(clone_url_entry(kept[i]))
+        }
+        kept = next
+    }
+    kept.push(StreamUrlCacheEntry {
+        key: k,
+        url: url.clone(),
+        user_agent: user_agent.clone(),
+        expires_at_ms: now_ms + ttl,
+    })
+    c.stream_urls = kept
+}
+
+pub fn MediaCache.get_stream_url(mut c: MediaCache, key: str, now_ms: i64) -> Option<(str, str)> {
+    let k = key.trim()
+    if (k.is_empty()) {
+        return .None
+    }
+    c.evict_expired(now_ms)
+    for e in c.stream_urls {
+        if (e.key == k && e.expires_at_ms > now_ms) {
+            return .Some((e.url.clone(), e.user_agent.clone()))
+        }
+    }
+    .None
+}
+
+pub fn MediaCache.remove(mut c: MediaCache, key: str) {
+    let k = key.trim()
+    let kt: Vec<TrackCacheEntry> = []
+    for e in c.tracks {
+        if (e.key != k) { kt.push(clone_track_entry(e)) }
+    }
+    c.tracks = kt
+    let ku: Vec<StreamUrlCacheEntry> = []
+    for e in c.stream_urls {
+        if (e.key != k) { ku.push(clone_url_entry(e)) }
+    }
+    c.stream_urls = ku
+}
+
+pub fn MediaCache.clear(mut c: MediaCache) {
+    c.tracks = []
+    c.stream_urls = []
+}
+
+pub fn MediaCache.track_len(c: MediaCache) -> u64 {
+    c.tracks.len()
+}
+
+pub fn MediaCache.stream_url_len(c: MediaCache) -> u64 {
+    c.stream_urls.len()
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "cdj_platform"
+    version: "0.5.0"
+    deps: [
+        Dep { name: "cdj-config", source: .Path { path: "../cdj-config" } }
+        Dep { name: "cdj-secrets", source: .Path { path: "../cdj-secrets" }, allow_ffi: true }
+        Dep { name: "cdj-tls", source: .Path { path: "../cdj-tls" }, allow_ffi: true }
+        Dep { name: "cdj-queue", source: .Path { path: "../cdj-queue" } }
+        Dep { name: "cdj-media", source: .Path { path: "../cdj-media" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

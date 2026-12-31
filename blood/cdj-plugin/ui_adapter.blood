@@ -1,0 +1,472 @@
+namespace cdj_plugin
+
+// Declarative TownCrier plugin UI snapshot & event adapter.
+// Mirrors internal/plugin/ui_adapter.go (`tab-player`, `tab-settings`, `tab-overlay`).
+
+pub struct UnplayableEntry {
+    pub id: str = ""
+    pub title: str = ""
+    pub reason: str = ""
+}
+
+pub fn build_discovered_by_map(backup: [cdj_config.Track]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for t in backup {
+        if (!t.id.is_empty() && !t.discovered_by.is_empty()) {
+            let d = strip_leading_at(t.discovered_by)
+            if (!d.is_empty()) {
+                m.insert(t.id.clone(), d)
+            }
+        }
+    }
+    m
+}
+
+pub fn resolve_discovered_by(track: cdj_config.Track, discovered_map: Map<str, str>) -> str {
+    let d = strip_leading_at(track.discovered_by)
+    if (!d.is_empty()) {
+        return d
+    }
+    if (!track.id.is_empty()) {
+        return discovered_map.lookup(track.id) ?? ""
+    }
+    ""
+}
+
+pub fn filter_backup_tracks(backup: [cdj_config.Track], start_idx: u64, query: str) -> Vec<cdj_config.Track> {
+    let total = backup.len()
+    if (total == 0u64) {
+        return []
+    }
+    let idx = if (start_idx >= total) { 0u64 } else { start_idx }
+    let terms: Vec<str> = []
+    let qlow = std.text.ascii_lower_str(query.trim())
+    if (!qlow.is_empty()) {
+        for raw in qlow.split(" ") {
+            let t = strip_leading_at(raw.trim())
+            if (!t.is_empty()) {
+                terms.push(t)
+            }
+        }
+    }
+    let out: Vec<cdj_config.Track> = []
+    for i in 0..total {
+        let tr = backup[(idx + i) % total]
+        if (terms.is_empty()) {
+            out.push(cdj_config.clone_track(tr))
+            continue
+        }
+        let disc = strip_leading_at(tr.discovered_by)
+        let hay = std.text.ascii_lower_str("${tr.title} ${tr.artist} ${disc}")
+        let ok = for term in terms {
+            if (!hay.contains(term)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if (ok) {
+            out.push(cdj_config.clone_track(tr))
+        }
+    }
+    out
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if (a < b) { a } else { b }
+}
+
+priv fn track_thumb_node(prefix: str, t: cdj_config.Track, w: f32, h: f32) -> UINode {
+    if (!t.thumbnail_url.is_empty()) {
+        ui_image_url("${prefix}-th-${t.id}", t.thumbnail_url, w, h)
+    } else {
+        ui_image_icon("${prefix}-th-${t.id}", "music", h, h)
+    }
+}
+
+pub fn build_backup_results_node(snap: cdj_queue.QueueSnapshot, backup_filter: str, show_more: bool) -> UINode {
+    let filtered = filter_backup_tracks(snap.backup_queue.view_of(), snap.backup_index, backup_filter)
+    let trimmed = backup_filter.trim()
+    let limit: u64 = if (show_more || !trimmed.is_empty()) { 50u64 } else { 15u64 }
+    let rows: Vec<VirtualListRow> = []
+    let cap = if (filtered.len() < limit) { filtered.len() } else { limit }
+    for i in 0..cap {
+        let t = filtered[i]
+        let sub = t.artist.trim()
+        if (sub.is_empty()) { sub = t.requester.trim() }
+        let disc = strip_leading_at(t.discovered_by)
+        if (!disc.is_empty()) {
+            sub = if (!sub.is_empty()) { "${sub} • Discovered by @${disc}" } else { "Discovered by @${disc}" }
+        }
+        let act_row = ui_hbox("bk-act-${t.id}", [
+            ui_button("act:bkp-play:${t.id}", "", "play", BTN_IMP_MEDIUM, "Play Now", false)
+            ui_button("act:bkp-up:${t.id}", "", "add", BTN_IMP_MEDIUM, "Add to Up Next", false)
+            ui_button("act:bkp-del:${t.id}", "", "delete", BTN_IMP_MEDIUM, "Remove from Backup", false)
+        ])
+        let info = ui_vbox("bk-info-${t.id}", [
+            ui_text_styled("bk-t-${t.id}", t.title, TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: true })
+            ui_text_styled("bk-s-${t.id}", sub, TextStyle { bold: false, italic: false, monospace: false, tone: TONE_MUTED, truncate: true })
+        ])
+        rows.push(VirtualListRow {
+            key: "bk-${t.id}"
+            content: ui_border("bk-row-${t.id}", .None, .None, .Some(track_thumb_node("bk", t, 44.0f32, 33.0f32)), .Some(act_row), .Some(info))
+        })
+    }
+    let children: Vec<UINode> = []
+    if (!trimmed.is_empty() && !filtered.is_empty()) {
+        children.push(ui_text_styled("bkp-match-count", "Found ${filtered.len()} matching song(s)", TextStyle { bold: false, italic: true, monospace: false, tone: TONE_MUTED, truncate: false }))
+    }
+    if (rows.is_empty()) {
+        children.push(ui_text_styled("bkp-no-match", "No backup tracks match \"${backup_filter}\".", TextStyle { bold: false, italic: true, monospace: false, tone: TONE_MUTED, truncate: false }))
+    } else {
+        let h = min_f32((rows.len() * 84u64).to_f32(), 340.0f32)
+        children.push(ui_virtual_list("backup-list", rows.view_of(), h))
+    }
+    if (filtered.len() > 15u64) {
+        let lbl = if (show_more) { "Show Less" } else { "Show More" }
+        children.push(ui_button("backup-toggle-more", lbl, "", BTN_IMP_MEDIUM, "", false))
+    }
+    ui_vbox("backup-results", children.view_of())
+}
+
+priv fn build_queue_section(p: CrowdDJPlugin, snap: cdj_queue.QueueSnapshot) -> Vec<UINode> {
+    let out: Vec<UINode> = []
+    let discovered_map = build_discovered_by_map(snap.backup_queue.view_of())
+
+    // Pending approval section
+    if (p.cfg.approve_requests_first && !snap.approval_queue.is_empty()) {
+        let rows: Vec<VirtualListRow> = []
+        for t in snap.approval_queue {
+            let req = strip_leading_at(t.requester)
+            let sub = "${t.artist} • ${t.duration_string()} • Requested by @${req}"
+            let disc = resolve_discovered_by(t, discovered_map)
+            if (!disc.is_empty()) { sub.push(" • Discovered by @${disc}") }
+            let acts = ui_hbox("ap-act-${t.id}", [
+                ui_button("act:appr-ok:${t.id}", "Approve", "check", BTN_IMP_HIGH, "", false)
+                ui_button("act:appr-no:${t.id}", "Reject", "cancel", BTN_IMP_MEDIUM, "", false)
+            ])
+            let info = ui_vbox("ap-info-${t.id}", [
+                ui_text_styled("ap-t-${t.id}", t.title, TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: true })
+                ui_text_styled("ap-s-${t.id}", sub, TextStyle { bold: false, italic: false, monospace: false, tone: TONE_MUTED, truncate: true })
+            ])
+            rows.push(VirtualListRow {
+                key: "ap-${t.id}"
+                content: ui_border("ap-row-${t.id}", .None, .None, .Some(track_thumb_node("ap", t, 44.0f32, 33.0f32)), .Some(acts), .Some(info))
+            })
+        }
+        out.push(ui_text_styled("appr-hdr", "PENDING APPROVAL (${snap.approval_queue.len()})", TextStyle { bold: true, italic: false, monospace: false, tone: TONE_WARNING, truncate: false }))
+        out.push(ui_virtual_list("appr-list", rows.view_of(), min_f32((rows.len() * 84u64).to_f32(), 252.0f32)))
+        out.push(ui_separator("appr-sep"))
+    }
+
+    // Up Next section
+    out.push(ui_border(
+        "upnext-hdr",
+        .None,
+        .None,
+        .Some(ui_text_styled("upnext-lbl", "UP NEXT (${snap.request_queue.len()})", TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: false })),
+        .Some(ui_button("clear-queue-btn", "Clear Queue", "clear", BTN_IMP_MEDIUM, "", false)),
+        .None,
+    ))
+    if (snap.request_queue.is_empty()) {
+        out.push(ui_empty_state("upnext-empty", "Request queue is empty", "Viewers can use !sr <song> in chat, or add media above.", "music"))
+    } else {
+        let rows: Vec<VirtualListRow> = []
+        for i in 0..snap.request_queue.len() {
+            let t = snap.request_queue[i]
+            let req = strip_leading_at(t.requester)
+            let sub = "${t.artist} • ${t.duration_string()} • Requested by @${req}"
+            let disc = resolve_discovered_by(t, discovered_map)
+            if (!disc.is_empty()) { sub.push(" • Discovered by @${disc}") }
+            let left = ui_hbox("rq-l-${t.id}", [
+                ui_text_styled("rq-idx-${t.id}", "#${i + 1u64}", TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: false })
+                track_thumb_node("rq", t, 44.0f32, 33.0f32)
+            ])
+            let acts = ui_hbox("rq-act-${t.id}", [
+                ui_button("act:req-play:${t.id}", "", "play", BTN_IMP_MEDIUM, "Play Now", false)
+                ui_button("act:req-bump:${t.id}", "", "up", BTN_IMP_MEDIUM, "Bump to Top", false)
+                ui_button("act:req-save:${t.id}", "", "save", BTN_IMP_MEDIUM, "Save to Backup", false)
+                ui_button("act:req-del:${t.id}", "", "delete", BTN_IMP_MEDIUM, "Remove", false)
+            ])
+            let info = ui_vbox("rq-info-${t.id}", [
+                ui_text_styled("rq-t-${t.id}", t.title, TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: true })
+                ui_text_styled("rq-s-${t.id}", sub, TextStyle { bold: false, italic: false, monospace: false, tone: TONE_MUTED, truncate: true })
+            ])
+            rows.push(VirtualListRow {
+                key: "rq-${t.id}"
+                content: ui_border("rq-row-${t.id}", .None, .None, .Some(left), .Some(acts), .Some(info))
+            })
+        }
+        out.push(ui_virtual_list("upnext-list", rows.view_of(), min_f32((rows.len() * 84u64).to_f32(), 252.0f32)))
+    }
+
+    // Backup playlist section
+    out.push(ui_separator("bkp-sep"))
+    out.push(ui_text_styled("bkp-lbl", "BACKUP PLAYLIST (${snap.backup_queue.len()})", TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: false }))
+    if (snap.backup_queue.is_empty()) {
+        out.push(ui_text_styled("bkp-empty", "No backup songs yet. Import a YouTube playlist in Settings.", TextStyle { bold: false, italic: true, monospace: false, tone: TONE_MUTED, truncate: false }))
+        return out
+    }
+    out.push(ui_border(
+        "bkp-search-row",
+        .None,
+        .None,
+        .None,
+        .Some(ui_button("backup-clear", "Clear", "close", BTN_IMP_MEDIUM, "", false)),
+        .Some(ui_text_input("backup-search", "Filter backup playlist by title, artist, or discoverer...", p.backup_filter, 150u32)),
+    ))
+    out.push(build_backup_results_node(snap, p.backup_filter, p.show_more_backup))
+    out
+}
+
+priv fn build_history_section(snap: cdj_queue.QueueSnapshot) -> UINode {
+    if (snap.history.is_empty()) {
+        return ui_empty_state("hist-empty", "No played history yet", "Songs will appear here after playback.", "history")
+    }
+    let discovered_map = build_discovered_by_map(snap.backup_queue.view_of())
+    let rows: Vec<VirtualListRow> = []
+    for i in 0..snap.history.len() {
+        let t = snap.history[i]
+        let credit = format_track_credit(t)
+        let disc = resolve_discovered_by(t, discovered_map)
+        if (!disc.is_empty() && strip_leading_at(t.discovered_by).is_empty()) {
+            if (t.is_backup) { credit = "Discovered by @${disc}" }
+            else { credit.push(" • Discovered by @${disc}") }
+        }
+        let info = ui_vbox("h-info-${i}", [
+            ui_text_styled("h-t-${i}", t.title, TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: true })
+            ui_text_styled("h-s-${i}", "${t.artist} • ${t.duration_string()} • ${credit}", TextStyle { bold: false, italic: false, monospace: false, tone: TONE_MUTED, truncate: true })
+        ])
+        rows.push(VirtualListRow {
+            key: "h-${i}-${t.id}"
+            content: ui_border("h-row-${i}", .None, .None, .None, .Some(ui_button("act:hist-req:${t.id}", "Re-queue", "add", BTN_IMP_MEDIUM, "", false)), .Some(info))
+        })
+    }
+    ui_virtual_list("history-list", rows.view_of(), 260.0f32)
+}
+
+priv fn build_unplayable_section(items: [UnplayableEntry]) -> UINode {
+    if (items.is_empty()) {
+        return ui_empty_state("unp-empty", "No unplayable tracks", "Failed tracks will appear here for review.", "check")
+    }
+    let rows: Vec<VirtualListRow> = []
+    for it in items {
+        let info = ui_vbox("u-info-${it.id}", [
+            ui_text_styled("u-t-${it.id}", it.title, TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: true })
+            ui_text_styled("u-s-${it.id}", it.reason, TextStyle { bold: false, italic: false, monospace: false, tone: TONE_WARNING, truncate: false })
+        ])
+        rows.push(VirtualListRow {
+            key: "u-${it.id}"
+            content: ui_border("u-row-${it.id}", .None, .None, .None, .Some(ui_button("act:unp-del:${it.id}", "Dismiss", "delete", BTN_IMP_MEDIUM, "", false)), .Some(info))
+        })
+    }
+    ui_virtual_list("unplayable-list", rows.view_of(), 260.0f32)
+}
+
+pub fn build_plugin_snapshot(p: CrowdDJPlugin, view_id: str, rev: u64) -> UISnapshot {
+    let vid = if (view_id.is_empty()) { "player" } else { view_id }
+    let snap = p.queue_mgr.snapshot()
+    let stop_after = p.ducking.stop_after_current
+    let vol_pct = p.ducking.volume_percent()
+    let muted = p.ducking.is_muted()
+
+    // 1. Header bar
+    let req_badge = if (p.cfg.accepting_requests) {
+        ui_badge("req-badge", "Accepting Requests", TONE_SUCCESS)
+    } else {
+        ui_badge("req-badge", "Requests Closed", TONE_DANGER)
+    }
+    let req_toggle_lbl = if (p.cfg.accepting_requests) { "Close Requests" } else { "Accept Requests" }
+    let header_bar = ui_padded("hdr-pad", ui_hbox("hdr-row", [
+        req_badge
+        ui_text_styled("hdr-title", "CrowdDJ", TextStyle { bold: true, italic: false, monospace: false, tone: TONE_ACCENT, truncate: false })
+        ui_spacer("hdr-sp")
+        ui_button("toggle-requests", req_toggle_lbl, "record", BTN_IMP_MEDIUM, "", false)
+    ]))
+
+    // 2. Sticky bottom transport bar
+    let now_title = "No track playing"
+    let now_sub = "Queue is empty"
+    let progress_val: f64 = 0.0
+    let elapsed_str = "00:00"
+    let dur_str = "00:00"
+    let save_disabled = true
+    let thumb_node = ui_image_icon("now-thumb", "music", 36.0f32, 36.0f32)
+
+    if snap.current_track is .Some(curr) {
+        if (!curr.thumbnail_url.is_empty()) {
+            thumb_node = ui_image_url("now-thumb", curr.thumbnail_url, 48.0f32, 36.0f32)
+        }
+        now_title = curr.title.clone()
+        let discovered_map = build_discovered_by_map(snap.backup_queue.view_of())
+        let credit = format_track_credit(curr)
+        if (!curr.is_backup && strip_leading_at(curr.discovered_by).is_empty()) {
+            let disc = resolve_discovered_by(curr, discovered_map)
+            if (!disc.is_empty()) { credit.push(" • Discovered by @${disc}") }
+        }
+        now_sub = if (!curr.artist.trim().is_empty()) { "${curr.artist} • ${credit}" } else { credit }
+        if (p.is_paused()) { now_sub.push(" (Paused)") }
+        if (stop_after) { now_sub.push(" • Stopping after this song") }
+        dur_str = curr.duration_string()
+        elapsed_str = cdj_config.format_time_ms(p.elapsed_ms)
+        if (curr.duration_ms > 0) {
+            let ratio = p.elapsed_ms.to_f64() / curr.duration_ms.to_f64()
+            progress_val = if (ratio > 1.0) { 1.0 } else if (ratio < 0.0) { 0.0 } else { ratio }
+        }
+        save_disabled = p.queue_mgr.has_backup_track(curr.id)
+    }
+
+    let play_lbl = if (p.is_playing()) { "Pause" } else { "Play" }
+    let play_icon = if (p.is_playing()) { "pause" } else { "play" }
+    let mute_icon = if (muted) { "mute" } else { "volume" }
+    let mute_tip = if (muted) { "Unmute" } else { "Mute" }
+    let stop_after_lbl = if (stop_after) { "Stopping After" } else { "Stop After" }
+    let stop_after_imp = if (stop_after) { BTN_IMP_WARNING } else { BTN_IMP_MEDIUM }
+
+    let transport_bar = ui_padded("tr-pad", ui_vbox("tr-box", [
+        ui_separator("tr-sep")
+        ui_border(
+            "tr-prog-row",
+            .None, .None, .None,
+            .Some(ui_text_styled("now-time", "${elapsed_str} / ${dur_str}", TextStyle { bold: false, italic: false, monospace: true, tone: TONE_MUTED, truncate: false })),
+            .Some(ui_progress("now-progress", progress_val)),
+        )
+        ui_border(
+            "tr-controls-row",
+            .None, .None, .None,
+            .Some(ui_hbox("tr-right", [
+                ui_hbox("vol-box", [
+                    ui_button("mute-btn", "", mute_icon, BTN_IMP_MEDIUM, mute_tip, false)
+                    ui_text_styled("vol-lbl", "${vol_pct}%", TextStyle { bold: false, italic: false, monospace: true, tone: TONE_DEFAULT, truncate: false })
+                    ui_slider("vol-slider", 0.0, 100.0, 1.0, vol_pct.to_f64())
+                ])
+                ui_hbox("tr-btns", [
+                    ui_button("play-pause", play_lbl, play_icon, BTN_IMP_HIGH, "", false)
+                    ui_button("skip-btn", "Skip", "skip", BTN_IMP_MEDIUM, "", false)
+                    ui_button("stop-btn", "Stop", "stop", BTN_IMP_MEDIUM, "", false)
+                    ui_button("stop-after-btn", stop_after_lbl, "stop", stop_after_imp, "", false)
+                    ui_button("save-backup-btn", "Save Backup", "save", BTN_IMP_MEDIUM, "", save_disabled)
+                ])
+            ])),
+            .Some(ui_border("now-meta", .None, .None, .Some(thumb_node), .None, .Some(ui_vbox("now-titles", [
+                ui_text_styled("now-title", now_title, TextStyle { bold: true, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: true })
+                ui_text_styled("now-sub", now_sub, TextStyle { bold: false, italic: false, monospace: false, tone: TONE_MUTED, truncate: true })
+            ])))),
+        )
+    ]))
+
+    // 3. Player inner tab
+    let unp_count = p.unplayable.len()
+    let unp_lbl = if (unp_count > 0u64) { "Unplayable (${unp_count})" } else { "Unplayable" }
+    let q_imp = if (p.view_mode == "queue" || (p.view_mode != "history" && p.view_mode != "unplayable")) { BTN_IMP_HIGH } else { BTN_IMP_MEDIUM }
+    let h_imp = if (p.view_mode == "history") { BTN_IMP_HIGH } else { BTN_IMP_MEDIUM }
+    let u_imp = if (p.view_mode == "unplayable") { BTN_IMP_HIGH } else if (unp_count > 0u64) { BTN_IMP_WARNING } else { BTN_IMP_MEDIUM }
+
+    let mode_row = ui_border(
+        "mode-bar",
+        .None, .None,
+        .Some(ui_hbox("mode-btns", [
+            ui_button("mode-queue", "Queue", "", q_imp, "", false)
+            ui_button("mode-history", "History", "", h_imp, "", false)
+            ui_button("mode-unplayable", unp_lbl, "", u_imp, "", false)
+        ])),
+        .Some(ui_checkbox("approve-check", "Approve requests first", p.cfg.approve_requests_first)),
+        .None,
+    )
+    let add_row = ui_border(
+        "add-row",
+        .None, .None, .None,
+        .Some(ui_button("quick-add-btn", "Add Media", "add", BTN_IMP_HIGH, "", false)),
+        .Some(ui_text_input("quick-add-input", "Paste a YouTube link, video ID, or search keywords", p.quick_add_text, 0u32)),
+    )
+    let body_nodes: Vec<UINode> = if (p.view_mode == "history") {
+        [build_history_section(snap)]
+    } else if (p.view_mode == "unplayable") {
+        [build_unplayable_section(p.unplayable.view_of())]
+    } else {
+        build_queue_section(p, snap)
+    }
+    let player_content = ui_border(
+        "player-border",
+        .Some(ui_vbox("player-top", [
+            mode_row
+            add_row
+            ui_text_styled("add-status", p.add_status, TextStyle { bold: false, italic: false, monospace: false, tone: TONE_ACCENT, truncate: false })
+            ui_separator("player-sep")
+        ])),
+        .None, .None, .None,
+        .Some(ui_scroll("player-scroll", ui_vbox("player-body", body_nodes.view_of()), 320.0f32, 220.0f32)),
+    )
+
+    // 4. Settings inner tab
+    let yt_status = if (p.yt_signed_in) { "Signed in to YouTube Music" } else { "Not signed in (zero-auth YouTube playback)" }
+    let clear_lbl = if (p.confirm_clear_backup) { "Click Again to Confirm Clear" } else { "Clear Backup Playlist" }
+    let clear_imp = if (p.confirm_clear_backup) { BTN_IMP_DANGER } else { BTN_IMP_MEDIUM }
+    let dev_list: Vec<str> = if (p.device_names.is_empty()) { ["Default Audio Device"] } else { p.device_names.clone() }
+    let selected_dev = if (p.cfg.audio_device_name.is_empty()) { "Default Audio Device" } else { p.cfg.audio_device_name.clone() }
+    let duck_pct_int = (p.ducking.duck_percent + 0.5).to_i32()
+    let mic_pct_int = (p.ducking.mic_duck_percent + 0.5).to_i32()
+
+    let settings_content = ui_scroll("settings-scroll", ui_vbox("settings-body", [
+        ui_card("set-card-rules", "Request Rules", "", ui_vbox("set-rules-box", [
+            ui_checkbox("set-accepting", "Accepting Song Requests", p.cfg.accepting_requests)
+            ui_checkbox("set-approve", "Approve Requests First", p.cfg.approve_requests_first)
+            ui_checkbox("set-music-only", "Limit to Music Category", p.cfg.limit_to_music)
+            ui_checkbox("set-cut-in", "Viewer Requests Cut In Ahead of Backup", p.cfg.requests_cut_in)
+            ui_checkbox("set-shuffle", "Shuffle Backup Playlist", p.cfg.shuffle_backup)
+        ]))
+        ui_card("set-card-audio", "Audio Output Device", "Route CrowdDJ music to a specific virtual cable (OBS), headset, or system default.", ui_vbox("set-audio-box", [
+            ui_border(
+                "set-audio-row", .None, .None, .None,
+                .Some(ui_hbox("set-audio-btns", [
+                    ui_button("set-audio-refresh", "Refresh", "refresh", BTN_IMP_MEDIUM, "Refresh audio output devices", false)
+                    ui_button("set-audio-test", "Test", "play", BTN_IMP_MEDIUM, "Play test chime on selected output device", false)
+                ])),
+                .Some(ui_select("set-audio-device", dev_list.view_of(), selected_dev)),
+            )
+        ]))
+        ui_card("set-card-duck", "TownCrier Audio Ducking", "Automatically lower music when TownCrier speaks chat or detects microphone activity.", ui_vbox("set-duck-box", [
+            ui_checkbox("set-duck-on", "Duck Music During TTS", p.ducking.duck_enabled)
+            ui_text_styled("set-duck-lbl", "TTS Ducked Volume: ${duck_pct_int}%", TextStyle { bold: false, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: false })
+            ui_slider("set-duck-slider", 0.0, 100.0, 5.0, p.ducking.duck_percent)
+            ui_separator("set-duck-sep")
+            ui_checkbox("set-mic-duck-on", "Duck Music During Mic Activity", p.ducking.mic_duck_enabled)
+            ui_text_styled("set-mic-duck-lbl", "Mic Ducked Volume: ${mic_pct_int}%", TextStyle { bold: false, italic: false, monospace: false, tone: TONE_DEFAULT, truncate: false })
+            ui_slider("set-mic-duck-slider", 0.0, 100.0, 5.0, p.ducking.mic_duck_percent)
+            ui_text_styled("set-mic-duck-hint", "Mic device, voice threshold, and release delay are configured in TownCrier → Settings → Audio & Devices → Input.", TextStyle { bold: false, italic: false, monospace: false, tone: TONE_MUTED, truncate: false })
+        ]))
+        ui_card("set-card-backup", "Backup Playlist", "One-time import from YouTube or YouTube Music into your local backlog (URLs are not saved or re-synced).", ui_vbox("set-bkp-box", [
+            ui_border(
+                "set-bkp-row", .None, .None, .None,
+                .Some(ui_button("set-bkp-import", "Import Playlist", "add", BTN_IMP_HIGH, "", false)),
+                .Some(ui_text_input("set-bkp-url", "https://music.youtube.com/playlist?list=...", p.import_playlist_url, 0u32)),
+            )
+            ui_hbox("set-bkp-actions", [
+                ui_button("set-bkp-clear", clear_lbl, "delete", clear_imp, "", false)
+            ])
+        ]))
+        ui_card("set-card-yt", "YouTube Music Account", yt_status, ui_hbox("set-yt-btns", [
+            ui_button("yt-signin-btn", "Sign In to YouTube Music", "account", BTN_IMP_HIGH, "", false)
+            ui_button("yt-signout-btn", "Sign Out", "close", BTN_IMP_MEDIUM, "", false)
+        ]))
+    ]), 0.0f32, 0.0f32)
+
+    // 5. OBS Overlay inner tab
+    let md = "**Unified Canvas & Live Style Designer (Recommended):**\nOpen TownCrier → **Settings** → **OBS Overlays & External Control** → **Customize Overlay Style** (or **Plugin OBS Overlays**) to drag/resize **CrowdDJ — Now Playing** on `/overlay` and customize colors, opacity, radius, spectrum bars, and Custom CSS live.\n\n**Standalone Browser Source URL (default `127.0.0.1:8765`):**\n\n`http://127.0.0.1:8765/plugins/${PLUGIN_UUID}/overlay/now_playing.html?widget=now_playing`"
+    let overlay_content = ui_scroll("overlay-scroll", ui_vbox("overlay-body", [
+        ui_card("ov-card", "OBS Browser Source Overlays", "Integrated with TownCrier Unified Canvas (/overlay) and Style Designer (/overlay/designer) via overlay.widgets.v1.", ui_vbox("ov-box", [
+            ui_markdown("ov-md", md)
+            ui_hbox("ov-btns", [
+                ui_button("test-overlay", "Send Test Now-Playing Alert", "overlay", BTN_IMP_HIGH, "", false)
+            ])
+        ]))
+    ]), 0.0f32, 0.0f32)
+
+    let tabs = ui_tabs("crowddj-tabs", p.active_tab, [
+        TabItem { id: "tab-player", title: "Player", icon: "music", content: player_content }
+        TabItem { id: "tab-settings", title: "Settings", icon: "settings", content: settings_content }
+        TabItem { id: "tab-overlay", title: "OBS Overlay", icon: "overlay", content: overlay_content }
+    ])
+    let root = ui_border("crowddj-root", .Some(header_bar), .Some(transport_bar), .None, .None, .Some(tabs))
+    UISnapshot { view_id: vid.clone(), revision: rev, root: .Some(root) }
+}

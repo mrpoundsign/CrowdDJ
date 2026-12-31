@@ -1,0 +1,5 @@
+namespace cdj_media
+
+pub fn version() -> str {
+    cdj_config.version()
+}
