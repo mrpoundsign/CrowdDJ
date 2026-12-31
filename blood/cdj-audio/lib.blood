@@ -10,7 +10,7 @@ namespace cdj_audio
 // NOTE: Downstream packages importing cdj-audio need `allow_ffi: true` in their `package.blood`.
 
 pub fn version() -> str {
-    "0.5.0"
+    "0.5.1"
 }
 
 shareable extern service WinAudioSys {
@@ -86,7 +86,7 @@ pub fn is_supported_container_header(header: [u8]) -> bool {
 }
 
 test "cdj_audio scaffold" {
-    assert version() == "0.5.0"
+    assert version() == "0.5.1"
     assert SAMPLE_RATE == 48000
     assert CHANNELS == 2
 }

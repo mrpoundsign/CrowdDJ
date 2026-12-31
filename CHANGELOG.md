@@ -4,6 +4,17 @@
 
 ---
 
+## v0.5.1 — 2026-12-31
+
+### Changed
+- **Broader macOS Platform Support**: Lowered the macOS deployment target from `15.0` (Sequoia) to **`14.0` (Sonoma+)** (`MACOSX_DEPLOYMENT_TARGET=14.0` and `Info.plist` `LSMinimumSystemVersion`), while promoting `macos-26` to the primary CI/release runner with `macos-15` fallback (#15).
+- **CI Cleanup**: Removed legacy Go lint and test gates from CI workflows now that CrowdDJ is fully rewritten in Blood `v0.0.28`, keeping Go setup strictly for packaging `CrowdDJ-Setup.exe` (#15).
+
+### Fixed
+- **macOS CI Stability**: Replaced a fixed `60ms` sleep in the `cdj-ws` loopback WebSocket test with a bounded `1s` poll loop (#15).
+
+---
+
 ## v0.5.0 — 2026-12-30
 
 ### Added

@@ -6,7 +6,7 @@ namespace cdj_secrets
 // - Linux: dlopen("libsecret-1.so.0") with 64 KiB in-memory fallback when headless.
 
 pub fn version() -> str {
-    "0.5.0"
+    "0.5.1"
 }
 
 pub const SERVICE_NAME: str = "CrowdDJ"

@@ -10,7 +10,7 @@ namespace cdj_plugin
 pub const PLUGIN_UUID: str = "com.github.mrpoundsign.crowddj"
 pub const PLUGIN_NAME: str = "CrowdDJ"
 pub const PLUGIN_AUTHOR: str = "mrpoundsign"
-pub const PLUGIN_VERSION: str = "0.5.0"
+pub const PLUGIN_VERSION: str = "0.5.1"
 pub const PLUGIN_DESCRIPTION: str = "Stream song requests, backup playlists, YouTube Music playback, TTS & mic audio ducking, and OBS Now Playing overlay."
 
 pub fn version() -> str {

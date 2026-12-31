@@ -548,5 +548,5 @@ test "http_request_raw_bytes_abortable stops on chunked terminator while socket 
 }
 
 test "cdj_tls version constant" {
-    assert version() == "0.5.0"
+    assert version() == "0.5.1"
 }

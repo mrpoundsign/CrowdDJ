@@ -1,7 +1,7 @@
 namespace cdj_media
 
 test "cdj_media version" {
-    assert version() == "0.5.0"
+    assert version() == "0.5.1"
 }
 
 test "evaluate_track enforces ban, blacklist, duration, exemptions, music, auto_filter, and tags" {

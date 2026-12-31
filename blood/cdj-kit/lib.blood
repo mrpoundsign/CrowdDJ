@@ -1,9 +1,9 @@
 namespace cdj_kit
 
 pub fn version() -> str {
-    "0.5.0"
+    "0.5.1"
 }
 
 test "cdj_kit scaffold" {
-    assert version() == "0.5.0"
+    assert version() == "0.5.1"
 }

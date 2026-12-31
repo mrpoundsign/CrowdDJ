@@ -1,7 +1,7 @@
 namespace cdj_ytauth
 
 test "cdj_ytauth version and constants" {
-    assert version() == "0.5.0"
+    assert version() == "0.5.1"
     assert SECRET_KEY_COOKIES == "youtube_music_cookies"
     assert DEFAULT_STALE_AFTER_MS == 21600000
     assert DEFAULT_REFRESH_INTERVAL_MS == 43200000

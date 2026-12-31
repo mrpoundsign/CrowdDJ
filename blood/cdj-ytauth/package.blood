@@ -1,6 +1,6 @@
 Package {
     name: "cdj_ytauth"
-    version: "0.5.0"
+    version: "0.5.1"
     deps: [
         Dep { name: "cdj-config", source: .Path { path: "../cdj-config" } }
         Dep { name: "cdj-secrets", source: .Path { path: "../cdj-secrets" }, allow_ffi: true }

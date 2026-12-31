@@ -341,7 +341,7 @@ package_mac() {
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>14.0</string>
 </dict>
 </plist>
 EOF

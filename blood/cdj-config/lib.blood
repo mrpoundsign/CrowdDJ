@@ -4,7 +4,7 @@ namespace cdj_config
 // role hierarchy, and ban/blacklist/tag checks.
 
 pub fn version() -> str {
-    "0.5.0"
+    "0.5.1"
 }
 
 // Request mode options

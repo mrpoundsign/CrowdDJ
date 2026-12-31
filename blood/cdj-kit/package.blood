@@ -1,6 +1,6 @@
 Package {
     name: "cdj_kit"
-    version: "0.5.0"
+    version: "0.5.1"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.doc", source: .Blood }

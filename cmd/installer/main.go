@@ -22,7 +22,7 @@ var payloadFS embed.FS
 const appID = "com.github.mrpoundsign.crowddj"
 
 var (
-	AppVersion = "0.5.0"
+	AppVersion = "0.5.1"
 
 	// Overridable in unit tests to guarantee strict test isolation inside t.TempDir().
 	streamDeckPluginsDirOverride string

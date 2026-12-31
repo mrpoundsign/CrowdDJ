@@ -1,6 +1,6 @@
 Package {
     name: "cdj_plugin"
-    version: "0.5.0"
+    version: "0.5.1"
     deps: [
         Dep { name: "proto", source: .Blood }
         Dep { name: "cdj-config", source: .Path { path: "../cdj-config" } }
