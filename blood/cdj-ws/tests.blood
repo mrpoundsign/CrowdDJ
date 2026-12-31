@@ -233,8 +233,12 @@ test "live TCP loopback server: /api/state, /api/control, /events SSE, and /ws J
                 let hs_s = std.text.from_utf8_lossy(hs.view_of())
                 let ctrl_frame = ws_encode_masked_client_text("{\"action\":\"play\"}")
                 std.sys.Net.send(ws_fd, ctrl_frame.view_of())?
-                std.sys.Clock.sleep(std.time.millis(60))
-                let playing_now = std.sync.Shared.with_mutex(shared) { mut st => st.state.playing }
+                let playing_now = false
+                for _ in 0..50 {
+                    playing_now = std.sync.Shared.with_mutex(shared) { mut st => st.state.playing }
+                    if (playing_now) { break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
                 hs_s.contains("101 Switching Protocols") && hs_s.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") && playing_now
             } catch {
                 std.sys.IoError { .. } => false
