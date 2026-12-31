@@ -1,0 +1,205 @@
+namespace cdj_audio
+
+// Exact port of internal/audio/spectrum.go:
+// 1024-sample Hann-windowed iterative Cooley-Tukey Radix-2 FFT producing
+// 12 logarithmically spaced bands (60 Hz - 14 kHz) normalized from -60 dB to -6 dB.
+
+pub const SPECTRUM_FFT_SIZE: u64 = 1024
+pub const SPECTRUM_BAND_COUNT: u64 = 12
+const SPEC_TWO_PI: f64 = 6.283185307179586476925286766559
+
+// In-place iterative Cooley-Tukey Radix-2 FFT.
+// `re` and `im` must have equal power-of-two length.
+pub fn fft_radix2(mut re: [f64], mut im: [f64]) {
+    let n = re.len()
+    if (n <= 1 || im.len() < n) {
+        return
+    }
+
+    // Bit-reversal permutation.
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while ((j & bit) != 0) {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if (i < j) {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+
+    // Butterfly stages.
+    let size: u64 = 2
+    while (size <= n) {
+        let half = size >> 1
+        let angle_step = -SPEC_TWO_PI / size.to_f64()
+        let w_step_re = std.f64.cos(angle_step)
+        let w_step_im = std.f64.sin(angle_step)
+
+        let start: u64 = 0
+        while (start < n) {
+            let w_re: f64 = 1.0
+            let w_im: f64 = 0.0
+            for k in 0..half {
+                let even = start + k
+                let odd = even + half
+
+                let t_re = w_re * re[odd] - w_im * im[odd]
+                let t_im = w_re * im[odd] + w_im * re[odd]
+
+                re[odd] = re[even] - t_re
+                im[odd] = im[even] - t_im
+                re[even] = re[even] + t_re
+                im[even] = im[even] + t_im
+
+                let next_w_re = w_re * w_step_re - w_im * w_step_im
+                w_im = w_re * w_step_im + w_im * w_step_re
+                w_re = next_w_re
+            }
+            start += size
+        }
+        size = size << 1
+    }
+}
+
+pub fn compute_spectrum_bands(samples: [f32], sample_rate: i32) -> Vec<f32> {
+    let bands: Vec<f32> = Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+    if (samples.len() == 0 || sample_rate <= 0) {
+        return bands
+    }
+
+    let re: Vec<f64> = Vec.filled(SPECTRUM_FFT_SIZE, 0.0)
+    let im: Vec<f64> = Vec.filled(SPECTRUM_FFT_SIZE, 0.0)
+
+    let start: u64 = if (samples.len() > SPECTRUM_FFT_SIZE) {
+        samples.len() - SPECTRUM_FFT_SIZE
+    } else {
+        0
+    }
+    let offset = SPECTRUM_FFT_SIZE - (samples.len() - start)
+    let denom = (SPECTRUM_FFT_SIZE - 1).to_f64()
+    let energy: f64 = 0.0
+    for i in start..samples.len() {
+        let idx = offset + (i - start)
+        let v = samples[i].to_f64()
+        energy += v * v
+        let hann = 0.5 * (1.0 - std.f64.cos(SPEC_TWO_PI * idx.to_f64() / denom))
+        re[idx] = v * hann
+    }
+
+    // Fast path for silence.
+    if (energy < 1e-12) {
+        return bands
+    }
+
+    let re_slice = re.items.slice_mut(0, SPECTRUM_FFT_SIZE)
+    let im_slice = im.items.slice_mut(0, SPECTRUM_FFT_SIZE)
+    fft_radix2(mut re_slice, mut im_slice)
+
+    let half = SPECTRUM_FFT_SIZE / 2
+    let bin_hz = sample_rate.to_f64() / SPECTRUM_FFT_SIZE.to_f64()
+    let min_freq: f64 = 60.0
+    let max_freq: f64 = 14000.0
+    let min_db: f64 = -60.0
+    let max_db: f64 = -6.0
+    let inv_norm: f64 = 2.0 / SPECTRUM_FFT_SIZE.to_f64()
+    let log_ratio = std.f64.pow(max_freq / min_freq, 1.0 / SPECTRUM_BAND_COUNT.to_f64())
+
+    for b in 0..SPECTRUM_BAND_COUNT {
+        let f_low = min_freq * std.f64.pow(log_ratio, b.to_f64())
+        let f_high = min_freq * std.f64.pow(log_ratio, (b + 1).to_f64())
+
+        let bin_start_f = std.f64.floor(f_low / bin_hz)
+        let bin_end_f = std.f64.ceil(f_high / bin_hz)
+        let bin_start: u64 = if (bin_start_f < 1.0) { 1 } else { bin_start_f.to_u64() }
+        let bin_end: u64 = if (bin_end_f <= bin_start.to_f64()) {
+            bin_start + 1
+        } else {
+            bin_end_f.to_u64()
+        }
+        if (bin_end > half) {
+            bin_end = half
+        }
+
+        let sum_sq: f64 = 0.0
+        let count: u64 = 0
+        for k in bin_start..bin_end {
+            let mag = std.f64.sqrt(re[k] * re[k] + im[k] * im[k]) * inv_norm
+            sum_sq += mag * mag
+            count += 1
+        }
+        if (count == 0) {
+            continue
+        }
+        let rms = std.f64.sqrt(sum_sq / count.to_f64())
+        if (rms <= 1e-9) {
+            continue
+        }
+        let db = 20.0 * std.f64.log10(rms)
+        let norm = (db - min_db) / (max_db - min_db)
+        if (norm < 0.0) {
+            norm = 0.0
+        } else if (norm > 1.0) {
+            norm = 1.0
+        }
+        bands[b] = norm.to_f32()
+    }
+
+    bands
+}
+
+test "spectrum silence returns 12 zeros" {
+    let silent: Vec<f32> = Vec.filled(1024, 0.0f32)
+    let bands = compute_spectrum_bands(silent.view_of(), 48000)
+    assert bands.len() == 12
+    for b in bands.view_of() {
+        assert b == 0.0f32
+    }
+    let empty: Vec<f32> = []
+    let eb = compute_spectrum_bands(empty.view_of(), 48000)
+    assert eb.len() == 12 && eb[0] == 0.0f32
+}
+
+test "spectrum sine wave peaks in expected band" {
+    // 1000 Hz sine at 48 kHz -> around band 5 (60 * (14000/60)^(5/12) ~ 584 Hz, band 6 ~ 920 Hz..1449 Hz)
+    let sig: Vec<f32> = Vec.with_capacity(1024)
+    for i in 0..1024u64 {
+        let phase = SPEC_TWO_PI * 1000.0 * i.to_f64() / 48000.0
+        sig.push((0.8 * std.f64.sin(phase)).to_f32())
+    }
+    let bands = compute_spectrum_bands(sig.view_of(), 48000)
+    assert bands.len() == 12
+    let best_idx: u64 = 0
+    let best_val: f32 = -1.0f32
+    for i in 0..12u64 {
+        assert bands[i] >= 0.0f32 && bands[i] <= 1.0f32
+        if (bands[i] > best_val) {
+            best_val = bands[i]
+            best_idx = i
+        }
+    }
+    // 1 kHz falls strictly inside band 6 (or adjacent band 5)
+    assert best_idx == 5 || best_idx == 6
+    assert best_val > 0.7f32
+    assert bands[0] < 0.25f32
+    assert bands[11] < 0.25f32
+
+    // Low 120 Hz tone should peak in lower bands than high 8000 Hz tone
+    let low_sig: Vec<f32> = Vec.with_capacity(1024)
+    let high_sig: Vec<f32> = Vec.with_capacity(1024)
+    for i in 0..1024u64 {
+        low_sig.push((0.8 * std.f64.sin(SPEC_TWO_PI * 120.0 * i.to_f64() / 48000.0)).to_f32())
+        high_sig.push((0.8 * std.f64.sin(SPEC_TWO_PI * 8000.0 * i.to_f64() / 48000.0)).to_f32())
+    }
+    let lb = compute_spectrum_bands(low_sig.view_of(), 48000)
+    let hb = compute_spectrum_bands(high_sig.view_of(), 48000)
+    assert lb[1] > lb[10]
+    assert hb[10] > hb[1]
+}

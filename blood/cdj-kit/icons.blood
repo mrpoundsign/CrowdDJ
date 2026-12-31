@@ -1,0 +1,379 @@
+namespace cdj_kit
+
+// Pure-Blood GPU Vector Icon Library drawn via ui.canvas primitives.
+// Zero ASCII placeholders — crisp anti-aliased strokes, arcs, and solids at any DPI.
+
+@derive(Copy, Eq, Show)
+pub enum IconKind {
+    MusicNote
+    Settings
+    Users
+    Terminal
+    Broadcast
+    Play
+    Pause
+    SkipForward
+    StopSquare
+    Save
+    ArrowUp
+    Trash
+    Plus
+    Check
+    Close
+    Ban
+    Copy
+    Refresh
+    VolumeOn
+    VolumeMute
+    Search
+    Folder
+    Warning
+    HelpCircle
+    Link
+    MoreVertical
+    Palette
+    Radio
+    Send
+    History
+    ExternalLink
+    Eye
+    EyeOff
+    Plug
+    Shield
+    ChevronDown
+    ChevronUp
+    ChevronRight
+    Info
+}
+
+pub fn all_icons() -> Vec<IconKind> {
+    [
+        .MusicNote, .Settings, .Users, .Terminal, .Broadcast,
+        .Play, .Pause, .SkipForward, .StopSquare,
+        .Save, .ArrowUp, .Trash, .Plus, .Check, .Close, .Ban, .Copy, .Refresh,
+        .VolumeOn, .VolumeMute, .Search, .Folder,
+        .Warning, .HelpCircle, .Link, .MoreVertical, .Palette, .Radio, .Send, .History, .ExternalLink,
+        .Eye, .EyeOff, .Plug, .Shield,
+        .ChevronDown, .ChevronUp, .ChevronRight, .Info,
+    ]
+}
+
+fn icon_stroke(color: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: color, caps: ui.CAP_ROUND }
+}
+
+fn icon_box(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.line(p0, p1, st)
+    c.line(p1, p2, st)
+    c.line(p2, p3, st)
+    c.line(p3, p0, st)
+}
+
+fn icon_rect_solid(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let d = ui.canvas.Pt.new(x + w, y + h)
+    let e = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(a, b, d, color, 0u32)
+    c.tri_solid(a, d, e, color, 0u32)
+}
+
+fn icon_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, 6.2831853, st)
+}
+
+fn icon_dot(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, color: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: r * 1.9, ink: color, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + 0.01, cy), st)
+}
+
+pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, size_pt: f32, color: ui.Color) {
+    v.canvas(key, ui.Size { w: size_pt, h: size_pt }) { mut c, _t =>
+        let s = size_pt
+        let sw = if (s >= 16.0) { 1.65 } else { 1.4 }
+        let st = icon_stroke(color, sw)
+        let st_thin = icon_stroke(color, sw * 0.82)
+        let cx = s * 0.5
+        let cy = s * 0.5
+        match (kind) {
+            .MusicNote => {
+                c.line(ui.canvas.Pt.new(s * 0.38, s * 0.22), ui.canvas.Pt.new(s * 0.38, s * 0.72), st)
+                c.line(ui.canvas.Pt.new(s * 0.78, s * 0.14), ui.canvas.Pt.new(s * 0.78, s * 0.64), st)
+                c.line(ui.canvas.Pt.new(s * 0.38, s * 0.22), ui.canvas.Pt.new(s * 0.78, s * 0.14), st)
+                icon_dot(mut c, s * 0.28, s * 0.74, s * 0.11, color)
+                icon_dot(mut c, s * 0.68, s * 0.66, s * 0.11, color)
+            }
+            .Settings => {
+                icon_circle(mut c, cx, cy, s * 0.16, st)
+                icon_circle(mut c, cx, cy, s * 0.30, st_thin)
+                c.line(ui.canvas.Pt.new(cx, s * 0.09), ui.canvas.Pt.new(cx, s * 0.20), st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.80), ui.canvas.Pt.new(cx, s * 0.91), st)
+                c.line(ui.canvas.Pt.new(s * 0.09, cy), ui.canvas.Pt.new(s * 0.20, cy), st)
+                c.line(ui.canvas.Pt.new(s * 0.80, cy), ui.canvas.Pt.new(s * 0.91, cy), st)
+                c.line(ui.canvas.Pt.new(s * 0.21, s * 0.21), ui.canvas.Pt.new(s * 0.29, s * 0.29), st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.71, s * 0.71), ui.canvas.Pt.new(s * 0.79, s * 0.79), st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.79, s * 0.21), ui.canvas.Pt.new(s * 0.71, s * 0.29), st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.29, s * 0.71), ui.canvas.Pt.new(s * 0.21, s * 0.79), st_thin)
+            }
+            .Users => {
+                icon_circle(mut c, s * 0.38, s * 0.32, s * 0.15, st)
+                c.arc(ui.canvas.Pt.new(s * 0.38, s * 0.84), s * 0.25, 3.14159, 6.28318, st)
+                icon_circle(mut c, s * 0.70, s * 0.36, s * 0.11, st_thin)
+                c.arc(ui.canvas.Pt.new(s * 0.70, s * 0.82), s * 0.19, 3.4, 6.0, st_thin)
+            }
+            .Terminal => {
+                icon_box(mut c, s * 0.14, s * 0.18, s * 0.72, s * 0.64, st)
+                c.line(ui.canvas.Pt.new(s * 0.28, s * 0.38), ui.canvas.Pt.new(s * 0.44, s * 0.50), st)
+                c.line(ui.canvas.Pt.new(s * 0.44, s * 0.50), ui.canvas.Pt.new(s * 0.28, s * 0.62), st)
+                c.line(ui.canvas.Pt.new(s * 0.52, s * 0.62), ui.canvas.Pt.new(s * 0.70, s * 0.62), st)
+            }
+            .Broadcast => {
+                icon_dot(mut c, cx, cy, s * 0.08, color)
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.24, -0.9, 0.9, st_thin)
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.24, 2.24, 4.04, st_thin)
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.38, -0.9, 0.9, st_thin)
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.38, 2.24, 4.04, st_thin)
+            }
+            .Play => {
+                c.tri_solid(
+                    ui.canvas.Pt.new(s * 0.26, s * 0.18),
+                    ui.canvas.Pt.new(s * 0.82, cy),
+                    ui.canvas.Pt.new(s * 0.26, s * 0.82),
+                    color,
+                    0u32,
+                )
+            }
+            .Pause => {
+                icon_rect_solid(mut c, s * 0.24, s * 0.20, s * 0.18, s * 0.60, color)
+                icon_rect_solid(mut c, s * 0.58, s * 0.20, s * 0.18, s * 0.60, color)
+            }
+            .SkipForward => {
+                c.tri_solid(
+                    ui.canvas.Pt.new(s * 0.18, s * 0.22),
+                    ui.canvas.Pt.new(s * 0.62, cy),
+                    ui.canvas.Pt.new(s * 0.18, s * 0.78),
+                    color,
+                    0u32,
+                )
+                icon_rect_solid(mut c, s * 0.68, s * 0.22, s * 0.14, s * 0.56, color)
+            }
+            .StopSquare => {
+                icon_rect_solid(mut c, s * 0.22, s * 0.22, s * 0.56, s * 0.56, color)
+            }
+            .Save => {
+                icon_box(mut c, s * 0.16, s * 0.16, s * 0.68, s * 0.68, st)
+                icon_box(mut c, s * 0.30, s * 0.16, s * 0.34, s * 0.24, st_thin)
+                icon_box(mut c, s * 0.28, s * 0.54, s * 0.44, s * 0.30, st_thin)
+            }
+            .ArrowUp => {
+                c.line(ui.canvas.Pt.new(cx, s * 0.80), ui.canvas.Pt.new(cx, s * 0.20), st)
+                c.line(ui.canvas.Pt.new(s * 0.24, s * 0.44), ui.canvas.Pt.new(cx, s * 0.18), st)
+                c.line(ui.canvas.Pt.new(s * 0.76, s * 0.44), ui.canvas.Pt.new(cx, s * 0.18), st)
+            }
+            .Trash => {
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.28), ui.canvas.Pt.new(s * 0.82, s * 0.28), st)
+                c.line(ui.canvas.Pt.new(s * 0.38, s * 0.16), ui.canvas.Pt.new(s * 0.62, s * 0.16), st)
+                c.line(ui.canvas.Pt.new(s * 0.26, s * 0.28), ui.canvas.Pt.new(s * 0.30, s * 0.84), st)
+                c.line(ui.canvas.Pt.new(s * 0.74, s * 0.28), ui.canvas.Pt.new(s * 0.70, s * 0.84), st)
+                c.line(ui.canvas.Pt.new(s * 0.30, s * 0.84), ui.canvas.Pt.new(s * 0.70, s * 0.84), st)
+                c.line(ui.canvas.Pt.new(s * 0.42, s * 0.42), ui.canvas.Pt.new(s * 0.43, s * 0.70), st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.58, s * 0.42), ui.canvas.Pt.new(s * 0.57, s * 0.70), st_thin)
+            }
+            .Plus => {
+                c.line(ui.canvas.Pt.new(cx, s * 0.20), ui.canvas.Pt.new(cx, s * 0.80), st)
+                c.line(ui.canvas.Pt.new(s * 0.20, cy), ui.canvas.Pt.new(s * 0.80, cy), st)
+            }
+            .Check => {
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.54), ui.canvas.Pt.new(s * 0.40, s * 0.76), st)
+                c.line(ui.canvas.Pt.new(s * 0.40, s * 0.76), ui.canvas.Pt.new(s * 0.82, s * 0.24), st)
+            }
+            .Close => {
+                c.line(ui.canvas.Pt.new(s * 0.24, s * 0.24), ui.canvas.Pt.new(s * 0.76, s * 0.76), st)
+                c.line(ui.canvas.Pt.new(s * 0.76, s * 0.24), ui.canvas.Pt.new(s * 0.24, s * 0.76), st)
+            }
+            .Ban => {
+                icon_circle(mut c, cx, cy, s * 0.36, st)
+                c.line(ui.canvas.Pt.new(s * 0.25, s * 0.25), ui.canvas.Pt.new(s * 0.75, s * 0.75), st)
+            }
+            .Copy => {
+                icon_box(mut c, s * 0.34, s * 0.34, s * 0.48, s * 0.50, st)
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.64), ui.canvas.Pt.new(s * 0.18, s * 0.16), st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.16), ui.canvas.Pt.new(s * 0.66, s * 0.16), st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.66, s * 0.16), ui.canvas.Pt.new(s * 0.66, s * 0.28), st_thin)
+            }
+            .Refresh => {
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.30, 0.5, 5.5, st)
+                c.line(ui.canvas.Pt.new(s * 0.70, s * 0.16), ui.canvas.Pt.new(s * 0.78, s * 0.34), st)
+                c.line(ui.canvas.Pt.new(s * 0.60, s * 0.34), ui.canvas.Pt.new(s * 0.78, s * 0.34), st)
+            }
+            .VolumeOn => {
+                c.tri_solid(
+                    ui.canvas.Pt.new(s * 0.18, s * 0.50),
+                    ui.canvas.Pt.new(s * 0.48, s * 0.22),
+                    ui.canvas.Pt.new(s * 0.48, s * 0.78),
+                    color,
+                    0u32,
+                )
+                icon_rect_solid(mut c, s * 0.14, s * 0.38, s * 0.16, s * 0.24, color)
+                c.arc(ui.canvas.Pt.new(s * 0.48, cy), s * 0.20, -0.9, 0.9, st_thin)
+                c.arc(ui.canvas.Pt.new(s * 0.48, cy), s * 0.34, -0.85, 0.85, st_thin)
+            }
+            .VolumeMute => {
+                c.tri_solid(
+                    ui.canvas.Pt.new(s * 0.18, s * 0.50),
+                    ui.canvas.Pt.new(s * 0.48, s * 0.22),
+                    ui.canvas.Pt.new(s * 0.48, s * 0.78),
+                    color,
+                    0u32,
+                )
+                icon_rect_solid(mut c, s * 0.14, s * 0.38, s * 0.16, s * 0.24, color)
+                c.line(ui.canvas.Pt.new(s * 0.60, s * 0.36), ui.canvas.Pt.new(s * 0.84, s * 0.64), st)
+                c.line(ui.canvas.Pt.new(s * 0.84, s * 0.36), ui.canvas.Pt.new(s * 0.60, s * 0.64), st)
+            }
+            .Search => {
+                icon_circle(mut c, s * 0.43, s * 0.43, s * 0.24, st)
+                c.line(ui.canvas.Pt.new(s * 0.61, s * 0.61), ui.canvas.Pt.new(s * 0.86, s * 0.86), st)
+            }
+            .Folder => {
+                c.line(ui.canvas.Pt.new(s * 0.14, s * 0.26), ui.canvas.Pt.new(s * 0.40, s * 0.26), st)
+                c.line(ui.canvas.Pt.new(s * 0.40, s * 0.26), ui.canvas.Pt.new(s * 0.48, s * 0.36), st)
+                c.line(ui.canvas.Pt.new(s * 0.48, s * 0.36), ui.canvas.Pt.new(s * 0.86, s * 0.36), st)
+                c.line(ui.canvas.Pt.new(s * 0.86, s * 0.36), ui.canvas.Pt.new(s * 0.86, s * 0.78), st)
+                c.line(ui.canvas.Pt.new(s * 0.86, s * 0.78), ui.canvas.Pt.new(s * 0.14, s * 0.78), st)
+                c.line(ui.canvas.Pt.new(s * 0.14, s * 0.78), ui.canvas.Pt.new(s * 0.14, s * 0.26), st)
+            }
+            .Warning => {
+                c.line(ui.canvas.Pt.new(cx, s * 0.16), ui.canvas.Pt.new(s * 0.88, s * 0.82), st)
+                c.line(ui.canvas.Pt.new(s * 0.88, s * 0.82), ui.canvas.Pt.new(s * 0.12, s * 0.82), st)
+                c.line(ui.canvas.Pt.new(s * 0.12, s * 0.82), ui.canvas.Pt.new(cx, s * 0.16), st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.38), ui.canvas.Pt.new(cx, s * 0.60), st)
+                icon_dot(mut c, cx, s * 0.72, s * 0.04, color)
+            }
+            .HelpCircle => {
+                icon_circle(mut c, cx, cy, s * 0.38, st)
+                c.arc(ui.canvas.Pt.new(cx, s * 0.38), s * 0.12, 3.14159, 6.28318, st_thin)
+                c.line(ui.canvas.Pt.new(s * 0.62, s * 0.38), ui.canvas.Pt.new(cx, s * 0.56), st_thin)
+                icon_dot(mut c, cx, s * 0.70, s * 0.045, color)
+            }
+            .Link => {
+                c.arc(ui.canvas.Pt.new(s * 0.35, s * 0.58), s * 0.16, 1.57, 4.71, st)
+                c.line(ui.canvas.Pt.new(s * 0.35, s * 0.42), ui.canvas.Pt.new(s * 0.54, s * 0.42), st)
+                c.arc(ui.canvas.Pt.new(s * 0.65, s * 0.42), s * 0.16, -1.57, 1.57, st)
+                c.line(ui.canvas.Pt.new(s * 0.46, s * 0.58), ui.canvas.Pt.new(s * 0.65, s * 0.58), st)
+            }
+            .MoreVertical => {
+                icon_dot(mut c, cx, s * 0.24, s * 0.065, color)
+                icon_dot(mut c, cx, cy, s * 0.065, color)
+                icon_dot(mut c, cx, s * 0.76, s * 0.065, color)
+            }
+            .Palette => {
+                icon_circle(mut c, cx, cy, s * 0.36, st)
+                icon_dot(mut c, s * 0.36, s * 0.36, s * 0.06, color)
+                icon_dot(mut c, s * 0.58, s * 0.32, s * 0.06, color)
+                icon_dot(mut c, s * 0.64, s * 0.54, s * 0.06, color)
+                icon_dot(mut c, s * 0.40, s * 0.62, s * 0.06, color)
+            }
+            .Radio => {
+                icon_circle(mut c, cx, cy, s * 0.36, st)
+                icon_dot(mut c, cx, cy, s * 0.14, color)
+            }
+            .Send => {
+                c.tri_solid(
+                    ui.canvas.Pt.new(s * 0.16, s * 0.20),
+                    ui.canvas.Pt.new(s * 0.86, cy),
+                    ui.canvas.Pt.new(s * 0.32, cy),
+                    color,
+                    0u32,
+                )
+                c.tri_solid(
+                    ui.canvas.Pt.new(s * 0.16, s * 0.80),
+                    ui.canvas.Pt.new(s * 0.32, cy),
+                    ui.canvas.Pt.new(s * 0.86, cy),
+                    color,
+                    0u32,
+                )
+            }
+            .History => {
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.34, -2.5, 3.0, st)
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.22), ui.canvas.Pt.new(s * 0.18, s * 0.42), st)
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.42), ui.canvas.Pt.new(s * 0.38, s * 0.42), st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.32), ui.canvas.Pt.new(cx, cy), st_thin)
+                c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(s * 0.66, s * 0.60), st_thin)
+            }
+            .ExternalLink => {
+                c.line(ui.canvas.Pt.new(s * 0.46, s * 0.22), ui.canvas.Pt.new(s * 0.18, s * 0.22), st)
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.22), ui.canvas.Pt.new(s * 0.18, s * 0.82), st)
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.82), ui.canvas.Pt.new(s * 0.78, s * 0.82), st)
+                c.line(ui.canvas.Pt.new(s * 0.78, s * 0.82), ui.canvas.Pt.new(s * 0.78, s * 0.54), st)
+                c.line(ui.canvas.Pt.new(s * 0.48, s * 0.52), ui.canvas.Pt.new(s * 0.84, s * 0.16), st)
+                c.line(ui.canvas.Pt.new(s * 0.60, s * 0.16), ui.canvas.Pt.new(s * 0.84, s * 0.16), st)
+                c.line(ui.canvas.Pt.new(s * 0.84, s * 0.16), ui.canvas.Pt.new(s * 0.84, s * 0.40), st)
+            }
+            .Eye => {
+                c.quad_bezier(
+                    ui.canvas.Pt.new(s * 0.10, cy),
+                    ui.canvas.Pt.new(cx, s * 0.14),
+                    ui.canvas.Pt.new(s * 0.90, cy),
+                    st,
+                )
+                c.quad_bezier(
+                    ui.canvas.Pt.new(s * 0.10, cy),
+                    ui.canvas.Pt.new(cx, s * 0.86),
+                    ui.canvas.Pt.new(s * 0.90, cy),
+                    st,
+                )
+                icon_circle(mut c, cx, cy, s * 0.14, st)
+            }
+            .EyeOff => {
+                c.quad_bezier(
+                    ui.canvas.Pt.new(s * 0.10, cy),
+                    ui.canvas.Pt.new(cx, s * 0.14),
+                    ui.canvas.Pt.new(s * 0.90, cy),
+                    st_thin,
+                )
+                c.quad_bezier(
+                    ui.canvas.Pt.new(s * 0.10, cy),
+                    ui.canvas.Pt.new(cx, s * 0.86),
+                    ui.canvas.Pt.new(s * 0.90, cy),
+                    st_thin,
+                )
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.18), ui.canvas.Pt.new(s * 0.82, s * 0.82), st)
+            }
+            .Plug => {
+                c.line(ui.canvas.Pt.new(s * 0.36, s * 0.14), ui.canvas.Pt.new(s * 0.36, s * 0.38), st)
+                c.line(ui.canvas.Pt.new(s * 0.64, s * 0.14), ui.canvas.Pt.new(s * 0.64, s * 0.38), st)
+                icon_box(mut c, s * 0.24, s * 0.38, s * 0.52, s * 0.28, st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.66), ui.canvas.Pt.new(cx, s * 0.88), st)
+            }
+            .Shield => {
+                c.line(ui.canvas.Pt.new(cx, s * 0.12), ui.canvas.Pt.new(s * 0.82, s * 0.26), st)
+                c.line(ui.canvas.Pt.new(s * 0.82, s * 0.26), ui.canvas.Pt.new(s * 0.76, s * 0.60), st)
+                c.line(ui.canvas.Pt.new(s * 0.76, s * 0.60), ui.canvas.Pt.new(cx, s * 0.88), st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.88), ui.canvas.Pt.new(s * 0.24, s * 0.60), st)
+                c.line(ui.canvas.Pt.new(s * 0.24, s * 0.60), ui.canvas.Pt.new(s * 0.18, s * 0.26), st)
+                c.line(ui.canvas.Pt.new(s * 0.18, s * 0.26), ui.canvas.Pt.new(cx, s * 0.12), st)
+            }
+            .ChevronDown => {
+                c.line(ui.canvas.Pt.new(s * 0.22, s * 0.36), ui.canvas.Pt.new(cx, s * 0.66), st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.66), ui.canvas.Pt.new(s * 0.78, s * 0.36), st)
+            }
+            .ChevronUp => {
+                c.line(ui.canvas.Pt.new(s * 0.22, s * 0.64), ui.canvas.Pt.new(cx, s * 0.34), st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.34), ui.canvas.Pt.new(s * 0.78, s * 0.64), st)
+            }
+            .ChevronRight => {
+                c.line(ui.canvas.Pt.new(s * 0.36, s * 0.22), ui.canvas.Pt.new(s * 0.66, cy), st)
+                c.line(ui.canvas.Pt.new(s * 0.66, cy), ui.canvas.Pt.new(s * 0.36, s * 0.78), st)
+            }
+            .Info => {
+                icon_circle(mut c, cx, cy, s * 0.38, st)
+                c.line(ui.canvas.Pt.new(cx, s * 0.44), ui.canvas.Pt.new(cx, s * 0.72), st)
+                icon_dot(mut c, cx, s * 0.28, s * 0.045, color)
+            }
+        }
+    }
+}

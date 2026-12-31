@@ -1,0 +1,7 @@
+{
+  "allow": [
+    "unmarked_copy",
+    "swappable_str_params",
+    "sleep_in_test"
+  ]
+}

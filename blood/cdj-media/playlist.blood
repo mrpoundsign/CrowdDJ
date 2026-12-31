@@ -1,0 +1,555 @@
+namespace cdj_media
+
+// YouTube / YouTube Music playlist ID parsing, InnerTube `/youtubei/v1/browse`
+// and `/youtubei/v1/next` response parsing, and continuation pagination.
+// Direct port of internal/media/playlist.go.
+
+pub const MAX_PLAYLIST_PAGES: u64 = 25u64
+pub const MAX_PLAYLIST_TRACKS: u64 = 2500u64
+
+fn is_playlist_id_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '-'
+}
+
+pub fn is_valid_playlist_id(s: str) -> bool {
+    if (s.len() < 2u64 || s.len() > 128u64) {
+        return false
+    }
+    for i in 0..s.len() {
+        if (!is_playlist_id_char(s.byte(i))) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn strip_vl_prefix(id: str) -> str {
+    if (id.len() > 2u64 && id.starts_with("VL")) {
+        id[2..id.len()].clone()
+    } else {
+        id.clone()
+    }
+}
+
+pub fn playlist_browse_id(playlist_id: str) -> str {
+    if (playlist_id.starts_with("VL")
+        || playlist_id.starts_with("MPREb_")
+        || playlist_id.starts_with("FE")) {
+        playlist_id.clone()
+    } else {
+        "VL$playlist_id"
+    }
+}
+
+// Extracts `(playlist_id, prefer_music)` from a URL, query fragment, or bare playlist ID.
+pub fn extract_playlist_id(raw: str) -> Option<(str, bool)> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    let looks_like_url = low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("music.youtube.com/")
+        || low.starts_with("www.youtube.com/")
+        || low.starts_with("youtube.com/")
+        || low.starts_with("m.youtube.com/")
+        || low.starts_with("youtu.be/")
+
+    let playlist_id = ""
+    let prefer_music = false
+
+    if (looks_like_url) {
+        let target = if (low.starts_with("http://") || low.starts_with("https://")) {
+            trimmed.clone()
+        } else {
+            "https://$trimmed"
+        }
+        let u = cdj_tls.parse_url(target)?
+        if (std.text.ascii_lower_str(u.host) == "music.youtube.com") {
+            prefer_music = true
+        }
+        if (extract_query_param(target, "list") is .Some(lv)) {
+            playlist_id = lv
+        }
+        if (playlist_id.is_empty() && u.path.starts_with("/browse/")) {
+            let rest = u.path[8..u.path.len()].clone()
+            let end = rest.len()
+            let si = rest.find("/") catch { NotFound => rest.len() }
+            if (si < end) { end = si }
+            let qi = rest.find("?") catch { NotFound => rest.len() }
+            if (qi < end) { end = qi }
+            let seg = rest[0..end].trim()
+            if (seg.starts_with("VL") || seg.starts_with("MPREb_") || seg.starts_with("FEmusic_")) {
+                playlist_id = seg
+            }
+        }
+    } else if (trimmed.contains("list=")) {
+        let q = try {
+            let qi = trimmed.find("?")?
+            trimmed[(qi + 1u64)..trimmed.len()].clone()
+        } catch {
+            NotFound => trimmed.clone()
+        }
+        if (extract_query_param("?$q", "list") is .Some(lv)) {
+            playlist_id = lv
+        }
+    } else {
+        playlist_id = trimmed
+    }
+
+    if (!is_valid_playlist_id(playlist_id)) {
+        return .None
+    }
+    let core = strip_vl_prefix(playlist_id)
+    if (core.starts_with("RDTMAK5uy_")
+        || core.starts_with("RDCLAK5uy_")
+        || core.starts_with("OLAK5uy_")
+        || core.starts_with("MPREb_")
+        || core.starts_with("FEmusic_")
+        || core == "LM") {
+        prefer_music = true
+    }
+    .Some((playlist_id, prefer_music))
+}
+
+fn json_text(v: view std.json.Value) -> str {
+    if (v.as_str() is .Some(s)) {
+        return s.trim()
+    }
+    if (v.get_view("simpleText") is .Some(st)) {
+        if (st.as_str() is .Some(s)) { return s.trim() }
+    }
+    if (v.get_view("content") is .Some(cv)) {
+        if (cv.as_str() is .Some(s)) { return s.trim() }
+    }
+    if (v.get_view("runs") is .Some(runs) && runs.is_array()) {
+        let out = ""
+        for i in 0..runs.len() {
+            if (runs.at_view(i) is .Some(r)) {
+                if (r.get_view("text") is .Some(tv)) {
+                    if (tv.as_str() is .Some(ts)) {
+                        out.push(ts)
+                    }
+                }
+            }
+        }
+        return out.trim()
+    }
+    ""
+}
+
+fn parse_duration_text_ms(text: str) -> i64 {
+    let t = text.trim()
+    if (t.is_empty()) { return 0 }
+    let parts = t.split(":")
+    if (parts.len() == 2u64) {
+        let m = std.num.parse_i64(parts[0].trim()) ?? 0
+        let s = std.num.parse_i64(parts[1].trim()) ?? 0
+        return (m * 60 + s) * 1000
+    }
+    if (parts.len() == 3u64) {
+        let h = std.num.parse_i64(parts[0].trim()) ?? 0
+        let m = std.num.parse_i64(parts[1].trim()) ?? 0
+        let s = std.num.parse_i64(parts[2].trim()) ?? 0
+        return (h * 3600 + m * 60 + s) * 1000
+    }
+    0
+}
+
+fn best_thumb_array(arr: view std.json.Value, video_id: str) -> str {
+    let best_url = ""
+    let best_w: i64 = 0
+    if (arr.is_array()) {
+        for i in 0..arr.len() {
+            if (arr.at_view(i) is .Some(item)) {
+                let u = if (item.get_view("url") is .Some(uv)) { uv.as_str() ?? "" } else { "" }
+                let w = if (item.get_view("width") is .Some(wv)) { wv.as_i64() ?? 0 } else { 0 }
+                if (!u.is_empty() && w >= best_w) {
+                    best_w = w
+                    best_url = u
+                }
+            }
+        }
+    }
+    if (best_url.is_empty() && !video_id.is_empty()) {
+        return "https://i.ytimg.com/vi/$video_id/hqdefault.jpg"
+    }
+    best_url
+}
+
+fn parse_playlist_video_renderer(pvr: view std.json.Value, now_ms: i64) -> Option<cdj_config.Track> {
+    let vid = if (pvr.get_view("videoId") is .Some(v)) { v.as_str() ?? "" } else { "" }
+    if (!is_valid_video_id(vid)) { return .None }
+    let title = if (pvr.get_view("title") is .Some(tv)) { json_text(tv) } else { "" }
+    let artist = if (pvr.get_view("shortBylineText") is .Some(av)) { json_text(av) } else { "" }
+    let dur_ms: i64 = if (pvr.get_view("lengthSeconds") is .Some(ls)) {
+        let s = ls.as_str() ?? ""
+        (std.num.parse_i64(s) ?? 0) * 1000
+    } else if (pvr.get_view("lengthText") is .Some(lt)) {
+        parse_duration_text_ms(json_text(lt))
+    } else {
+        0
+    }
+    let thumb = if (pvr.get_view("thumbnail") is .Some(th)) {
+        if (th.get_view("thumbnails") is .Some(arr)) { best_thumb_array(arr, vid) } else { "https://i.ytimg.com/vi/$vid/hqdefault.jpg" }
+    } else {
+        "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+    }
+    .Some(cdj_config.Track {
+        id: vid.clone(),
+        title: title,
+        artist: artist,
+        duration_ms: dur_ms,
+        thumbnail_url: thumb,
+        webpage_url: "https://www.youtube.com/watch?v=$vid",
+        requester: "Backup Playlist",
+        is_backup: true,
+        added_at_ms: now_ms,
+    })
+}
+
+fn parse_music_responsive_item(mri: view std.json.Value, now_ms: i64) -> Option<cdj_config.Track> {
+    let vid = ""
+    if (mri.get_view("playlistItemData") is .Some(pid)) {
+        if (pid.get_view("videoId") is .Some(v)) { vid = v.as_str() ?? "" }
+    }
+    if (vid.is_empty()) {
+        if (mri.get_view("overlay") is .Some(ov)) {
+            if (ov.get_view("musicItemThumbnailOverlayRenderer") is .Some(tr)) {
+                if (tr.get_view("content") is .Some(c)) {
+                    if (c.get_view("musicPlayButtonRenderer") is .Some(pb)) {
+                        if (pb.get_view("playNavigationEndpoint") is .Some(ne)) {
+                            if (ne.get_view("watchEndpoint") is .Some(we)) {
+                                if (we.get_view("videoId") is .Some(v)) { vid = v.as_str() ?? "" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!is_valid_video_id(vid)) { return .None }
+    let title = ""
+    let artist = ""
+    if (mri.get_view("flexColumns") is .Some(cols) && cols.is_array()) {
+        if (cols.at_view(0u64) is .Some(c0)) {
+            if (c0.get_view("musicResponsiveListItemFlexColumnRenderer") is .Some(fr)) {
+                if (fr.get_view("text") is .Some(tv)) { title = json_text(tv) }
+            }
+        }
+        if (cols.at_view(1u64) is .Some(c1)) {
+            if (c1.get_view("musicResponsiveListItemFlexColumnRenderer") is .Some(fr)) {
+                if (fr.get_view("text") is .Some(tv)) { artist = json_text(tv) }
+            }
+        }
+    }
+    let dur_ms: i64 = 0
+    if (mri.get_view("fixedColumns") is .Some(fcols) && fcols.is_array()) {
+        if (fcols.at_view(0u64) is .Some(fc)) {
+            if (fc.get_view("musicResponsiveListItemFixedColumnRenderer") is .Some(fr)) {
+                if (fr.get_view("text") is .Some(tv)) { dur_ms = parse_duration_text_ms(json_text(tv)) }
+            }
+        }
+    }
+    let thumb = "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+    if (mri.get_view("thumbnail") is .Some(th)) {
+        if (th.get_view("musicThumbnailRenderer") is .Some(mtr)) {
+            if (mtr.get_view("thumbnail") is .Some(inner)) {
+                if (inner.get_view("thumbnails") is .Some(arr)) { thumb = best_thumb_array(arr, vid) }
+            }
+        }
+    }
+    .Some(cdj_config.Track {
+        id: vid.clone(),
+        title: title,
+        artist: artist,
+        duration_ms: dur_ms,
+        thumbnail_url: thumb,
+        webpage_url: "https://www.youtube.com/watch?v=$vid",
+        requester: "Backup Playlist",
+        is_backup: true,
+        added_at_ms: now_ms,
+    })
+}
+
+fn collect_playlist_items(v: view std.json.Value, now_ms: i64, mut seen: Set<str>, mut tracks: Vec<cdj_config.Track>) -> str {
+    let cont_token = ""
+    if (v.is_array()) {
+        for i in 0..v.len() {
+            if (v.at_view(i) is .Some(item)) {
+                let tok = collect_playlist_items(item, now_ms, mut seen, mut tracks)
+                if (!tok.is_empty()) { cont_token = tok }
+            }
+        }
+        return cont_token
+    }
+    if (!v.is_object()) {
+        return ""
+    }
+    if (v.get_view("playlistVideoRenderer") is .Some(pvr)) {
+        if (parse_playlist_video_renderer(pvr, now_ms) is .Some(t)) {
+            if (!seen.contains(t.id)) {
+                let _ = seen.insert(t.id.clone())
+                tracks.push(cdj_config.clone_track(t))
+            }
+        }
+        return ""
+    }
+    if (v.get_view("playlistPanelVideoRenderer") is .Some(ppvr)) {
+        if (parse_playlist_video_renderer(ppvr, now_ms) is .Some(t)) {
+            if (!seen.contains(t.id)) {
+                let _ = seen.insert(t.id.clone())
+                tracks.push(cdj_config.clone_track(t))
+            }
+        }
+        return ""
+    }
+    if (v.get_view("musicResponsiveListItemRenderer") is .Some(mri)) {
+        if (parse_music_responsive_item(mri, now_ms) is .Some(t)) {
+            if (!seen.contains(t.id)) {
+                let _ = seen.insert(t.id.clone())
+                tracks.push(cdj_config.clone_track(t))
+            }
+        }
+        return ""
+    }
+    if (v.get_view("continuationItemRenderer") is .Some(cir)) {
+        if (cir.get_view("continuationEndpoint") is .Some(ce)) {
+            if (ce.get_view("continuationCommand") is .Some(cc)) {
+                if (cc.get_view("token") is .Some(tv)) {
+                    let s = tv.as_str() ?? ""
+                    if (!s.is_empty()) { return s }
+                }
+            }
+        }
+        return ""
+    }
+    if (v.get_view("nextContinuationData") is .Some(ncd)) {
+        if (ncd.get_view("continuation") is .Some(cv)) {
+            let s = cv.as_str() ?? ""
+            if (!s.is_empty()) { return s }
+        }
+        return ""
+    }
+    // Walk nested browse/continuation containers.
+    let keys: Vec<str> = [
+        "contents",
+        "twoColumnBrowseResultsRenderer",
+        "singleColumnBrowseResultsRenderer",
+        "secondaryContents",
+        "tabs",
+        "tabRenderer",
+        "content",
+        "sectionListRenderer",
+        "musicPlaylistShelfRenderer",
+        "musicShelfRenderer",
+        "playlistVideoListRenderer",
+        "itemSectionRenderer",
+        "onResponseReceivedActions",
+        "appendContinuationItemsAction",
+        "reloadContinuationItemsCommand",
+        "continuationItems",
+        "continuationContents",
+        "musicPlaylistShelfContinuation",
+        "playlistVideoListContinuation",
+        "musicShelfContinuation",
+        "sectionListContinuation",
+        "continuations",
+        "singleColumnMusicWatchNextResultsRenderer",
+        "tabbedRenderer",
+        "watchNextTabbedResultsRenderer",
+        "musicQueueRenderer",
+        "playlistPanelRenderer",
+        "twoColumnWatchNextResults",
+        "playlist",
+    ]
+    for k in keys {
+        if (v.get_view(k) is .Some(child)) {
+            let tok = collect_playlist_items(child, now_ms, mut seen, mut tracks)
+            if (!tok.is_empty()) { cont_token = tok }
+        }
+    }
+    cont_token
+}
+
+fn parse_browse_alert(root: view std.json.Value) -> str {
+    if (root.get_view("alerts") is .Some(alerts) && alerts.is_array()) {
+        for i in 0..alerts.len() {
+            if (alerts.at_view(i) is .Some(al)) {
+                if (al.get_view("alertRenderer") is .Some(ar)) {
+                    let typ = if (ar.get_view("type") is .Some(tv)) { tv.as_str() ?? "" } else { "" }
+                    if (std.text.ascii_upper_str(typ) == "ERROR") {
+                        if (ar.get_view("text") is .Some(tx)) {
+                            let msg = json_text(tx)
+                            if (!msg.is_empty()) { return msg }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (root.get_view("error") is .Some(err_obj)) {
+        if (err_obj.get_view("message") is .Some(mv)) {
+            let msg = mv.as_str() ?? ""
+            if (!msg.trim().is_empty()) { return msg.trim() }
+        }
+    }
+    ""
+}
+
+// Parses an InnerTube `/youtubei/v1/browse` response (initial or continuation page).
+// Returns `(tracks, next_continuation_token, api_error_alert)`.
+pub fn parse_browse_response(json_str: str, now_ms: i64) -> (Vec<cdj_config.Track>, str, str) {
+    let root = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => return ([], "", "invalid browse JSON")
+    }
+    let seen: Set<str> = Set.new()
+    let tracks: Vec<cdj_config.Track> = []
+    let token = collect_playlist_items(root, now_ms, mut seen, mut tracks)
+    let alert = if (tracks.len() == 0u64) { parse_browse_alert(root) } else { "" }
+    (tracks, token, alert)
+}
+
+pub fn build_browse_request_json(spec: InnerTubeClient, browse_id: str, continuation: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_object("context") { mw =>
+        mw.field_object("client") { cw =>
+            cw.field_str("hl", "en")
+            cw.field_str("gl", "US")
+            cw.field_str("clientName", spec.name)
+            cw.field_str("clientVersion", spec.version)
+        }
+    }
+    if (!continuation.is_empty()) {
+        w.field_str("continuation", continuation)
+    } else {
+        w.field_str("browseId", browse_id)
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+pub fn build_next_playlist_request_json(spec: InnerTubeClient, playlist_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_object("context") { mw =>
+        mw.field_object("client") { cw =>
+            cw.field_str("hl", "en")
+            cw.field_str("gl", "US")
+            cw.field_str("clientName", spec.name)
+            cw.field_str("clientVersion", spec.version)
+        }
+    }
+    w.field_str("playlistId", playlist_id)
+    w.field_bool("enablePersistentPlaylistPanel", true)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+fn fetch_playlist_via_browse(
+    spec: InnerTubeClient,
+    browse_id: str,
+    cookies: [cdj_ytauth.StoredCookie],
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<Vec<cdj_config.Track>, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let host = if (spec.origin.contains("music.youtube.com")) { "music.youtube.com" } else { "www.youtube.com" }
+    let url = "${spec.origin}/youtubei/v1/browse?prettyPrint=false"
+    let hdrs = build_innertube_headers(spec, host, cookies, now_sec)
+
+    let init_body = build_browse_request_json(spec, browse_id, "")
+    let resp = cdj_tls.http_request("POST", url, hdrs.view_of(), init_body)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("innertube browse ${spec.name} HTTP ${resp.status}")
+    }
+    let (tracks, token, alert) = parse_browse_response(resp.body, now_ms)
+    if (tracks.len() == 0u64 && !alert.is_empty()) {
+        return .Err(alert)
+    }
+
+    let seen_ids: Set<str> = Set.new()
+    for t in tracks {
+        let _ = seen_ids.insert(t.id.clone())
+    }
+    let seen_tokens: Set<str> = Set.new()
+    let page: u64 = 1u64
+    let cur_tok = token
+    while (!cur_tok.is_empty() && page < MAX_PLAYLIST_PAGES && tracks.len() < MAX_PLAYLIST_TRACKS) {
+        if (seen_tokens.contains(cur_tok)) { break }
+        let _ = seen_tokens.insert(cur_tok.clone())
+        page += 1u64
+        let cont_body = build_browse_request_json(spec, "", cur_tok)
+        let cont_resp = match (cdj_tls.http_request("POST", url, hdrs.view_of(), cont_body)) {
+            .Ok(r) => r
+            .Err(e) => {
+                if (tracks.len() > 0u64) { break }
+                return .Err(e)
+            }
+        }
+        if (cont_resp.status < 200 || cont_resp.status >= 300) {
+            if (tracks.len() > 0u64) { break }
+            return .Err("innertube browse continuation HTTP ${cont_resp.status}")
+        }
+        let (more, next_tok, _) = parse_browse_response(cont_resp.body, now_ms)
+        for t in more {
+            if (!seen_ids.contains(t.id)) {
+                let _ = seen_ids.insert(t.id.clone())
+                tracks.push(cdj_config.clone_track(t))
+            }
+        }
+        cur_tok = next_tok
+    }
+    .Ok(tracks)
+}
+
+// Fetches all tracks from a YouTube or YouTube Music playlist URL/ID with continuation pagination.
+pub fn fetch_playlist(
+    playlist_url: str,
+    cookies: [cdj_ytauth.StoredCookie],
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<Vec<cdj_config.Track>, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let .Some((playlist_id, prefer_music)) = extract_playlist_id(playlist_url) else {
+        return .Err("invalid playlist ID or URL")
+    }
+    let browse_id = playlist_browse_id(playlist_id)
+    let next_id = strip_vl_prefix(playlist_id)
+    let clients: Vec<InnerTubeClient> = if (prefer_music) {
+        [client_web_remix(), client_web()]
+    } else {
+        [client_web(), client_web_remix()]
+    }
+    let last_err = "no tracks found in playlist"
+    for spec in clients {
+        match (fetch_playlist_via_browse(spec, browse_id, cookies, now_sec, now_ms)) {
+            .Ok(tracks) => {
+                if (tracks.len() > 0u64) {
+                    return .Ok(tracks)
+                }
+            }
+            .Err(e) => { last_err = e }
+        }
+    }
+    if (std.text.ascii_upper_str(next_id).starts_with("RD")) {
+        for spec in clients {
+            let host = if (spec.origin.contains("music.youtube.com")) { "music.youtube.com" } else { "www.youtube.com" }
+            let url = "${spec.origin}/youtubei/v1/next?prettyPrint=false"
+            let hdrs = build_innertube_headers(spec, host, cookies, now_sec)
+            let body = build_next_playlist_request_json(spec, next_id)
+            if (cdj_tls.http_request("POST", url, hdrs.view_of(), body) is .Ok(resp)) {
+                if (resp.status >= 200 && resp.status < 300) {
+                    let (tracks, _, _) = parse_browse_response(resp.body, now_ms)
+                    if (tracks.len() > 0u64) {
+                        return .Ok(tracks)
+                    }
+                }
+            }
+        }
+    }
+    .Err("fetch playlist: $last_err")
+}

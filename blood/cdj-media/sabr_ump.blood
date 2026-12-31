@@ -1,0 +1,768 @@
+namespace cdj_media
+
+// YouTube UMP (Universal Media Protocol) varint/part parser and SABR protobuf codecs.
+// Direct port of internal/media/sabr_ump.go.
+
+pub const UMP_PART_MEDIA_HEADER: u32 = 20u32
+pub const UMP_PART_MEDIA: u32 = 21u32
+pub const UMP_PART_MEDIA_END: u32 = 22u32
+pub const UMP_PART_NEXT_REQUEST_POLICY: u32 = 35u32
+pub const UMP_PART_FORMAT_INIT_METADATA: u32 = 42u32
+pub const UMP_PART_SABR_REDIRECT: u32 = 43u32
+pub const UMP_PART_SABR_ERROR: u32 = 44u32
+pub const UMP_PART_RELOAD_PLAYER_RESPONSE: u32 = 46u32
+pub const UMP_PART_SABR_CONTEXT_UPDATE: u32 = 57u32
+pub const UMP_PART_STREAM_PROTECTION_STATUS: u32 = 58u32
+pub const UMP_PART_SABR_CONTEXT_SENDING_POLICY: u32 = 59u32
+pub const UMP_PART_END_OF_TRACK: u32 = 62u32
+
+pub const MAX_UMP_PART_SIZE: u64 = 67108864u64
+
+const PROTO_WIRE_VARINT: u8 = 0u8
+const PROTO_WIRE_FIXED64: u8 = 1u8
+const PROTO_WIRE_BYTES: u8 = 2u8
+const PROTO_WIRE_FIXED32: u8 = 5u8
+
+const ENABLED_TRACK_TYPE_AUDIO: i64 = 1
+pub const SABR_CONTEXT_WRITE_KEEP_EXISTING: i32 = 2
+
+fn copy_slice_vec(sl: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(sl.len())
+    for i in 0..sl.len() {
+        out.push(sl[i])
+    }
+    out
+}
+
+fn slice_to_utf8(sl: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(sl.len())
+    for i in 0..sl.len() {
+        b.push_byte(sl[i])
+    }
+    b.to_str() ?? ""
+}
+
+// Decodes YouTube's custom 1-to-5 byte UMP varint, returning `(value, bytes_consumed)`.
+pub fn read_ump_varint(b: [u8]) -> Option<(u32, u64)> {
+    let n = b.len()
+    if (n == 0u64) {
+        return .None
+    }
+    let b0 = b[0]
+    if (b0 < 128u8) {
+        return .Some((b0.to_u32(), 1u64))
+    }
+    if (b0 < 192u8) {
+        if (n < 2u64) { return .None }
+        let v = (b0 & 0x3Fu8).to_u32() | (b[1].to_u32() << 6)
+        return .Some((v, 2u64))
+    }
+    if (b0 < 224u8) {
+        if (n < 3u64) { return .None }
+        let v = (b0 & 0x1Fu8).to_u32() | (b[1].to_u32() << 5) | (b[2].to_u32() << 13)
+        return .Some((v, 3u64))
+    }
+    if (b0 < 240u8) {
+        if (n < 4u64) { return .None }
+        let v = (b0 & 0x0Fu8).to_u32()
+            | (b[1].to_u32() << 4)
+            | (b[2].to_u32() << 12)
+            | (b[3].to_u32() << 20)
+        return .Some((v, 4u64))
+    }
+    if (n < 5u64) {
+        return .None
+    }
+    let v = b[1].to_u32()
+        | (b[2].to_u32() << 8)
+        | (b[3].to_u32() << 16)
+        | (b[4].to_u32() << 24)
+    .Some((v, 5u64))
+}
+
+// Encodes a u32 as a UMP varint into dst (handy for tests and fixtures).
+pub fn append_ump_varint(mut dst: Vec<u8>, v: u32) {
+    if (v < 128u32) {
+        dst.push(v.to_u8())
+    } else if (v < 16384u32) {
+        dst.push((0x80u32 | (v & 0x3Fu32)).to_u8())
+        dst.push(((v >> 6) & 0xFFu32).to_u8())
+    } else if (v < 2097152u32) {
+        dst.push((0xC0u32 | (v & 0x1Fu32)).to_u8())
+        dst.push(((v >> 5) & 0xFFu32).to_u8())
+        dst.push(((v >> 13) & 0xFFu32).to_u8())
+    } else if (v < 268435456u32) {
+        dst.push((0xE0u32 | (v & 0x0Fu32)).to_u8())
+        dst.push(((v >> 4) & 0xFFu32).to_u8())
+        dst.push(((v >> 12) & 0xFFu32).to_u8())
+        dst.push(((v >> 20) & 0xFFu32).to_u8())
+    } else {
+        dst.push(0xF0u8)
+        dst.push((v & 0xFFu32).to_u8())
+        dst.push(((v >> 8) & 0xFFu32).to_u8())
+        dst.push(((v >> 16) & 0xFFu32).to_u8())
+        dst.push(((v >> 24) & 0xFFu32).to_u8())
+    }
+}
+
+// Parses sequential `(part_type, payload)` UMP frames from a complete buffer.
+pub fn parse_ump_parts(buf: [u8]) -> Result<Vec<(u32, Vec<u8>)>, str> {
+    let out: Vec<(u32, Vec<u8>)> = []
+    let off: u64 = 0u64
+    let n = buf.len()
+    while (off < n) {
+        let .Some((part_type, tn)) = read_ump_varint(buf[off..n]) else {
+            return .Err("truncated UMP part type")
+        }
+        off += tn
+        let .Some((part_size_u32, sn)) = read_ump_varint(buf[off..n]) else {
+            return .Err("truncated UMP part size")
+        }
+        off += sn
+        let part_size = part_size_u32.to_u64()
+        if (part_size > MAX_UMP_PART_SIZE) {
+            return .Err("UMP part size too large: $part_size")
+        }
+        if (off + part_size > n) {
+            return .Err("truncated UMP part payload (type=$part_type size=$part_size)")
+        }
+        let payload = copy_slice_vec(buf[off..(off + part_size)])
+        off += part_size
+        out.push((part_type, payload))
+    }
+    .Ok(out)
+}
+
+pub fn read_proto_varint(b: [u8]) -> Option<(u64, u64)> {
+    let v: u64 = 0u64
+    let limit = std.num.min<u64>(b.len(), 10u64)
+    for i in 0..limit {
+        let c = b[i]
+        v |= (c & 0x7Fu8).to_u64() << (7u64 * i)
+        if ((c & 0x80u8) == 0u8) {
+            return .Some((v, i + 1u64))
+        }
+    }
+    .None
+}
+
+pub fn append_proto_varint(mut dst: Vec<u8>, v_in: u64) {
+    let v = v_in
+    while (v >= 0x80u64) {
+        dst.push(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v >>= 7
+    }
+    dst.push(v.to_u8())
+}
+
+pub fn append_proto_tag(mut dst: Vec<u8>, field_num: u32, wire_type: u8) {
+    let tag = (field_num.to_u64() << 3) | wire_type.to_u64()
+    append_proto_varint(mut dst, tag)
+}
+
+pub fn append_proto_varint_field(mut dst: Vec<u8>, field_num: u32, v: u64) {
+    append_proto_tag(mut dst, field_num, PROTO_WIRE_VARINT)
+    append_proto_varint(mut dst, v)
+}
+
+pub fn append_proto_bytes_field(mut dst: Vec<u8>, field_num: u32, payload: [u8]) {
+    append_proto_tag(mut dst, field_num, PROTO_WIRE_BYTES)
+    append_proto_varint(mut dst, payload.len())
+    for i in 0..payload.len() {
+        dst.push(payload[i])
+    }
+}
+
+pub fn append_proto_string_field(mut dst: Vec<u8>, field_num: u32, s: str) {
+    let b = std.bytes.of_str(s)
+    append_proto_bytes_field(mut dst, field_num, b.view_of())
+}
+
+pub struct ProtoField {
+    pub field_num: u32
+    pub wire_type: u8
+    pub varint: u64
+    pub payload: Vec<u8>
+    pub full_raw: Vec<u8>
+}
+
+pub fn walk_proto_fields(data: [u8]) -> Result<Vec<ProtoField>, str> {
+    let out: Vec<ProtoField> = []
+    let off: u64 = 0u64
+    let n = data.len()
+    while (off < n) {
+        let start = off
+        let .Some((tag, tn)) = read_proto_varint(data[off..n]) else {
+            return .Err("invalid protobuf field tag")
+        }
+        if (tag == 0u64) {
+            return .Err("invalid protobuf field tag 0")
+        }
+        off += tn
+        let field_num = (tag >> 3).to_u32()
+        let wire_type = (tag & 0x07u64).to_u8()
+        let varint: u64 = 0u64
+        let payload: Vec<u8> = []
+        if (wire_type == PROTO_WIRE_VARINT) {
+            let .Some((val, vn)) = read_proto_varint(data[off..n]) else {
+                return .Err("truncated varint for field $field_num")
+            }
+            varint = val
+            off += vn
+        } else if (wire_type == PROTO_WIRE_FIXED64) {
+            if (off + 8u64 > n) {
+                return .Err("truncated fixed64 for field $field_num")
+            }
+            payload = copy_slice_vec(data[off..(off + 8u64)])
+            off += 8u64
+        } else if (wire_type == PROTO_WIRE_BYTES) {
+            let .Some((l, ln)) = read_proto_varint(data[off..n]) else {
+                return .Err("truncated length for field $field_num")
+            }
+            off += ln
+            if (l > n - off) {
+                return .Err("truncated bytes for field $field_num")
+            }
+            payload = copy_slice_vec(data[off..(off + l)])
+            off += l
+        } else if (wire_type == PROTO_WIRE_FIXED32) {
+            if (off + 4u64 > n) {
+                return .Err("truncated fixed32 for field $field_num")
+            }
+            payload = copy_slice_vec(data[off..(off + 4u64)])
+            off += 4u64
+        } else {
+            return .Err("unsupported protobuf wire type $wire_type for field $field_num")
+        }
+        out.push(ProtoField {
+            field_num: field_num,
+            wire_type: wire_type,
+            varint: varint,
+            payload: payload,
+            full_raw: copy_slice_vec(data[start..off]),
+        })
+    }
+    .Ok(out)
+}
+
+@derive(std.Eq, Show)
+pub struct SabrFormatId {
+    pub itag: i32 = 0
+    pub last_modified: u64 = 0u64
+    pub xtags: str = ""
+}
+
+pub fn clone_format_id(f: SabrFormatId) -> SabrFormatId {
+    SabrFormatId {
+        itag: f.itag,
+        last_modified: f.last_modified,
+        xtags: f.xtags.clone(),
+    }
+}
+
+pub fn SabrFormatId.encode(f: SabrFormatId) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if (f.itag != 0) {
+        append_proto_varint_field(mut out, 1u32, f.itag.to_u32().to_u64())
+    }
+    if (f.last_modified != 0u64) {
+        append_proto_varint_field(mut out, 2u32, f.last_modified)
+    }
+    if (!f.xtags.is_empty()) {
+        append_proto_string_field(mut out, 3u32, f.xtags)
+    }
+    out
+}
+
+pub fn decode_sabr_format_id(data: [u8]) -> Result<SabrFormatId, str> {
+    let fid = SabrFormatId {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 1u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            fid.itag = f.varint.to_i32()
+        } else if (f.field_num == 2u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            fid.last_modified = f.varint
+        } else if (f.field_num == 3u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            fid.xtags = slice_to_utf8(f.payload.view_of())
+        }
+    }
+    .Ok(fid)
+}
+
+@derive(std.Eq, Show)
+pub struct SabrTimeRange {
+    pub start_ticks: i64 = 0
+    pub duration_ticks: i64 = 0
+    pub timescale: i32 = 0
+}
+
+pub fn SabrTimeRange.encode(tr: SabrTimeRange) -> Vec<u8> {
+    let out: Vec<u8> = []
+    append_proto_varint_field(mut out, 1u32, tr.start_ticks.to_u64())
+    append_proto_varint_field(mut out, 2u32, tr.duration_ticks.to_u64())
+    append_proto_varint_field(mut out, 3u32, tr.timescale.to_u32().to_u64())
+    out
+}
+
+pub fn decode_sabr_time_range(data: [u8]) -> Result<SabrTimeRange, str> {
+    let tr = SabrTimeRange {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.wire_type != PROTO_WIRE_VARINT) { continue }
+        if (f.field_num == 1u32) { tr.start_ticks = f.varint.to_i64() }
+        else if (f.field_num == 2u32) { tr.duration_ticks = f.varint.to_i64() }
+        else if (f.field_num == 3u32) { tr.timescale = f.varint.to_i32() }
+    }
+    .Ok(tr)
+}
+
+pub struct SabrBufferedRange {
+    pub format_id: SabrFormatId
+    pub start_time_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub start_segment_index: i32 = 0
+    pub end_segment_index: i32 = 0
+}
+
+pub fn SabrBufferedRange.encode(br: SabrBufferedRange) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fid_b = br.format_id.encode()
+    append_proto_bytes_field(mut out, 1u32, fid_b.view_of())
+    append_proto_varint_field(mut out, 2u32, br.start_time_ms.to_u64())
+    append_proto_varint_field(mut out, 3u32, br.duration_ms.to_u64())
+    append_proto_varint_field(mut out, 4u32, br.start_segment_index.to_u32().to_u64())
+    append_proto_varint_field(mut out, 5u32, br.end_segment_index.to_u32().to_u64())
+    let tr = SabrTimeRange {
+        start_ticks: br.start_time_ms,
+        duration_ticks: br.duration_ms,
+        timescale: 1000,
+    }
+    let tr_b = tr.encode()
+    append_proto_bytes_field(mut out, 6u32, tr_b.view_of())
+    out
+}
+
+pub struct SabrFormatInitMetadata {
+    pub video_id: str = ""
+    pub format_id: SabrFormatId = SabrFormatId {}
+    pub end_time_ms: i64 = 0
+    pub end_segment_num: i32 = 0
+    pub mime_type: str = ""
+    pub end_time_ticks: i64 = 0
+    pub end_time_timescale: i32 = 0
+}
+
+pub fn decode_sabr_format_init_metadata(data: [u8]) -> Result<SabrFormatInitMetadata, str> {
+    let meta = SabrFormatInitMetadata {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 1u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            meta.video_id = slice_to_utf8(f.payload.view_of())
+        } else if (f.field_num == 2u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            meta.format_id = decode_sabr_format_id(f.payload.view_of())?
+        } else if (f.field_num == 3u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            meta.end_time_ms = f.varint.to_i64()
+        } else if (f.field_num == 4u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            meta.end_segment_num = f.varint.to_i32()
+        } else if (f.field_num == 5u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            meta.mime_type = slice_to_utf8(f.payload.view_of())
+        } else if (f.field_num == 9u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            meta.end_time_ticks = f.varint.to_i64()
+        } else if (f.field_num == 10u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            meta.end_time_timescale = f.varint.to_i32()
+        }
+    }
+    .Ok(meta)
+}
+
+pub struct SabrMediaHeader {
+    pub header_id: u32 = 0u32
+    pub video_id: str = ""
+    pub itag: i32 = 0
+    pub lmt: u64 = 0u64
+    pub xtags: str = ""
+    pub is_init_segment: bool = false
+    pub segment_num: i32 = 0
+    pub start_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub format_id: SabrFormatId = SabrFormatId {}
+    pub segment_length_bytes: i64 = 0
+    pub time_range: SabrTimeRange = SabrTimeRange {}
+    pub has_time_range: bool = false
+}
+
+pub fn clone_media_header(mh: SabrMediaHeader) -> SabrMediaHeader {
+    SabrMediaHeader {
+        header_id: mh.header_id,
+        video_id: mh.video_id.clone(),
+        itag: mh.itag,
+        lmt: mh.lmt,
+        xtags: mh.xtags.clone(),
+        is_init_segment: mh.is_init_segment,
+        segment_num: mh.segment_num,
+        start_ms: mh.start_ms,
+        duration_ms: mh.duration_ms,
+        format_id: clone_format_id(mh.format_id),
+        segment_length_bytes: mh.segment_length_bytes,
+        time_range: SabrTimeRange {
+            start_ticks: mh.time_range.start_ticks,
+            duration_ticks: mh.time_range.duration_ticks,
+            timescale: mh.time_range.timescale,
+        },
+        has_time_range: mh.has_time_range,
+    }
+}
+
+pub fn SabrMediaHeader.effective_itag(mh: SabrMediaHeader) -> i32 {
+    if (mh.format_id.itag != 0) { mh.format_id.itag } else { mh.itag }
+}
+
+pub fn SabrMediaHeader.effective_xtags(mh: SabrMediaHeader) -> str {
+    if (!mh.format_id.xtags.is_empty()) { mh.format_id.xtags.clone() } else { mh.xtags.clone() }
+}
+
+pub fn SabrMediaHeader.effective_start_ms(mh: SabrMediaHeader) -> i64 {
+    if (mh.start_ms > 0) {
+        return mh.start_ms
+    }
+    if (mh.has_time_range && mh.time_range.start_ticks > 0 && mh.time_range.timescale > 0) {
+        return (mh.time_range.start_ticks * 1000) / mh.time_range.timescale.to_i64()
+    }
+    0
+}
+
+pub fn SabrMediaHeader.effective_duration_ms(mh: SabrMediaHeader) -> i64 {
+    if (mh.duration_ms > 0) {
+        return mh.duration_ms
+    }
+    if (mh.has_time_range && mh.time_range.duration_ticks > 0 && mh.time_range.timescale > 0) {
+        let num = mh.time_range.duration_ticks * 1000
+        let den = mh.time_range.timescale.to_i64()
+        return (num + den - 1) / den
+    }
+    0
+}
+
+pub fn decode_sabr_media_header(data: [u8]) -> Result<SabrMediaHeader, str> {
+    let mh = SabrMediaHeader {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 1u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.header_id = f.varint.to_u32()
+        } else if (f.field_num == 2u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            mh.video_id = slice_to_utf8(f.payload.view_of())
+        } else if (f.field_num == 3u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.itag = f.varint.to_i32()
+        } else if (f.field_num == 4u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.lmt = f.varint
+        } else if (f.field_num == 5u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            mh.xtags = slice_to_utf8(f.payload.view_of())
+        } else if (f.field_num == 8u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.is_init_segment = f.varint != 0u64
+        } else if (f.field_num == 9u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.segment_num = f.varint.to_i32()
+        } else if (f.field_num == 11u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.start_ms = f.varint.to_i64()
+        } else if (f.field_num == 12u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.duration_ms = f.varint.to_i64()
+        } else if (f.field_num == 13u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            mh.format_id = decode_sabr_format_id(f.payload.view_of())?
+        } else if (f.field_num == 14u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            mh.segment_length_bytes = f.varint.to_i64()
+        } else if (f.field_num == 15u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            mh.time_range = decode_sabr_time_range(f.payload.view_of())?
+            mh.has_time_range = true
+        }
+    }
+    .Ok(mh)
+}
+
+pub struct SabrNextRequestPolicy {
+    pub backoff_time_ms: i32 = 0
+    pub playback_cookie: Vec<u8> = []
+}
+
+pub fn decode_next_request_policy(data: [u8]) -> Result<SabrNextRequestPolicy, str> {
+    let p = SabrNextRequestPolicy {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 4u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            p.backoff_time_ms = f.varint.to_i32()
+        } else if (f.field_num == 7u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            p.playback_cookie = copy_slice_vec(f.payload.view_of())
+        }
+    }
+    .Ok(p)
+}
+
+pub fn decode_sabr_redirect(data: [u8]) -> Result<str, str> {
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 1u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            return .Ok(slice_to_utf8(f.payload.view_of()))
+        }
+    }
+    .Ok("")
+}
+
+pub struct SabrErrorPart {
+    pub err_type: str = ""
+    pub code: i32 = 0
+}
+
+pub fn decode_sabr_error(data: [u8]) -> Result<SabrErrorPart, str> {
+    let se = SabrErrorPart {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 1u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            se.err_type = slice_to_utf8(f.payload.view_of())
+        } else if (f.field_num == 2u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            se.code = f.varint.to_i32()
+        }
+    }
+    .Ok(se)
+}
+
+pub struct SabrContextUpdate {
+    pub ctx_type: i32 = 0
+    pub value: Vec<u8> = []
+    pub send_by_default: bool = false
+    pub write_policy: i32 = 0
+}
+
+pub fn decode_sabr_context_update(data: [u8]) -> Result<SabrContextUpdate, str> {
+    let cu = SabrContextUpdate {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 1u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            cu.ctx_type = f.varint.to_i32()
+        } else if (f.field_num == 3u32 && f.wire_type == PROTO_WIRE_BYTES) {
+            cu.value = copy_slice_vec(f.payload.view_of())
+        } else if (f.field_num == 4u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            cu.send_by_default = f.varint != 0u64
+        } else if (f.field_num == 5u32 && f.wire_type == PROTO_WIRE_VARINT) {
+            cu.write_policy = f.varint.to_i32()
+        }
+    }
+    .Ok(cu)
+}
+
+pub struct SabrContextSendingPolicy {
+    pub start_policy: Vec<i32> = []
+    pub stop_policy: Vec<i32> = []
+    pub discard_policy: Vec<i32> = []
+}
+
+fn push_repeated_i32(mut dst: Vec<i32>, wire_type: u8, varint: u64, payload: [u8]) -> Result<(), str> {
+    if (wire_type == PROTO_WIRE_VARINT) {
+        dst.push(varint.to_i32())
+        return .Ok(())
+    }
+    if (wire_type == PROTO_WIRE_BYTES) {
+        let off: u64 = 0u64
+        while (off < payload.len()) {
+            let .Some((v, n)) = read_proto_varint(payload[off..payload.len()]) else {
+                return .Err("truncated packed int32")
+            }
+            dst.push(v.to_i32())
+            off += n
+        }
+    }
+    .Ok(())
+}
+
+pub fn decode_sabr_context_sending_policy(data: [u8]) -> Result<SabrContextSendingPolicy, str> {
+    let pol = SabrContextSendingPolicy {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.field_num == 1u32) {
+            push_repeated_i32(mut pol.start_policy, f.wire_type, f.varint, f.payload.view_of())?
+        } else if (f.field_num == 2u32) {
+            push_repeated_i32(mut pol.stop_policy, f.wire_type, f.varint, f.payload.view_of())?
+        } else if (f.field_num == 3u32) {
+            push_repeated_i32(mut pol.discard_policy, f.wire_type, f.varint, f.payload.view_of())?
+        }
+    }
+    .Ok(pol)
+}
+
+pub struct SabrStreamProtectionStatus {
+    pub status: i32 = 0
+    pub max_retries: i32 = 0
+}
+
+pub fn decode_stream_protection_status(data: [u8]) -> Result<SabrStreamProtectionStatus, str> {
+    let sps = SabrStreamProtectionStatus {}
+    let fields = walk_proto_fields(data)?
+    for f in fields {
+        if (f.wire_type != PROTO_WIRE_VARINT) { continue }
+        if (f.field_num == 1u32) { sps.status = f.varint.to_i32() }
+        else if (f.field_num == 2u32) { sps.max_retries = f.varint.to_i32() }
+    }
+    .Ok(sps)
+}
+
+pub struct InitialAbrParts {
+    pub base_client_abr_state: Vec<u8> = []
+    pub ustreamer_config: Vec<u8> = []
+    pub selected_audio_format_ids: Vec<SabrFormatId> = []
+    pub base_streamer_context: Vec<u8> = []
+}
+
+pub fn extract_initial_abr_parts(raw: [u8]) -> InitialAbrParts {
+    let parts = InitialAbrParts {}
+    if (raw.len() == 0u64) {
+        return parts
+    }
+    let fields = match (walk_proto_fields(raw)) {
+        .Ok(fs) => fs
+        .Err(_) => return parts
+    }
+    for f in fields {
+        if (f.wire_type != PROTO_WIRE_BYTES) {
+            continue
+        }
+        if (f.field_num == 1u32) {
+            parts.base_client_abr_state = copy_slice_vec(f.payload.view_of())
+        } else if (f.field_num == 5u32) {
+            parts.ustreamer_config = copy_slice_vec(f.payload.view_of())
+        } else if (f.field_num == 16u32) {
+            if (decode_sabr_format_id(f.payload.view_of()) is .Ok(fid)) {
+                if (fid.itag > 0) {
+                    parts.selected_audio_format_ids.push(fid)
+                }
+            }
+        } else if (f.field_num == 19u32) {
+            parts.base_streamer_context = copy_slice_vec(f.payload.view_of())
+        }
+    }
+    parts
+}
+
+// Checks whether a VideoPlaybackAbrRequest carries a non-empty PO token inside streamerContext field 2.
+pub fn abr_request_has_po_token(raw: [u8]) -> bool {
+    let parts = extract_initial_abr_parts(raw)
+    if (parts.base_streamer_context.len() == 0u64) {
+        return false
+    }
+    let fields = match (walk_proto_fields(parts.base_streamer_context.view_of())) {
+        .Ok(fs) => fs
+        .Err(_) => return false
+    }
+    for f in fields {
+        if (f.field_num == 2u32 && f.wire_type == PROTO_WIRE_BYTES && f.payload.len() > 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+pub struct SabrRequestParams {
+    pub base_client_abr_state: Vec<u8> = []
+    pub base_streamer_context: Vec<u8> = []
+    pub ustreamer_config: Vec<u8> = []
+    pub selected_format: SabrFormatId = SabrFormatId {}
+    pub init_format: Option<SabrFormatId> = .None
+    pub buffered_range: Option<SabrBufferedRange> = .None
+    pub player_time_ms: i64 = 0
+    pub elapsed_wall_time_ms: i64 = 0
+    pub bandwidth_bps: i64 = 5000000
+    pub audio_track_id: str = ""
+    pub drc_enabled: bool = false
+    pub playback_cookie: Vec<u8> = []
+    pub sabr_contexts: Vec<SabrContextUpdate> = []
+    pub unsent_sabr_contexts: Vec<i32> = []
+}
+
+fn should_strip_abr_state_field(fn_num: u32) -> bool {
+    fn_num == 23u32 || fn_num == 28u32 || fn_num == 29u32 || fn_num == 36u32
+        || fn_num == 39u32 || fn_num == 40u32 || fn_num == 46u32
+        || fn_num == 61u32 || fn_num == 69u32 || fn_num == 71u32
+}
+
+pub fn build_sabr_client_abr_state(p: SabrRequestParams) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if (p.base_client_abr_state.len() > 0u64) {
+        if (walk_proto_fields(p.base_client_abr_state.view_of()) is .Ok(fields)) {
+            for f in fields {
+                if (!should_strip_abr_state_field(f.field_num)) {
+                    for b in f.full_raw {
+                        out.push(b)
+                    }
+                }
+            }
+        }
+    }
+    if (p.bandwidth_bps > 0) {
+        append_proto_varint_field(mut out, 23u32, p.bandwidth_bps.to_u64())
+    }
+    let pt = if (p.player_time_ms > 0) { p.player_time_ms } else { 0 }
+    let et = if (p.elapsed_wall_time_ms > 0) { p.elapsed_wall_time_ms } else { 0 }
+    append_proto_varint_field(mut out, 28u32, pt.to_u64())
+    append_proto_varint_field(mut out, 29u32, et.to_u64())
+    append_proto_varint_field(mut out, 36u32, et.to_u64())
+    append_proto_varint_field(mut out, 39u32, et.to_u64())
+    append_proto_varint_field(mut out, 40u32, ENABLED_TRACK_TYPE_AUDIO.to_u64())
+    if (p.drc_enabled) {
+        append_proto_varint_field(mut out, 46u32, 1u64)
+    }
+    if (!p.audio_track_id.is_empty()) {
+        append_proto_string_field(mut out, 69u32, p.audio_track_id)
+    }
+    append_proto_varint_field(mut out, 71u32, 1u64)
+    out
+}
+
+pub fn build_sabr_streamer_context(p: SabrRequestParams) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if (p.base_streamer_context.len() > 0u64) {
+        if (walk_proto_fields(p.base_streamer_context.view_of()) is .Ok(fields)) {
+            for f in fields {
+                if (f.field_num != 3u32 && f.field_num != 5u32 && f.field_num != 6u32) {
+                    for b in f.full_raw {
+                        out.push(b)
+                    }
+                }
+            }
+        }
+    }
+    if (p.playback_cookie.len() > 0u64) {
+        append_proto_bytes_field(mut out, 3u32, p.playback_cookie.view_of())
+    }
+    for cu in p.sabr_contexts {
+        let sc: Vec<u8> = []
+        append_proto_varint_field(mut sc, 1u32, cu.ctx_type.to_u32().to_u64())
+        append_proto_bytes_field(mut sc, 2u32, cu.value.view_of())
+        append_proto_bytes_field(mut out, 5u32, sc.view_of())
+    }
+    for ut in p.unsent_sabr_contexts {
+        append_proto_varint_field(mut out, 6u32, ut.to_u32().to_u64())
+    }
+    out
+}
+
+pub fn build_sabr_request(p: SabrRequestParams) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let abr_state = build_sabr_client_abr_state(p)
+    append_proto_bytes_field(mut out, 1u32, abr_state.view_of())
+    if (p.init_format is .Some(init_f)) {
+        let ib = init_f.encode()
+        append_proto_bytes_field(mut out, 2u32, ib.view_of())
+    }
+    if (p.buffered_range is .Some(br)) {
+        let brb = br.encode()
+        append_proto_bytes_field(mut out, 3u32, brb.view_of())
+    }
+    if (p.ustreamer_config.len() > 0u64) {
+        append_proto_bytes_field(mut out, 5u32, p.ustreamer_config.view_of())
+    }
+    if (p.selected_format.itag > 0) {
+        let sfb = p.selected_format.encode()
+        append_proto_bytes_field(mut out, 16u32, sfb.view_of())
+    }
+    let sc = build_sabr_streamer_context(p)
+    if (sc.len() > 0u64) {
+        append_proto_bytes_field(mut out, 19u32, sc.view_of())
+    }
+    out
+}

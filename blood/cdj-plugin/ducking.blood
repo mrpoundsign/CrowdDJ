@@ -1,0 +1,216 @@
+namespace cdj_plugin
+
+// Dual TTS + Mic audio ducking controller with smooth volume ramp generation.
+// Preserves play_mode across track transitions so deck visuals stay in Playing state.
+// Strictly outputs 0.0f32 when muted or user_volume <= 0.0f32.
+
+pub const DEFAULT_DUCK_PERCENT: f64 = 25.0
+pub const DEFAULT_MIC_DUCK_PERCENT: f64 = 25.0
+pub const DUCK_DOWN_STEPS: u64 = 6u64
+pub const DUCK_UP_STEPS: u64 = 8u64
+
+pub struct DuckingController {
+    pub active_tts: Set<str>
+    pub mic_active: bool = false
+    pub duck_enabled: bool = true
+    pub duck_percent: f64 = DEFAULT_DUCK_PERCENT
+    pub mic_duck_enabled: bool = true
+    pub mic_duck_percent: f64 = DEFAULT_MIC_DUCK_PERCENT
+    pub user_volume: f32 = 0.8f32
+    pub muted: bool = false
+    pub last_unmuted: f32 = 0.8f32
+    pub current_gain: f32 = 0.8f32
+    pub play_mode: bool = false
+    pub cued_paused: bool = false
+    pub stop_after_current: bool = false
+    pub ramp_gen: u64 = 0u64
+    pub last_ramp_steps: Vec<f32> = []
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+pub fn DuckingController.new(initial_volume: f32) -> DuckingController {
+    let vol = clamp_f32(initial_volume, 0.0f32, 1.0f32)
+    let last = if (vol <= 0.0f32) { 0.8f32 } else { vol }
+    DuckingController {
+        active_tts: Set.new()
+        mic_active: false
+        duck_enabled: true
+        duck_percent: DEFAULT_DUCK_PERCENT
+        mic_duck_enabled: true
+        mic_duck_percent: DEFAULT_MIC_DUCK_PERCENT
+        user_volume: vol
+        muted: vol <= 0.0f32
+        last_unmuted: last
+        current_gain: if (vol <= 0.0f32) { 0.0f32 } else { vol }
+        play_mode: false
+        cued_paused: false
+        stop_after_current: false
+        ramp_gen: 0u64
+        last_ramp_steps: []
+    }
+}
+
+pub fn DuckingController.effective_duck_factor(d: DuckingController) -> f64 {
+    let factor: f64 = 1.0
+    if (d.duck_enabled && d.active_tts.len() > 0u64) {
+        let f = clamp_f64(d.duck_percent, 0.0, 100.0) / 100.0
+        if (f < factor) {
+            factor = f
+        }
+    }
+    if (d.mic_duck_enabled && d.mic_active) {
+        let f = clamp_f64(d.mic_duck_percent, 0.0, 100.0) / 100.0
+        if (f < factor) {
+            factor = f
+        }
+    }
+    factor
+}
+
+pub fn DuckingController.effective_volume(d: DuckingController) -> f32 {
+    if (d.muted || !(d.user_volume > 0.0f32)) {
+        return 0.0f32
+    }
+    let factor = d.effective_duck_factor().to_f32()
+    if (!(factor > 0.0f32)) {
+        return 0.0f32
+    }
+    d.user_volume * factor
+}
+
+pub fn compute_volume_ramp(start_vol: f32, target_vol: f32, steps: u64) -> Vec<f32> {
+    if (steps <= 1u64) {
+        return [target_vol]
+    }
+    let out: Vec<f32> = Vec.with_capacity(steps)
+    for i in 1..=steps {
+        let alpha = i.to_f32() / steps.to_f32()
+        let v = start_vol + (target_vol - start_vol) * alpha
+        out.push(clamp_f32(v, 0.0f32, 1.0f32))
+    }
+    out
+}
+
+pub struct DuckingSettings {
+    pub duck_enabled: bool = true
+    pub duck_percent: f64 = DEFAULT_DUCK_PERCENT
+    pub mic_duck_enabled: bool = true
+    pub mic_duck_percent: f64 = DEFAULT_MIC_DUCK_PERCENT
+}
+
+pub fn DuckingController.apply_settings(
+    mut d: DuckingController,
+    s: DuckingSettings,
+) -> f32 {
+    d.duck_enabled = s.duck_enabled
+    d.duck_percent = clamp_f64(s.duck_percent, 0.0, 100.0)
+    d.mic_duck_enabled = s.mic_duck_enabled
+    d.mic_duck_percent = clamp_f64(s.mic_duck_percent, 0.0, 100.0)
+    d.ramp_gen += 1u64
+    let eff = d.effective_volume()
+    d.current_gain = eff
+    d.last_ramp_steps = [eff]
+    eff
+}
+
+pub fn DuckingController.set_user_volume(mut d: DuckingController, vol: f32) -> f32 {
+    let clamped = clamp_f32(vol, 0.0f32, 1.0f32)
+    d.user_volume = clamped
+    d.muted = !(clamped > 0.0f32)
+    if (clamped > 0.0f32) {
+        d.last_unmuted = clamped
+    }
+    d.ramp_gen += 1u64
+    let eff = d.effective_volume()
+    d.current_gain = eff
+    d.last_ramp_steps = [eff]
+    eff
+}
+
+pub fn DuckingController.toggle_mute(mut d: DuckingController) -> f32 {
+    let is_muted = d.muted || !(d.user_volume > 0.0f32)
+    let prev = if (d.last_unmuted > 0.0f32) { d.last_unmuted } else { 0.8f32 }
+    if (is_muted) {
+        d.set_user_volume(prev)
+    } else {
+        d.set_user_volume(0.0f32)
+    }
+}
+
+pub fn DuckingController.adjust_volume_delta(mut d: DuckingController, delta: f32) -> f32 {
+    d.set_user_volume(d.user_volume + delta)
+}
+
+pub fn DuckingController.on_tts_lifecycle(mut d: DuckingController, raw_id: str, finished: bool) -> (bool, f32, Vec<f32>) {
+    let id = raw_id.trim()
+    let key = if (id.is_empty()) { "_default" } else { id }
+    let prev_factor = d.effective_duck_factor()
+    let start_vol = d.current_gain
+    if (finished) {
+        let _ = d.active_tts.remove(key)
+    } else {
+        let _ = d.active_tts.insert(key)
+    }
+    let next_factor = d.effective_duck_factor()
+    let target = d.effective_volume()
+    let ramp: Vec<f32> = if (next_factor < prev_factor) {
+        d.ramp_gen += 1u64
+        compute_volume_ramp(start_vol, target, DUCK_DOWN_STEPS)
+    } else if (next_factor > prev_factor) {
+        d.ramp_gen += 1u64
+        compute_volume_ramp(start_vol, target, DUCK_UP_STEPS)
+    } else {
+        []
+    }
+    let changed = next_factor != prev_factor
+    if (changed) {
+        d.current_gain = target
+        d.last_ramp_steps = ramp.clone()
+    }
+    (changed, target, ramp)
+}
+
+pub fn DuckingController.on_mic_activity(mut d: DuckingController, active: bool) -> (bool, f32, Vec<f32>) {
+    let prev_factor = d.effective_duck_factor()
+    let start_vol = d.current_gain
+    d.mic_active = active
+    let next_factor = d.effective_duck_factor()
+    let target = d.effective_volume()
+    let ramp: Vec<f32> = if (next_factor < prev_factor) {
+        d.ramp_gen += 1u64
+        compute_volume_ramp(start_vol, target, DUCK_DOWN_STEPS)
+    } else if (next_factor > prev_factor) {
+        d.ramp_gen += 1u64
+        compute_volume_ramp(start_vol, target, DUCK_UP_STEPS)
+    } else {
+        []
+    }
+    let changed = next_factor != prev_factor
+    if (changed) {
+        d.current_gain = target
+        d.last_ramp_steps = ramp.clone()
+    }
+    (changed, target, ramp)
+}
+
+pub fn DuckingController.volume_percent(d: DuckingController) -> i32 {
+    let pct = (d.user_volume * 100.0f32 + 0.5f32).to_i32()
+    if (pct < 0) { 0 } else if (pct > 100) { 100 } else { pct }
+}
+
+pub fn DuckingController.is_muted(d: DuckingController) -> bool {
+    d.muted || !(d.user_volume > 0.0f32)
+}
+
+pub fn DuckingController.apply_to_audio_engine(d: DuckingController, mut eng: cdj_audio.AudioEngine) {
+    eng.set_volume(d.user_volume)
+    eng.set_muted(d.muted || !(d.user_volume > 0.0f32))
+    eng.set_duck_gain(d.effective_duck_factor().to_f32())
+}

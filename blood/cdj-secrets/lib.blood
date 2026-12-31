@@ -1,0 +1,192 @@
+namespace cdj_secrets
+
+// OS-native credential storage for CrowdDJ:
+// - Windows: advapi32 CredWriteW/CredReadW/CredDeleteW (prefix "CrowdDJ/",
+//   transparently chunked up to 64 KiB for YouTube Music cookies).
+// - Linux: dlopen("libsecret-1.so.0") with 64 KiB in-memory fallback when headless.
+
+pub fn version() -> str {
+    "0.5.0"
+}
+
+pub const SERVICE_NAME: str = "CrowdDJ"
+pub const MAX_SECRET_BYTES: u64 = 65536
+pub const CHUNK_SIZE_BYTES: u64 = 2000
+
+pub const KEY_TWITCH_OAUTH: str = "twitch_oauth"
+pub const KEY_TWITCH_REFRESH: str = "twitch_refresh_token"
+pub const KEY_TWITCH_USER_ID: str = "twitch_user_id"
+pub const KEY_TWITCH_USER_LOGIN: str = "twitch_user_login"
+pub const KEY_TWITCH_BOT_OAUTH: str = "twitch_bot_oauth"
+pub const KEY_TWITCH_BOT_REFRESH: str = "twitch_bot_refresh_token"
+pub const KEY_TWITCH_BOT_LOGIN: str = "twitch_bot_login"
+pub const KEY_YOUTUBE_COOKIES: str = "youtube_music_cookies"
+pub const KEY_WS_AUTH_TOKEN: str = "ws_auth_token"
+
+shareable extern service SecretsSys {
+    fn set_raw(@ptr key: [u8], key_len: i32, @ptr value: [u8], val_len: i32) -> i32 = "cdj_secret_set"
+    fn get_raw(@ptr key: [u8], key_len: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "cdj_secret_get"
+    fn del_raw(@ptr key: [u8], key_len: i32) -> i32 = "cdj_secret_delete"
+    fn backend_raw(@ptr mut dst: [u8], cap: i32) -> i32 = "cdj_secret_backend"
+}
+
+pub fn set_secret(key: str, value: str) -> bool needs { SecretsSys } {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    if (value.is_empty()) {
+        return delete_secret(k)
+    }
+    let vb = std.bytes.of_str(value)
+    if (vb.len() > MAX_SECRET_BYTES) {
+        return false
+    }
+    let kb = std.bytes.of_str(k)
+    SecretsSys.set_raw(kb.view_of(), kb.len().to_i32(), vb.view_of(), vb.len().to_i32()) != 0
+}
+
+pub fn get_secret(key: str) -> Option<str> needs { SecretsSys } {
+    let k = key.trim()
+    if (k.is_empty()) { return .None }
+    let kb = std.bytes.of_str(k)
+    let out: Vec<u8> = Vec.filled(MAX_SECRET_BYTES, 0u8)
+    let dst = out.items.slice_mut(0u64, MAX_SECRET_BYTES)
+    let n = SecretsSys.get_raw(kb.view_of(), kb.len().to_i32(), mut dst, MAX_SECRET_BYTES.to_i32())
+    if (n < 0) {
+        return .None
+    }
+    if (n == 0) {
+        return .Some("")
+    }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        bytes.push_byte(out[i])
+    }
+    try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn delete_secret(key: str) -> bool needs { SecretsSys } {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    let kb = std.bytes.of_str(k)
+    SecretsSys.del_raw(kb.view_of(), kb.len().to_i32()) != 0
+}
+
+pub fn backend_name() -> str needs { SecretsSys } {
+    let out: Vec<u8> = Vec.filled(64u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 64u64)
+    let n = SecretsSys.backend_raw(mut dst, 64)
+    if (n <= 0) { return "unknown" }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        bytes.push_byte(out[i])
+    }
+    bytes.to_str() ?? "unknown"
+}
+
+// Isolated in-memory secret store for unit tests and headless fallback.
+pub struct MemoryStore {
+    entries: Map<str, str>
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore { entries: Map.new() }
+}
+
+pub fn MemoryStore.set(mut m: MemoryStore, key: str, value: str) -> bool {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    if (value.len() > MAX_SECRET_BYTES) { return false }
+    if (value.is_empty()) {
+        let _ = m.entries.remove(k)
+        return true
+    }
+    m.entries.insert(k.clone(), value.clone())
+    true
+}
+
+pub fn MemoryStore.get(m: MemoryStore, key: str) -> Option<str> {
+    let k = key.trim()
+    if (k.is_empty()) { return .None }
+    m.entries.lookup(k)
+}
+
+pub fn MemoryStore.delete(mut m: MemoryStore, key: str) -> bool {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    let _ = m.entries.remove(k)
+    true
+}
+
+pub fn MemoryStore.contains(m: MemoryStore, key: str) -> bool {
+    m.entries.contains(key.trim())
+}
+
+pub fn MemoryStore.len(m: MemoryStore) -> u64 {
+    m.entries.len()
+}
+
+// Validate secret inputs before passing to SecretsSys (useful for isolated unit tests).
+pub fn validate_secret_input(key: str, value: str) -> bool {
+    let k = key.trim()
+    if (k.is_empty()) { return false }
+    std.bytes.of_str(value).len() <= MAX_SECRET_BYTES
+}
+
+test "MemoryStore round-trip overwrite delete and 64KiB limit" {
+    let m = MemoryStore.new()
+    assert m.get("missing") is .None
+    assert m.set(KEY_TWITCH_OAUTH, "oauth:abc123")
+    assert m.contains(KEY_TWITCH_OAUTH)
+    assert m.get(KEY_TWITCH_OAUTH) == .Some("oauth:abc123")
+    assert m.len() == 1u64
+
+    assert m.set(KEY_TWITCH_OAUTH, "oauth:updated")
+    assert m.get(KEY_TWITCH_OAUTH) == .Some("oauth:updated")
+
+    // Store a large 50 KiB cookie bundle payload
+    let big_b = std.bytes.Bytes.with_capacity(50000u64)
+    for _ in 0..5000u64 {
+        big_b.push_str("0123456789")
+    }
+    let big = big_b.to_str()?
+    assert big.len() == 50000u64
+    assert m.set(KEY_YOUTUBE_COOKIES, big)
+    let got = m.get(KEY_YOUTUBE_COOKIES)
+    assert got == .Some(big)
+
+    // Reject payload exceeding 64 KiB
+    let too_big_b = std.bytes.Bytes.with_capacity(66000u64)
+    for _ in 0..6600u64 {
+        too_big_b.push_str("abcdefghij")
+    }
+    let too_big = too_big_b.to_str()?
+    assert !m.set("overflow", too_big)
+
+    // Empty value deletes
+    assert m.set(KEY_TWITCH_OAUTH, "")
+    assert m.get(KEY_TWITCH_OAUTH) is .None
+
+    assert m.delete(KEY_YOUTUBE_COOKIES)
+    assert m.get(KEY_YOUTUBE_COOKIES) is .None
+    assert m.len() == 0u64
+}
+
+test "validate_secret_input trims keys and enforces 64KiB bound without OS keyring" {
+    assert !validate_secret_input("", "val")
+    assert !validate_secret_input("   ", "val")
+    assert validate_secret_input("  youtube_music_cookies  ", "cookie-data")
+
+    let exact_b = std.bytes.Bytes.with_capacity(MAX_SECRET_BYTES)
+    for _ in 0..4096u64 {
+        exact_b.push_str("0123456789abcdef")
+    }
+    let exact = exact_b.to_str()?
+    assert exact.len() == MAX_SECRET_BYTES
+    assert validate_secret_input("k", exact)
+
+    let over_b = std.bytes.Bytes.with_capacity(MAX_SECRET_BYTES + 1u64)
+    over_b.push_str(exact)
+    over_b.push_byte('x')
+    let over = over_b.to_str()?
+    assert !validate_secret_input("k", over)
+}

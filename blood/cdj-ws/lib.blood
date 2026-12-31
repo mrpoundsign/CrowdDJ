@@ -1,0 +1,9 @@
+namespace cdj_ws
+
+pub fn version() -> str {
+    cdj_config.version()
+}
+
+test "cdj_ws scaffold" {
+    assert version() == "0.5.0"
+}

@@ -1,0 +1,2917 @@
+namespace cdj_plugin
+
+// CrowdDJPlugin dispatcher & `--towncrier-plugin` loopback TCP client loop.
+// Supports both Go TownCrier (`EnvelopeMode::GoV1`) and Blood TownCrier (`EnvelopeMode::BloodSimple`).
+// PR #13: SubscribedEvents is strictly ["tts_lifecycle", "mic_activity"] ONLY.
+
+pub struct CrowdDJPlugin {
+    pub cfg: cdj_config.Config
+    pub queue_mgr: cdj_queue.QueueManager
+    pub vote_skip: cdj_queue.VoteSkip
+    pub ducking: DuckingController
+    pub view_mode: str = "queue" // "queue" | "history" | "unplayable"
+    pub active_tab: str = "tab-player" // "tab-player" | "tab-settings" | "tab-overlay"
+    pub add_status: str = ""
+    pub quick_add_text: str = ""
+    pub import_playlist_url: str = ""
+    pub confirm_clear_backup: bool = false
+    pub backup_filter: str = ""
+    pub show_more_backup: bool = false
+    pub revision: u64 = 1u64
+    pub elapsed_ms: i64 = 0
+    pub yt_signed_in: bool = false
+    pub device_names: Vec<str> = ["Default Audio Device"]
+    pub unplayable: Vec<UnplayableEntry> = []
+    pub last_overlay_key: str = ""
+    pub last_visual_sig: Map<str, str> = Map.new()
+    pub envelope_mode: EnvelopeMode = .GoV1
+    pub mock_tracks: Map<str, cdj_config.Track> = Map.new()
+    pub mock_default_track: Option<cdj_config.Track> = .None
+    pub live_resolve: bool = false
+    pub cached_cookies: Vec<cdj_ytauth.StoredCookie> = []
+    pub webview_data_dir: str = ""
+    pub last_resolve_error: str = ""
+    pub shutdown_requested: bool = false
+}
+
+pub fn CrowdDJPlugin.new(move cfg: cdj_config.Config) -> CrowdDJPlugin {
+    let vol = cfg.volume.to_f32()
+    let duck = DuckingController.new(vol)
+    let cfg_q = cdj_config.clone_config(cfg)
+    CrowdDJPlugin {
+        cfg: cfg
+        queue_mgr: cdj_queue.QueueManager.new(move cfg_q)
+        vote_skip: cdj_queue.VoteSkip.new()
+        ducking: duck
+        device_names: ["Default Audio Device"]
+    }
+}
+
+pub fn CrowdDJPlugin.with_default_config() -> CrowdDJPlugin {
+    CrowdDJPlugin.new(cdj_config.default_config())
+}
+
+pub fn CrowdDJPlugin.with_live_resolver(move cfg: cdj_config.Config) -> CrowdDJPlugin {
+    let p = CrowdDJPlugin.new(move cfg)
+    p.live_resolve = true
+    p
+}
+
+pub fn CrowdDJPlugin.enable_live_resolver(mut p: CrowdDJPlugin) {
+    p.live_resolve = true
+}
+
+pub fn CrowdDJPlugin.refresh_cookies_from_keyring(mut p: CrowdDJPlugin) -> bool needs { cdj_secrets.SecretsSys } {
+    let bundle_opt = cdj_ytauth.load_cookie_bundle()
+    if bundle_opt is .Some(bundle) {
+        let has_auth = cdj_ytauth.has_authenticated_cookies(bundle.cookies.view_of())
+        let cloned: Vec<cdj_ytauth.StoredCookie> = Vec.with_capacity(bundle.cookies.len())
+        for i in 0..bundle.cookies.len() {
+            cloned.push(cdj_ytauth.clone_cookie(bundle.cookies[i]))
+        }
+        p.cached_cookies = cloned
+        p.yt_signed_in = has_auth
+        return has_auth
+    }
+    p.cached_cookies = []
+    p.yt_signed_in = false
+    false
+}
+
+pub fn CrowdDJPlugin.resolve_live_track(
+    p: CrowdDJPlugin,
+    query: str,
+) -> Result<cdj_config.Track, str> needs { cdj_tls.TlsSys, cdj_audio.AudioCodecSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if resolve_track_offline(p, query) is .Some(mock_t) {
+        return .Ok(mock_t)
+    }
+    if (!p.live_resolve) {
+        return .Err("live resolver disabled")
+    }
+    let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+    let ts = std.sys.Clock.wall()
+    let now_ms = ts.ns / 1_000_000
+    let now_sec = ts.ns / 1_000_000_000
+    match (cdj_media.resolve_playable_track(query, p.cfg.limit_to_music, p.cached_cookies.view_of(), prefer_aac, now_sec, now_ms)) {
+        .Ok((track, _fmt)) => .Ok(track)
+        .Err(err) => .Err(err)
+    }
+}
+
+pub fn CrowdDJPlugin.resolve_live_stream(
+    p: CrowdDJPlugin,
+    video_id: str,
+) -> Result<cdj_ytauth.AudioStreamResult, str> needs { cdj_tls.TlsSys, cdj_audio.AudioCodecSys, cdj_ytauth.WebViewSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+    let ts = std.sys.Clock.wall()
+    let now_ms = ts.ns / 1_000_000
+    let now_sec = ts.ns / 1_000_000_000
+    cdj_media.resolve_audio_stream_for_video(video_id, p.cached_cookies.view_of(), prefer_aac, p.webview_data_dir, now_sec, now_ms)
+}
+
+pub fn CrowdDJPlugin.register_mock_track(mut p: CrowdDJPlugin, query: str, track: cdj_config.Track) {
+    let key = std.text.ascii_lower_str(query.trim())
+    p.mock_tracks.insert(key, cdj_config.clone_track(track))
+}
+
+priv fn sync_queue_config(mut p: CrowdDJPlugin) {
+    p.queue_mgr.set_config(cdj_config.clone_config(p.cfg))
+}
+
+pub fn CrowdDJPlugin.is_paused(p: CrowdDJPlugin) -> bool {
+    p.ducking.cued_paused
+}
+
+pub fn CrowdDJPlugin.is_playing(p: CrowdDJPlugin) -> bool {
+    if (p.is_paused()) { return false }
+    p.ducking.play_mode
+}
+
+pub fn CrowdDJPlugin.manifest(p: CrowdDJPlugin) -> Manifest {
+    let dev_opts: Vec<SelectOption> = []
+    for name in p.device_names {
+        dev_opts.push(SelectOption { label: name.clone(), value: name.clone() })
+    }
+    let selected_dev = if (p.cfg.audio_device_name.is_empty()) { "Default Audio Device" } else { p.cfg.audio_device_name.clone() }
+    let yt_status = if (p.yt_signed_in) {
+        "Signed in via YouTube Music WebView"
+    } else {
+        "Not signed in (using zero-auth resolver)"
+    }
+
+    let actions: Vec<ActionDescriptor> = [
+        ActionDescriptor {
+            id: "play_pause", name: "Play / Pause", category: "CrowdDJ"
+            description: "Toggle playback or start the next queued/backup track."
+            controllers: ["Keypad"], default_title: "Play", default_color: "#64748B", hide_title: true
+            default_image: default_action_svg("play_pause")
+        }
+        ActionDescriptor {
+            id: "skip", name: "Skip Song", category: "CrowdDJ"
+            description: "Skip the currently playing song."
+            controllers: ["Keypad"], default_title: "Skip", default_color: "#06B6D4", hide_title: true
+            default_image: default_action_svg("skip")
+        }
+        ActionDescriptor {
+            id: "toggle_requests", name: "Toggle Requests", category: "CrowdDJ"
+            description: "Open or close incoming viewer song requests."
+            controllers: ["Keypad"], default_title: "Requests", default_color: "#10B981", hide_title: true
+            default_image: default_action_svg("toggle_requests")
+        }
+        ActionDescriptor {
+            id: "volume", name: "Volume Control", category: "CrowdDJ"
+            description: "Adjust CrowdDJ music volume (Encoder dial or Keypad step/mute)."
+            controllers: ["Keypad", "Encoder"], default_title: "80%", default_color: "#06B6D4", hide_title: true
+            default_image: default_action_svg("volume")
+        }
+        ActionDescriptor {
+            id: "stop", name: "Stop Playback", category: "CrowdDJ"
+            description: "Stop CrowdDJ music playback and clear the current track."
+            controllers: ["Keypad"], default_title: "Stop", default_color: "#EF4444", hide_title: true
+            default_image: default_action_svg("stop")
+        }
+        ActionDescriptor {
+            id: "stop_after_current", name: "Stop After Current Song", category: "CrowdDJ"
+            description: "Toggle, enable, or disable stopping playback automatically when the current song finishes."
+            controllers: ["Keypad"], default_title: "Stop After", default_color: "#F59E0B", hide_title: true
+            default_image: default_action_svg("stop_after_current")
+            params_schema: [
+                SettingField {
+                    key: "mode", label: "Mode", field_type: SETTING_TYPE_SELECT, section: "Parameters"
+                    options: [
+                        SelectOption { label: "Toggle", value: "toggle" }
+                        SelectOption { label: "Enable (Stop After Current Song)", value: "enable" }
+                        SelectOption { label: "Disable (Cancel Stop After Current)", value: "disable" }
+                    ]
+                    default_value: .Str("toggle")
+                }
+            ]
+        }
+        ActionDescriptor {
+            id: "save_backup", name: "Save to Backup", category: "CrowdDJ"
+            description: "Save the active song to your backup playlist."
+            controllers: ["Keypad"], default_title: "Save", default_color: "#F59E0B", hide_title: true
+            default_image: default_action_svg("save_backup")
+        }
+        ActionDescriptor {
+            id: "mute_toggle", name: "Toggle Music Mute", category: "CrowdDJ"
+            description: "Mute or unmute CrowdDJ audio output."
+            controllers: ["Keypad"], default_title: "Mute", default_color: "#F43F5E", hide_title: true
+            default_image: default_action_svg("mute_toggle")
+        }
+        ActionDescriptor {
+            id: "volume_up", name: "Volume Up (+5%)", category: "CrowdDJ"
+            description: "Increase CrowdDJ music volume by 5%."
+            controllers: ["Keypad"], default_title: "Vol +", default_color: "#06B6D4", hide_title: true
+            default_image: default_action_svg("volume_up")
+        }
+        ActionDescriptor {
+            id: "volume_down", name: "Volume Down (-5%)", category: "CrowdDJ"
+            description: "Decrease CrowdDJ music volume by 5%."
+            controllers: ["Keypad"], default_title: "Vol -", default_color: "#06B6D4", hide_title: true
+            default_image: default_action_svg("volume_down")
+        }
+        ActionDescriptor {
+            id: "volume_set", name: "Set Music Volume (0-100)", category: "CrowdDJ"
+            description: "Set CrowdDJ volume to args.volume (0-100%)."
+            controllers: ["Keypad"], default_title: "Set Vol", default_color: "#06B6D4", hide_title: true
+            default_image: default_action_svg("volume")
+        }
+    ]
+    let bas = bot_action_descriptors()
+    for i in 0..bas.len() {
+        actions.push(bas[i].clone())
+    }
+
+    Manifest {
+        uuid: PLUGIN_UUID
+        name: PLUGIN_NAME
+        version: PLUGIN_VERSION
+        author: PLUGIN_AUTHOR
+        description: PLUGIN_DESCRIPTION
+        api_version: ProtocolVersion { major: 1u32, minor: 1u32, patch: 0u32, min_host_minor: 1u32 }
+        required_capabilities: ["core.v1", "events.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1", "bot.actions.v1"]
+        subscribed_events: subscribed_events() // Strictly ["tts_lifecycle", "mic_activity"] ONLY
+        permissions: Permissions { read_events: true, overlay_broadcast: true, ui_views: true }
+        actions: actions
+        triggers: manifest_triggers() // All 16 PR #13 custom triggers
+        views: [
+            ViewDescriptor { id: "player", title: "CrowdDJ", icon_name: "music", placement: VIEW_PLACEMENT_MAIN_TAB }
+        ]
+        overlay_widgets: [overlay_widget_descriptor()]
+        global_settings_schema: [
+            SettingField { key: "enable_tts_ducking", label: "Duck Music During TownCrier TTS", field_type: SETTING_TYPE_BOOL, section: "Audio & Ducking", default_value: .Bool(true) }
+            SettingField { key: "duck_percent", label: "Music Volume While TTS Speaks (%)", field_type: SETTING_TYPE_NUMBER, section: "Audio & Ducking", min_value: 0.0, max_value: 100.0, step: 5.0, default_value: .Number(25.0) }
+            SettingField { key: "enable_mic_ducking", label: "Duck Music During Mic Activity", field_type: SETTING_TYPE_BOOL, section: "Audio & Ducking", default_value: .Bool(true) }
+            SettingField { key: "mic_duck_percent", label: "Music Volume While Speaking on Mic (%)", field_type: SETTING_TYPE_NUMBER, section: "Audio & Ducking", min_value: 0.0, max_value: 100.0, step: 5.0, default_value: .Number(25.0) }
+            SettingField { key: "audio_device", label: "Music Output Device", field_type: SETTING_TYPE_SELECT, section: "Audio & Ducking", options: dev_opts, default_value: .Str(selected_dev) }
+            SettingField { key: "test_audio_device", label: "Test Output Device", field_type: SETTING_TYPE_BUTTON, section: "Audio & Ducking", default_value: .Button(ButtonValue { label: "Play Test Chime" }) }
+            SettingField { key: "yt_status", label: "YouTube Music Session", field_type: SETTING_TYPE_INFO, section: "YouTube Music", default_value: .Info(InfoValue { text: yt_status }) }
+            SettingField { key: "yt_signin", label: "Sign In to YouTube Music", field_type: SETTING_TYPE_BUTTON, section: "YouTube Music", default_value: .Button(ButtonValue { label: "Sign In to YouTube Music" }) }
+            SettingField { key: "yt_signout", label: "Sign Out of YouTube Music", field_type: SETTING_TYPE_BUTTON, section: "YouTube Music", default_value: .Button(ButtonValue { label: "Sign Out" }) }
+        ]
+    }
+}
+
+priv fn current_phase(p: CrowdDJPlugin) -> PlaybackPhase {
+    if (p.is_paused()) { .Paused } else if (p.is_playing()) { .Playing } else { .Stopped }
+}
+
+priv fn collect_visual_updates(mut p: CrowdDJPlugin) -> Vec<PluginEnvelope> {
+    let snap = p.queue_mgr.snapshot()
+    let has_curr = snap.current_track is .Some(_)
+    let curr_title = if snap.current_track is .Some(t) { t.title.clone() } else { "" }
+    let already_saved = if snap.current_track is .Some(t) { p.queue_mgr.has_backup_track(t.id) } else { false }
+    let states = compute_action_visuals(VisualStateInput {
+        phase: current_phase(p)
+        stop_after_current: p.ducking.stop_after_current
+        accepting_requests: p.cfg.accepting_requests
+        vol_pct: p.ducking.volume_percent()
+        muted: p.ducking.is_muted()
+        current_title: curr_title
+        has_curr: has_curr
+        request_count: snap.request_queue.len()
+        already_saved: already_saved
+    })
+    let out: Vec<PluginEnvelope> = []
+    for st in states {
+        let sig = visual_signature(st)
+        let prev = p.last_visual_sig.lookup(st.action_id) ?? ""
+        if (prev != sig) {
+            p.last_visual_sig.insert(st.action_id.clone(), sig)
+            out.push(PluginEnvelope { request_id: 0u64, payload: .UpdateActionVisual(st.clone()) })
+        }
+    }
+    out
+}
+
+priv fn emit_trigger_env(p: CrowdDJPlugin, trigger_id: str, ev: Option<StreamEvent>, track: Option<cdj_config.Track>, extra: ActionArgs) -> PluginEnvelope {
+    let qlen = p.queue_mgr.snapshot().total_request_count
+    let args = build_trigger_args(ev, track, qlen, extra)
+    PluginEnvelope {
+        request_id: 0u64
+        payload: .EmitTrigger(EmitTriggerRequest { trigger_id: trigger_id.clone(), args: args })
+    }
+}
+
+priv fn make_overlay_broadcast_env(mut p: CrowdDJPlugin, force: bool) -> Option<PluginEnvelope> {
+    let snap = p.queue_mgr.snapshot()
+    let playing = p.is_playing()
+    let paused = p.is_paused()
+    let title_key = if snap.current_track is .Some(t) { "${t.id}|${t.title}" } else { "" }
+    let elapsed_sec = p.elapsed_ms.to_f64() / 1000.0
+    let cur_key = "${playing}|${paused}|${title_key}|${p.elapsed_ms / 1000}|${snap.request_queue.len()}"
+    if (!force && cur_key == p.last_overlay_key) {
+        return .None
+    }
+    p.last_overlay_key = cur_key
+    let payload = encode_now_playing_state(p.cfg, current_phase(p), snap.current_track, elapsed_sec, snap.request_queue.len())
+    .Some(PluginEnvelope {
+        request_id: 0u64
+        payload: .OverlayBroadcast(OverlayBroadcastRequest { event_name: "now_playing", json_payload: payload })
+    })
+}
+
+priv fn push_snapshot_env(mut p: CrowdDJPlugin) -> PluginEnvelope {
+    p.revision += 1u64
+    let snap = build_plugin_snapshot(p, "player", p.revision)
+    PluginEnvelope { request_id: 0u64, payload: .PushUISnapshot(snap) }
+}
+
+priv fn push_all_emits(mut dst: Vec<PluginEnvelope>, src: Vec<PluginEnvelope>) {
+    for i in 0..src.len() { dst.push(src[i].clone()) }
+}
+
+pub fn CrowdDJPlugin.apply_global_settings(mut p: CrowdDJPlugin, settings: SettingsMap) {
+    let duck_on = settings_get_bool(settings, "enable_tts_ducking", true)
+    let duck_pct = settings_get_number(settings, "duck_percent", DEFAULT_DUCK_PERCENT)
+    let mic_on = settings_get_bool(settings, "enable_mic_ducking", true)
+    let mic_pct = settings_get_number(settings, "mic_duck_percent", DEFAULT_MIC_DUCK_PERCENT)
+    let _ = p.ducking.apply_settings(DuckingSettings {
+        duck_enabled: duck_on, duck_percent: duck_pct, mic_duck_enabled: mic_on, mic_duck_percent: mic_pct
+    })
+    let dev = settings_get_str(settings, "audio_device", "").trim()
+    if (!dev.is_empty()) {
+        p.cfg.audio_device_name = dev
+    }
+}
+
+pub fn CrowdDJPlugin.init(mut p: CrowdDJPlugin, req: InitRequest) -> Vec<PluginEnvelope> {
+    if (req.global_settings.values.len() > 0u64) {
+        p.apply_global_settings(req.global_settings)
+    }
+    let emits: Vec<PluginEnvelope> = [
+        PluginEnvelope {
+            request_id: 0u64
+            payload: .Log(LogRequest { level: LOG_LEVEL_INFO, message: "CrowdDJ plugin initialized" })
+        }
+    ]
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+    emits
+}
+
+pub fn CrowdDJPlugin.on_event(mut p: CrowdDJPlugin, ev: OnEventPayload) -> AckResponse {
+    match (ev) {
+        .TtsLifecycle(tl) => {
+            let _ = p.ducking.on_tts_lifecycle(tl.id, tl.finished)
+        }
+        .MicActivity(ma) => {
+            let _ = p.ducking.on_mic_activity(ma.active)
+        }
+        // PR #13: stream messages / redemptions / moderation / transcripts are intentionally no-ops.
+        .Stream(_) => ()
+        .Other => ()
+        .None => ()
+    }
+    AckResponse { ok: true }
+}
+
+priv fn parse_action_volume(args: ActionArgs, key: str) -> Option<f32> {
+    let Some(v) = action_args_get_f64(args, key) else { return .None }
+    let scaled = if (v > 1.5) { v / 100.0 } else { v }
+    let clamped = if (scaled < 0.0) { 0.0 } else if (scaled > 1.0) { 1.0 } else { scaled }
+    .Some(clamped.to_f32())
+}
+
+priv fn set_user_volume(mut p: CrowdDJPlugin, vol: f32) -> Vec<PluginEnvelope> {
+    let _ = p.ducking.set_user_volume(vol)
+    p.cfg.volume = p.ducking.user_volume.to_f64()
+    let emits = collect_visual_updates(mut p)
+    if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+    emits.push(push_snapshot_env(mut p))
+    emits
+}
+
+priv fn toggle_play_pause(mut p: CrowdDJPlugin) -> Vec<PluginEnvelope> {
+    let emits: Vec<PluginEnvelope> = []
+    if (p.ducking.play_mode && !p.ducking.cued_paused) {
+        p.ducking.play_mode = false
+        if (p.queue_mgr.current_track() is .Some(_)) {
+            p.ducking.cued_paused = true
+        }
+    } else if (p.ducking.cued_paused) {
+        p.ducking.cued_paused = false
+        p.ducking.play_mode = true
+        if p.queue_mgr.current_track() is .Some(cur) {
+            emits.push(emit_trigger_env(p, TRIGGER_TRACK_STARTED, .None, .Some(cur), action_args_new()))
+        }
+    } else {
+        let (next_opt, _) = p.queue_mgr.next_track()
+        if next_opt is .Some(next) {
+            let cp = cdj_config.clone_track(next)
+            p.queue_mgr.set_current_track(.Some(next))
+            p.vote_skip.reset(cp.id)
+            p.ducking.play_mode = true
+            p.ducking.cued_paused = false
+            p.elapsed_ms = 0
+            emits.push(emit_trigger_env(p, TRIGGER_TRACK_STARTED, .None, .Some(cp), action_args_new()))
+        } else {
+            p.ducking.play_mode = false
+        }
+    }
+    if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+    emits.push(push_snapshot_env(mut p))
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+    emits
+}
+
+priv fn stop_playback(mut p: CrowdDJPlugin, reason: str) -> Vec<PluginEnvelope> {
+    let emits: Vec<PluginEnvelope> = []
+    let prev = p.queue_mgr.current_track()
+    let was_active = p.ducking.play_mode || p.ducking.cued_paused || prev is .Some(_)
+    let was_armed = p.ducking.stop_after_current
+    p.ducking.stop_after_current = false
+    p.ducking.play_mode = false
+    let was_cued = p.ducking.cued_paused
+    p.ducking.cued_paused = false
+    p.elapsed_ms = 0
+    if (was_cued) {
+        p.queue_mgr.discard_current_track()
+    } else if (reason == "manual") {
+        p.queue_mgr.requeue_current_track()
+    } else {
+        p.queue_mgr.set_current_track(.None)
+    }
+    if (was_armed) {
+        let ex = action_args_new()
+        action_args_set_bool(mut ex, "enabled", false)
+        emits.push(emit_trigger_env(p, TRIGGER_STOP_AFTER_CURRENT_CHANGED, .None, prev, ex))
+    }
+    if (was_active) {
+        let ex = action_args_new()
+        action_args_set_str(mut ex, "reason", reason)
+        emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, prev, ex))
+    }
+    if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+    emits.push(push_snapshot_env(mut p))
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+    emits
+}
+
+priv fn set_stop_after_current(mut p: CrowdDJPlugin, enabled: bool) -> Vec<PluginEnvelope> {
+    let emits: Vec<PluginEnvelope> = []
+    let prev = p.ducking.stop_after_current
+    p.ducking.stop_after_current = enabled
+    p.add_status = if (enabled) {
+        "Playback will stop after the current song ends"
+    } else if (prev) {
+        "Canceled stop after current song"
+    } else {
+        p.add_status
+    }
+    if (prev != enabled) {
+        let ex = action_args_new()
+        action_args_set_bool(mut ex, "enabled", enabled)
+        emits.push(emit_trigger_env(p, TRIGGER_STOP_AFTER_CURRENT_CHANGED, .None, p.queue_mgr.current_track(), ex))
+    }
+    emits.push(push_snapshot_env(mut p))
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+    emits
+}
+
+priv fn skip_current(mut p: CrowdDJPlugin, reason: str, skipped_by: str, ev: Option<StreamEvent>, reply: str) -> Vec<PluginEnvelope> {
+    let emits: Vec<PluginEnvelope> = []
+    let curr = p.queue_mgr.current_track()
+    if (p.ducking.cued_paused) {
+        p.ducking.cued_paused = false
+        p.queue_mgr.discard_current_track()
+    }
+    p.elapsed_ms = 0
+    if curr is .Some(t) {
+        let ex = action_args_new()
+        action_args_set_str(mut ex, "reason", reason)
+        action_args_set_str(mut ex, "skippedBy", skipped_by)
+        if (!reply.is_empty()) { action_args_set_str(mut ex, "reply", reply) }
+        emits.push(emit_trigger_env(p, TRIGGER_TRACK_SKIPPED, ev, .Some(cdj_config.clone_track(t)), ex))
+    }
+    let (next_opt, _) = p.queue_mgr.next_track()
+    if next_opt is .Some(next) {
+        let cp = cdj_config.clone_track(next)
+        p.queue_mgr.set_current_track(.Some(next))
+        p.vote_skip.reset(cp.id)
+        p.ducking.play_mode = true
+        emits.push(emit_trigger_env(p, TRIGGER_TRACK_STARTED, .None, .Some(cp), action_args_new()))
+    } else {
+        p.ducking.play_mode = false
+        p.queue_mgr.set_current_track(.None)
+        let ex = action_args_new()
+        action_args_set_str(mut ex, "reason", "queue_empty")
+        emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, curr, ex))
+    }
+    if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+    emits.push(push_snapshot_env(mut p))
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+    emits
+}
+
+pub fn CrowdDJPlugin.finish_current_track(mut p: CrowdDJPlugin) -> Vec<PluginEnvelope> {
+    let emits: Vec<PluginEnvelope> = []
+    let finished = p.queue_mgr.current_track()
+    let stopped_after = p.ducking.stop_after_current
+    p.ducking.stop_after_current = false
+    let ex_end = action_args_new()
+    action_args_set_bool(mut ex_end, "stoppedAfterCurrent", stopped_after)
+    emits.push(emit_trigger_env(p, TRIGGER_TRACK_ENDED, .None, finished, ex_end))
+    if (stopped_after) {
+        p.ducking.play_mode = false
+        p.queue_mgr.set_current_track(.None)
+        let ex_chg = action_args_new()
+        action_args_set_bool(mut ex_chg, "enabled", false)
+        emits.push(emit_trigger_env(p, TRIGGER_STOP_AFTER_CURRENT_CHANGED, .None, finished, ex_chg))
+        let ex_trig = action_args_new()
+        action_args_set_str(mut ex_trig, "reason", "stop_after_current")
+        emits.push(emit_trigger_env(p, TRIGGER_STOP_AFTER_CURRENT_TRIGGERED, .None, finished, ex_trig))
+        let ex_stop = action_args_new()
+        action_args_set_str(mut ex_stop, "reason", "stop_after_current")
+        emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, finished, ex_stop))
+    } else if (p.cfg.autoplay) {
+        let (next_opt, _) = p.queue_mgr.next_track()
+        if next_opt is .Some(next) {
+            let cp = cdj_config.clone_track(next)
+            p.queue_mgr.set_current_track(.Some(next))
+            p.vote_skip.reset(cp.id)
+            p.ducking.play_mode = true
+            emits.push(emit_trigger_env(p, TRIGGER_TRACK_STARTED, .None, .Some(cp), action_args_new()))
+        } else {
+            p.ducking.play_mode = false
+            p.queue_mgr.set_current_track(.None)
+            let ex_stop = action_args_new()
+            action_args_set_str(mut ex_stop, "reason", "queue_empty")
+            emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, finished, ex_stop))
+        }
+    } else {
+        p.ducking.play_mode = false
+        p.queue_mgr.set_current_track(.None)
+        let ex_stop = action_args_new()
+        action_args_set_str(mut ex_stop, "reason", "autoplay_off")
+        emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, finished, ex_stop))
+    }
+    if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+    emits.push(push_snapshot_env(mut p))
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+    emits
+}
+
+priv fn emit_requests_toggled(p: CrowdDJPlugin) -> PluginEnvelope {
+    let accepting = p.cfg.accepting_requests
+    let ex = action_args_new()
+    action_args_set_bool(mut ex, "acceptingRequests", accepting)
+    action_args_set_str(mut ex, "statusText", if (accepting) { "open" } else { "closed" })
+    emit_trigger_env(p, TRIGGER_REQUESTS_TOGGLED, .None, .None, ex)
+}
+
+priv fn resolve_track_offline(p: CrowdDJPlugin, query: str) -> Option<cdj_config.Track> {
+    let key = std.text.ascii_lower_str(query.trim())
+    if p.mock_tracks.lookup(key) is .Some(t) {
+        return .Some(cdj_config.clone_track(t))
+    }
+    if p.mock_default_track is .Some(dt) {
+        return .Some(cdj_config.clone_track(dt))
+    }
+    .None
+}
+
+priv fn extract_request_query(args: ActionArgs) -> str {
+    let query = action_args_get_str(args, "query", "").trim()
+    if (query.is_empty()) { query = action_args_get_str(args, "rawInput", "").trim() }
+    if (query.is_empty()) { query = action_args_get_str(args, "message", "").trim() }
+    query
+}
+
+priv fn run_request_song(mut p: CrowdDJPlugin, args: ActionArgs) -> (RunActionResponse, Vec<PluginEnvelope>) {
+    let query = extract_request_query(args)
+    let resolved = resolve_track_offline(p, query)
+    let err_msg = if (p.last_resolve_error.is_empty()) { "no matching track" } else { p.last_resolve_error.clone() }
+    p.last_resolve_error = ""
+    run_request_song_with(mut p, args, resolved, err_msg)
+}
+
+priv fn run_request_song_with(
+    mut p: CrowdDJPlugin,
+    args: ActionArgs,
+    resolved_opt: Option<cdj_config.Track>,
+    not_found_reason: str,
+) -> (RunActionResponse, Vec<PluginEnvelope>) {
+    let (ev, raw_user, roles) = stream_event_from_action_args(args)
+    let user = if (raw_user.is_empty()) { "Streamer" } else { raw_user }
+    let query = extract_request_query(args)
+
+    let is_redemption = std.text.ascii_lower_str(ev.kind) == "redemption" || !action_args_get_str(args, "redemptionId", "").trim().is_empty()
+    let paid = match (action_args_get_bool(args, "paid")) {
+        .Some(b) => b
+        .None => is_redemption
+    }
+    let source = if (is_redemption) { "redemption" } else if (!ev.platform.is_empty()) { "chat" } else { "action" }
+    let emits: Vec<PluginEnvelope> = []
+
+    let outcome = SongRequestOutcome { query: query.clone() }
+    if (query.is_empty()) {
+        outcome = SongRequestOutcome {
+            status: "rejected", outcome: "missing_query", rejected: true
+            reason: "missing query", query: query
+            reply: "@${user} Please provide a song title, artist, or YouTube URL."
+        }
+    } else if (!p.cfg.accepting_requests && !paid) {
+        outcome = SongRequestOutcome {
+            status: "rejected", outcome: "requests_closed", rejected: true
+            reason: "requests closed", query: query
+            reply: "@${user} Song requests are currently closed."
+        }
+    } else if (cdj_config.is_user_banned(p.cfg, user)) {
+        outcome = SongRequestOutcome {
+            status: "rejected", outcome: "filtered", rejected: true
+            reason: "user banned", query: query
+            reply: "@${user} You are banned from requesting songs."
+        }
+    } else {
+        match (resolved_opt) {
+            .None => {
+                let reason = if (not_found_reason.is_empty()) { "no matching track" } else { not_found_reason.clone() }
+                outcome = SongRequestOutcome {
+                    status: "not_found", outcome: "not_found", rejected: true
+                    reason: reason.clone(), query: query
+                    reply: "@${user} Sorry, could not find or resolve that song (${reason})."
+                }
+            }
+            .Some(tr) => {
+                let tr_mut = cdj_config.clone_track(tr)
+                tr_mut.requester = user.clone()
+                tr_mut.paid = paid
+                tr_mut.is_backup = false
+                attach_stream_origin(mut tr_mut, .Some(ev.clone()), query)
+                let tr_for_res = cdj_config.clone_track(tr_mut)
+                sync_queue_config(mut p)
+                let add_res: Result<(u64, bool), str> = try {
+                    .Ok(p.queue_mgr.add_request(move tr_mut, roles.view_of())?)
+                } catch {
+                    cdj_queue.QueueError.RequestsDisabled => .Err("requests_closed")
+                    cdj_queue.QueueError.UserLevelTooLow => .Err("level_too_low")
+                    cdj_queue.QueueError.QueueFull => .Err("queue_full")
+                    cdj_queue.QueueError.UserLimitReached => .Err("user_limit")
+                    cdj_queue.QueueError.TrackNotFound => .Err("error")
+                }
+                match (add_res) {
+                    .Err(code) => {
+                        outcome = SongRequestOutcome {
+                            status: "rejected", outcome: code.clone(), rejected: true
+                            reason: code.clone(), query: query
+                            reply: "@${user} Request rejected (${code})."
+                            track: .Some(tr_for_res)
+                        }
+                    }
+                    .Ok((pos, needs_appr)) => {
+                        if (needs_appr) {
+                            outcome = SongRequestOutcome {
+                                status: "pending", outcome: "pending_approval", rejected: false
+                                needs_approval: true, position: pos, query: query
+                                reply: "@${user} \"${tr_for_res.title}\" (${tr_for_res.duration_string()}) has been submitted for streamer approval."
+                                track: .Some(tr_for_res)
+                            }
+                        } else {
+                            outcome = SongRequestOutcome {
+                                status: "queued", outcome: "queued", rejected: false
+                                needs_approval: false, position: pos, query: query
+                                reply: "@${user} \"${tr_for_res.title}\" by ${tr_for_res.artist} [${tr_for_res.duration_string()}] was added to the queue at position #${pos}."
+                                track: .Some(tr_for_res)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let qlen = p.queue_mgr.snapshot().total_request_count
+    let trigs = build_song_request_triggers(.Some(ev), source, paid, outcome, qlen)
+    for i in 0..trigs.len() {
+        emits.push(PluginEnvelope { request_id: 0u64, payload: .EmitTrigger(trigs[i].clone()) })
+    }
+    emits.push(push_snapshot_env(mut p))
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+
+    let extra = build_song_request_extra(source, paid, outcome, qlen)
+    if outcome.track is .Some(t) { populate_track_args(mut extra, t) }
+    (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, emits)
+}
+
+pub fn CrowdDJPlugin.run_action(mut p: CrowdDJPlugin, req: RunActionRequest) -> (RunActionResponse, Vec<PluginEnvelope>) {
+    let action_id = std.text.ascii_lower_str(req.action_id.trim())
+    let args = action_args_clone(req.args)
+    match (action_id) {
+        "play_pause" => (RunActionResponse { continue_chain: true, updated_args: args }, toggle_play_pause(mut p))
+        "play" => (RunActionResponse { continue_chain: true, updated_args: args }, toggle_play_pause(mut p))
+        "pause" => (RunActionResponse { continue_chain: true, updated_args: args }, toggle_play_pause(mut p))
+        "skip" => {
+            let (ev, user, _) = stream_event_from_action_args(args)
+            let by = if (user.is_empty()) { "Action" } else { user }
+            let ev_opt: Option<StreamEvent> = if (user.is_empty()) { .None } else { .Some(ev) }
+            (RunActionResponse { continue_chain: true, updated_args: args }, skip_current(mut p, "action", by, ev_opt, ""))
+        }
+        "next" => (RunActionResponse { continue_chain: true, updated_args: args }, skip_current(mut p, "action", "Action", .None, ""))
+        "stop" => (RunActionResponse { continue_chain: true, updated_args: args }, stop_playback(mut p, "manual"))
+        "stop_after_current" => {
+            let mode = std.text.ascii_lower_str(action_args_get_str(args, "mode", "").trim())
+            let target = if (mode == "enable" || mode == "on" || mode == "true" || mode == "1") { true }
+                else if (mode == "disable" || mode == "off" || mode == "false" || mode == "0" || mode == "cancel") { false }
+                else if (mode == "toggle") { !p.ducking.stop_after_current }
+                else { action_args_get_bool(args, "enabled") ?? !p.ducking.stop_after_current }
+            let emits = set_stop_after_current(mut p, target)
+            let upd = action_args_clone(args)
+            action_args_set_bool(mut upd, "stopAfterCurrent", target)
+            (RunActionResponse { continue_chain: true, updated_args: upd }, emits)
+        }
+        "toggle_requests" => {
+            p.cfg.accepting_requests = !p.cfg.accepting_requests
+            sync_queue_config(mut p)
+            let emits: Vec<PluginEnvelope> = [push_snapshot_env(mut p), emit_requests_toggled(p)]
+            push_all_emits(mut emits, collect_visual_updates(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        "save_backup" => {
+            let emits: Vec<PluginEnvelope> = []
+            if p.queue_mgr.current_track() is .Some(curr) {
+                if (!p.queue_mgr.has_backup_track(curr.id)) {
+                    let cp = cdj_config.clone_track(curr)
+                    if (cp.discovered_by.is_empty() && !curr.is_backup) {
+                        let req_name = strip_leading_at(curr.requester)
+                        if (!req_name.is_empty() && std.text.ascii_lower_str(req_name) != "backup playlist") {
+                            cp.discovered_by = req_name
+                        }
+                    }
+                    cp.is_backup = true
+                    cp.requester = "Backup Playlist"
+                    p.add_status = "Saved \"${cp.title}\" to Backup Playlist"
+                    p.queue_mgr.add_backup_track(move cp)
+                }
+                emits.push(push_snapshot_env(mut p))
+                push_all_emits(mut emits, collect_visual_updates(mut p))
+            }
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        "mute_toggle" => {
+            let _ = p.ducking.toggle_mute()
+            p.cfg.volume = p.ducking.user_volume.to_f64()
+            let emits = collect_visual_updates(mut p)
+            if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+            emits.push(push_snapshot_env(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        "mute" => {
+            let _ = p.ducking.toggle_mute()
+            p.cfg.volume = p.ducking.user_volume.to_f64()
+            let emits = collect_visual_updates(mut p)
+            emits.push(push_snapshot_env(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        "volume_up" => {
+            let _ = p.ducking.adjust_volume_delta(0.05f32)
+            p.cfg.volume = p.ducking.user_volume.to_f64()
+            let emits = collect_visual_updates(mut p)
+            emits.push(push_snapshot_env(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        "volume_down" => {
+            let _ = p.ducking.adjust_volume_delta(-0.05f32)
+            p.cfg.volume = p.ducking.user_volume.to_f64()
+            let emits = collect_visual_updates(mut p)
+            emits.push(push_snapshot_env(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        "volume_set" => {
+            let emits: Vec<PluginEnvelope> = []
+            if parse_action_volume(args, "volume") is .Some(vol) {
+                push_all_emits(mut emits, set_user_volume(mut p, vol))
+            }
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        "volume" => {
+            let emits: Vec<PluginEnvelope> = []
+            if (action_args_get_bool(args, "mute_toggle") ?? false) {
+                let _ = p.ducking.toggle_mute()
+                p.cfg.volume = p.ducking.user_volume.to_f64()
+                push_all_emits(mut emits, collect_visual_updates(mut p))
+                emits.push(push_snapshot_env(mut p))
+            } else if action_args_get_f64(args, "delta") is .Some(delta_raw) {
+                let d = if (delta_raw > 1.5 || delta_raw < -1.5) { delta_raw / 100.0 } else { delta_raw }
+                let _ = p.ducking.adjust_volume_delta(d.to_f32())
+                p.cfg.volume = p.ducking.user_volume.to_f64()
+                push_all_emits(mut emits, collect_visual_updates(mut p))
+                emits.push(push_snapshot_env(mut p))
+            } else if parse_action_volume(args, "volume") is .Some(vol) {
+                push_all_emits(mut emits, set_user_volume(mut p, vol))
+            } else {
+                let _ = p.ducking.toggle_mute()
+                p.cfg.volume = p.ducking.user_volume.to_f64()
+                push_all_emits(mut emits, collect_visual_updates(mut p))
+                emits.push(push_snapshot_env(mut p))
+            }
+            (RunActionResponse { continue_chain: true, updated_args: args }, emits)
+        }
+        // PR #13 Bot Automation Plugin Actions (9 total)
+        "request_song" => run_request_song(mut p, args)
+        "current_song" => {
+            let qlen = p.queue_mgr.snapshot().total_request_count
+            let extra = action_args_new()
+            action_args_set_int(mut extra, "queueLength", qlen.to_i64())
+            if p.queue_mgr.current_track() is .Some(cur) {
+                action_args_set_bool(mut extra, "hasTrack", true)
+                action_args_set_str(mut extra, "reply", "Now playing: \"${cur.title}\" by ${cur.artist} [${cur.duration_string()}] (${format_track_credit(cur)})")
+                populate_track_args(mut extra, cur)
+            } else {
+                action_args_set_bool(mut extra, "hasTrack", false)
+                action_args_set_str(mut extra, "reply", "No song is currently playing.")
+            }
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, [])
+        }
+        "next_song" => {
+            let qlen = p.queue_mgr.snapshot().total_request_count
+            let extra = action_args_new()
+            action_args_set_int(mut extra, "queueLength", qlen.to_i64())
+            if p.queue_mgr.next_up_track() is .Some(nxt) {
+                action_args_set_bool(mut extra, "hasTrack", true)
+                action_args_set_str(mut extra, "reply", "Up next: \"${nxt.title}\" by ${nxt.artist} [${nxt.duration_string()}]")
+                populate_track_args(mut extra, nxt)
+            } else {
+                action_args_set_bool(mut extra, "hasTrack", false)
+                action_args_set_str(mut extra, "reply", "The queue is empty.")
+            }
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, [])
+        }
+        "queue_info" => {
+            let snap = p.queue_mgr.snapshot()
+            let qlen = snap.total_request_count
+            let extra = action_args_new()
+            action_args_set_int(mut extra, "queueLength", qlen.to_i64())
+            let reply = if (qlen == 0u64) { "The request queue is currently empty." } else { "There are ${qlen} song(s) in the request queue." }
+            action_args_set_str(mut extra, "reply", reply)
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, [])
+        }
+        "when_song" => {
+            let (_, raw_user, _) = stream_event_from_action_args(args)
+            let explicit = strip_leading_at(action_args_get_str(args, "user", ""))
+            let user = if (!explicit.is_empty()) { explicit } else { raw_user }
+            let (pos, wait_ms, tr_opt, found) = p.queue_mgr.get_estimated_wait_time(user)
+            let extra = action_args_new()
+            action_args_set_bool(mut extra, "found", found)
+            action_args_set_int(mut extra, "queueLength", p.queue_mgr.snapshot().total_request_count.to_i64())
+            if (found) {
+                let wait_min = (wait_ms + 59999) / 60000
+                action_args_set_int(mut extra, "queuePosition", pos.to_i64())
+                action_args_set_int(mut extra, "waitMinutes", wait_min)
+                if tr_opt is .Some(t) {
+                    action_args_set_str(mut extra, "reply", "@${user} \"${t.title}\" is #${pos} in queue (~${wait_min} min wait).")
+                    populate_track_args(mut extra, t)
+                }
+            } else {
+                action_args_set_str(mut extra, "reply", "@${user} You don't have a song in the queue right now.")
+            }
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, [])
+        }
+        "remove_user_song" => {
+            let (ev, raw_user, _) = stream_event_from_action_args(args)
+            let explicit = strip_leading_at(action_args_get_str(args, "user", ""))
+            let user = if (!explicit.is_empty()) { explicit } else { raw_user }
+            let emits: Vec<PluginEnvelope> = []
+            let extra = action_args_new()
+            let rem_opt: Option<cdj_config.Track> = try {
+                .Some(p.queue_mgr.remove_user_last_request(user)?)
+            } catch {
+                cdj_queue.QueueError.TrackNotFound => .None
+                cdj_queue.QueueError.QueueFull => .None
+                cdj_queue.QueueError.UserLimitReached => .None
+                cdj_queue.QueueError.RequestsDisabled => .None
+                cdj_queue.QueueError.UserLevelTooLow => .None
+            }
+            if rem_opt is .Some(tr) {
+                let reply = "@${user} Removed your last requested song: \"${tr.title}\"."
+                action_args_set_bool(mut extra, "removed", true)
+                action_args_set_str(mut extra, "reply", reply)
+                populate_track_args(mut extra, tr)
+                let ex = action_args_new()
+                action_args_set_str(mut ex, "removedBy", user)
+                action_args_set_str(mut ex, "reason", "wrongsong")
+                action_args_set_str(mut ex, "reply", reply)
+                emits.push(emit_trigger_env(p, TRIGGER_REQUEST_REMOVED, .Some(ev), .Some(tr), ex))
+            } else {
+                action_args_set_bool(mut extra, "removed", false)
+                action_args_set_str(mut extra, "reply", "@${user} You don't have any songs in the queue to remove.")
+            }
+            action_args_set_int(mut extra, "queueLength", p.queue_mgr.snapshot().total_request_count.to_i64())
+            emits.push(push_snapshot_env(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, emits)
+        }
+        "remove_song" => {
+            let (ev, raw_user, _) = stream_event_from_action_args(args)
+            let user = if (raw_user.is_empty()) { "Moderator" } else { raw_user }
+            let target = action_args_get_str(args, "target", "").trim()
+            if (target.is_empty()) { target = action_args_get_str(args, "rawInput", "").trim() }
+            let emits: Vec<PluginEnvelope> = []
+            let extra = action_args_new()
+            let rem_opt: Option<cdj_config.Track> = .None
+            if (!target.is_empty()) {
+                if (target.starts_with("#")) {
+                    let num_s = target[1..target.len()].clone()
+                    let pos_opt: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch { std.Malformed => .None, std.Overflow => .None }
+                    if pos_opt is .Some(pos) {
+                        let snap = p.queue_mgr.snapshot()
+                        if (pos >= 1u64 && pos <= snap.request_queue.len()) {
+                            let tid = snap.request_queue[pos - 1u64].id.clone()
+                            rem_opt = try { .Some(p.queue_mgr.remove_request(tid)?) } catch {
+                                cdj_queue.QueueError.TrackNotFound => .None
+                                cdj_queue.QueueError.QueueFull => .None
+                                cdj_queue.QueueError.UserLimitReached => .None
+                                cdj_queue.QueueError.RequestsDisabled => .None
+                                cdj_queue.QueueError.UserLevelTooLow => .None
+                            }
+                        }
+                    }
+                } else if (target.starts_with("@")) {
+                    let uname = strip_leading_at(target)
+                    rem_opt = try { .Some(p.queue_mgr.remove_user_last_request(uname)?) } catch {
+                        cdj_queue.QueueError.TrackNotFound => .None
+                        cdj_queue.QueueError.QueueFull => .None
+                        cdj_queue.QueueError.UserLimitReached => .None
+                        cdj_queue.QueueError.RequestsDisabled => .None
+                        cdj_queue.QueueError.UserLevelTooLow => .None
+                    }
+                } else {
+                    rem_opt = try { .Some(p.queue_mgr.remove_request(target)?) } catch {
+                        cdj_queue.QueueError.TrackNotFound => .None
+                        cdj_queue.QueueError.QueueFull => .None
+                        cdj_queue.QueueError.UserLimitReached => .None
+                        cdj_queue.QueueError.RequestsDisabled => .None
+                        cdj_queue.QueueError.UserLevelTooLow => .None
+                    }
+                }
+            }
+            if rem_opt is .Some(tr) {
+                let reply = "Removed \"${tr.title}\" from the queue."
+                action_args_set_bool(mut extra, "removed", true)
+                action_args_set_str(mut extra, "reply", reply)
+                populate_track_args(mut extra, tr)
+                let ex = action_args_new()
+                action_args_set_str(mut ex, "removedBy", user)
+                action_args_set_str(mut ex, "reason", "moderator")
+                action_args_set_str(mut ex, "reply", reply)
+                emits.push(emit_trigger_env(p, TRIGGER_REQUEST_REMOVED, .Some(ev), .Some(tr), ex))
+            } else {
+                action_args_set_bool(mut extra, "removed", false)
+                action_args_set_str(mut extra, "reply", "No matching song found to remove.")
+            }
+            action_args_set_int(mut extra, "queueLength", p.queue_mgr.snapshot().total_request_count.to_i64())
+            emits.push(push_snapshot_env(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, emits)
+        }
+        "clear_queue" => {
+            let cleared = p.queue_mgr.clear_requests()
+            let extra = action_args_new()
+            action_args_set_int(mut extra, "clearedCount", cleared.to_i64())
+            action_args_set_int(mut extra, "queueLength", 0)
+            action_args_set_str(mut extra, "reply", "Cleared ${cleared} song(s) from the request queue.")
+            let emits: Vec<PluginEnvelope> = [push_snapshot_env(mut p)]
+            push_all_emits(mut emits, collect_visual_updates(mut p))
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, emits)
+        }
+        "vote_skip" => {
+            let (ev, raw_user, _) = stream_event_from_action_args(args)
+            let explicit = strip_leading_at(action_args_get_str(args, "user", ""))
+            let user = if (!explicit.is_empty()) { explicit } else if (!raw_user.is_empty()) { raw_user } else { "viewer" }
+            let emits: Vec<PluginEnvelope> = []
+            let extra = action_args_new()
+            if p.queue_mgr.current_track() is .Some(curr) {
+                let (votes, needed, passed) = p.vote_skip.cast_vote(curr.id, user, p.cfg.votes_required)
+                let reply = if (passed) {
+                    "Vote skip passed (${votes}/${needed})! Skipping \"${curr.title}\"."
+                } else {
+                    "@${user} voted to skip the current song (${votes}/${needed} votes required)."
+                }
+                action_args_set_str(mut extra, "reply", reply)
+                action_args_set_int(mut extra, "votes", votes.to_i64())
+                action_args_set_int(mut extra, "votesNeeded", needed)
+                action_args_set_bool(mut extra, "passed", passed)
+                populate_track_args(mut extra, curr)
+                let ex = action_args_new()
+                action_args_set_int(mut ex, "votes", votes.to_i64())
+                action_args_set_int(mut ex, "votesNeeded", needed)
+                action_args_set_bool(mut ex, "passed", passed)
+                action_args_set_str(mut ex, "reply", reply)
+                emits.push(emit_trigger_env(p, TRIGGER_VOTE_SKIP, .Some(ev.clone()), .Some(cdj_config.clone_track(curr)), ex))
+                if (passed) {
+                    push_all_emits(mut emits, skip_current(mut p, "vote_skip", user, .Some(ev), reply))
+                }
+            } else {
+                action_args_set_str(mut extra, "reply", "No song is currently playing to vote skip.")
+                action_args_set_int(mut extra, "votes", 0)
+                action_args_set_int(mut extra, "votesNeeded", 0)
+                action_args_set_bool(mut extra, "passed", false)
+            }
+            action_args_set_int(mut extra, "queueLength", p.queue_mgr.snapshot().total_request_count.to_i64())
+            (RunActionResponse { continue_chain: true, updated_args: action_args_merge(args, extra) }, emits)
+        }
+        _ => (
+            RunActionResponse {
+                continue_chain: false
+                updated_args: action_args_new()
+                error: .Some(APIError { code: ERROR_CODE_INVALID_ARGUMENT, message: "unknown CrowdDJ action \"${action_id}\"" })
+            },
+            [],
+        )
+    }
+}
+
+priv fn handle_row_action(mut p: CrowdDJPlugin, cmd: str) -> Vec<PluginEnvelope> {
+    let parts = cmd.split(":")
+    if (parts.len() < 2u64) { return [] }
+    let action = parts[0]
+    let id = parts[1]
+    let emits: Vec<PluginEnvelope> = []
+    match (action) {
+        "appr-ok" => {
+            let tr_opt: Option<cdj_config.Track> = try { .Some(p.queue_mgr.approve(id)?) } catch {
+                cdj_queue.QueueError.TrackNotFound => .None
+                cdj_queue.QueueError.QueueFull => .None
+                cdj_queue.QueueError.UserLimitReached => .None
+                cdj_queue.QueueError.RequestsDisabled => .None
+                cdj_queue.QueueError.UserLevelTooLow => .None
+            }
+            if tr_opt is .Some(tr) {
+                let ex = action_args_new()
+                action_args_set_int(mut ex, "queuePosition", p.queue_mgr.snapshot().total_request_count.to_i64())
+                emits.push(emit_trigger_env(p, TRIGGER_REQUEST_APPROVED, .None, .Some(tr), ex))
+            }
+            emits.push(push_snapshot_env(mut p))
+        }
+        "appr-no" => {
+            let tr_opt: Option<cdj_config.Track> = try { .Some(p.queue_mgr.reject(id)?) } catch {
+                cdj_queue.QueueError.TrackNotFound => .None
+                cdj_queue.QueueError.QueueFull => .None
+                cdj_queue.QueueError.UserLimitReached => .None
+                cdj_queue.QueueError.RequestsDisabled => .None
+                cdj_queue.QueueError.UserLevelTooLow => .None
+            }
+            if tr_opt is .Some(tr) {
+                emits.push(emit_trigger_env(p, TRIGGER_REQUEST_DENIED, .None, .Some(tr), action_args_new()))
+            }
+            emits.push(push_snapshot_env(mut p))
+        }
+        "req-bump" => {
+            let bumped = try {
+                p.queue_mgr.bump_to_top(id)?
+                true
+            } catch {
+                cdj_queue.QueueError.TrackNotFound => false
+                cdj_queue.QueueError.QueueFull => false
+                cdj_queue.QueueError.UserLimitReached => false
+                cdj_queue.QueueError.RequestsDisabled => false
+                cdj_queue.QueueError.UserLevelTooLow => false
+            }
+            if (!bumped) {
+                p.add_status = "Track not found in queue."
+            }
+            emits.push(push_snapshot_env(mut p))
+        }
+        "req-del" => {
+            let tr_opt: Option<cdj_config.Track> = try { .Some(p.queue_mgr.remove_request(id)?) } catch {
+                cdj_queue.QueueError.TrackNotFound => .None
+                cdj_queue.QueueError.QueueFull => .None
+                cdj_queue.QueueError.UserLimitReached => .None
+                cdj_queue.QueueError.RequestsDisabled => .None
+                cdj_queue.QueueError.UserLevelTooLow => .None
+            }
+            if tr_opt is .Some(tr) {
+                let ex = action_args_new()
+                action_args_set_str(mut ex, "removedBy", "Streamer")
+                action_args_set_str(mut ex, "reason", "streamer")
+                emits.push(emit_trigger_env(p, TRIGGER_REQUEST_REMOVED, .None, .Some(tr), ex))
+            }
+            emits.push(push_snapshot_env(mut p))
+        }
+        "bkp-del" => {
+            let _ = p.queue_mgr.remove_backup_track(id)
+            emits.push(push_snapshot_env(mut p))
+        }
+        "unp-del" => {
+            let next: Vec<UnplayableEntry> = []
+            for i in 0..p.unplayable.len() {
+                if (p.unplayable[i].id != id) { next.push(p.unplayable[i].clone()) }
+            }
+            p.unplayable = next
+            emits.push(push_snapshot_env(mut p))
+        }
+        _ => ()
+    }
+    emits
+}
+
+pub fn CrowdDJPlugin.on_ui_event(mut p: CrowdDJPlugin, ev: UIEvent) -> (Option<UIPatchBatch>, Vec<PluginEnvelope>) {
+    let nid = ev.node_id
+    if (nid != "set-bkp-clear") {
+        p.confirm_clear_backup = false
+    }
+    if (nid.starts_with("act:") && nid.len() > 4u64) {
+        let rest = nid[4..nid.len()].clone()
+        return (.None, handle_row_action(mut p, rest))
+    }
+    match (nid) {
+        "crowddj-tabs" => {
+            if (ev.kind == UI_EVENT_TAB_SELECTED && !ev.string_value.is_empty()) {
+                p.active_tab = ev.string_value.clone()
+            }
+            (.None, [])
+        }
+        "play-pause" => (.None, toggle_play_pause(mut p))
+        "skip-btn" => (.None, skip_current(mut p, "streamer", "Streamer", .None, ""))
+        "stop-btn" => (.None, stop_playback(mut p, "manual"))
+        "stop-after-btn" => (.None, set_stop_after_current(mut p, !p.ducking.stop_after_current))
+        "mute-btn" => {
+            let _ = p.ducking.toggle_mute()
+            p.cfg.volume = p.ducking.user_volume.to_f64()
+            let emits = collect_visual_updates(mut p)
+            emits.push(push_snapshot_env(mut p))
+            (.None, emits)
+        }
+        "vol-slider" => {
+            let vol = (ev.number_value / 100.0).to_f32()
+            let _ = p.ducking.set_user_volume(vol)
+            p.cfg.volume = p.ducking.user_volume.to_f64()
+            let base = p.revision
+            p.revision += 1u64
+            let pct = p.ducking.volume_percent()
+            let batch = UIPatchBatch { view_id: "player", base_revision: base, revision: p.revision, ops: [patch_set_text("vol-lbl", "${pct}%")] }
+            (.Some(batch), collect_visual_updates(mut p))
+        }
+        "toggle-requests" => {
+            p.cfg.accepting_requests = !p.cfg.accepting_requests
+            sync_queue_config(mut p)
+            let emits: Vec<PluginEnvelope> = [push_snapshot_env(mut p), emit_requests_toggled(p)]
+            push_all_emits(mut emits, collect_visual_updates(mut p))
+            (.None, emits)
+        }
+        "set-accepting" => {
+            let prev = p.cfg.accepting_requests
+            p.cfg.accepting_requests = ev.bool_value
+            sync_queue_config(mut p)
+            let emits: Vec<PluginEnvelope> = [push_snapshot_env(mut p)]
+            if (prev != p.cfg.accepting_requests) { emits.push(emit_requests_toggled(p)) }
+            push_all_emits(mut emits, collect_visual_updates(mut p))
+            (.None, emits)
+        }
+        "approve-check" => {
+            p.cfg.approve_requests_first = ev.bool_value
+            sync_queue_config(mut p)
+            (.None, [push_snapshot_env(mut p)])
+        }
+        "set-approve" => {
+            p.cfg.approve_requests_first = ev.bool_value
+            sync_queue_config(mut p)
+            (.None, [push_snapshot_env(mut p)])
+        }
+        "set-duck-on" => {
+            let _ = p.ducking.apply_settings(DuckingSettings {
+                duck_enabled: ev.bool_value, duck_percent: p.ducking.duck_percent
+                mic_duck_enabled: p.ducking.mic_duck_enabled, mic_duck_percent: p.ducking.mic_duck_percent
+            })
+            (.None, [])
+        }
+        "set-duck-slider" => {
+            let pct = if (ev.number_value < 0.0) { 0.0 } else if (ev.number_value > 100.0) { 100.0 } else { ev.number_value }
+            let _ = p.ducking.apply_settings(DuckingSettings {
+                duck_enabled: p.ducking.duck_enabled, duck_percent: pct
+                mic_duck_enabled: p.ducking.mic_duck_enabled, mic_duck_percent: p.ducking.mic_duck_percent
+            })
+            let base = p.revision
+            p.revision += 1u64
+            let pct_i = (pct + 0.5).to_i32()
+            (.Some(UIPatchBatch { view_id: "player", base_revision: base, revision: p.revision, ops: [patch_set_text("set-duck-lbl", "TTS Ducked Volume: ${pct_i}%")] }), [])
+        }
+        "set-mic-duck-on" => {
+            let _ = p.ducking.apply_settings(DuckingSettings {
+                duck_enabled: p.ducking.duck_enabled, duck_percent: p.ducking.duck_percent
+                mic_duck_enabled: ev.bool_value, mic_duck_percent: p.ducking.mic_duck_percent
+            })
+            (.None, [])
+        }
+        "set-mic-duck-slider" => {
+            let pct = if (ev.number_value < 0.0) { 0.0 } else if (ev.number_value > 100.0) { 100.0 } else { ev.number_value }
+            let _ = p.ducking.apply_settings(DuckingSettings {
+                duck_enabled: p.ducking.duck_enabled, duck_percent: p.ducking.duck_percent
+                mic_duck_enabled: p.ducking.mic_duck_enabled, mic_duck_percent: pct
+            })
+            let base = p.revision
+            p.revision += 1u64
+            let pct_i = (pct + 0.5).to_i32()
+            (.Some(UIPatchBatch { view_id: "player", base_revision: base, revision: p.revision, ops: [patch_set_text("set-mic-duck-lbl", "Mic Ducked Volume: ${pct_i}%")] }), [])
+        }
+        "set-bkp-clear" => {
+            if (!p.confirm_clear_backup) {
+                p.confirm_clear_backup = true
+                return (.None, [push_snapshot_env(mut p)])
+            }
+            p.confirm_clear_backup = false
+            p.queue_mgr.set_backup_playlist([], false)
+            p.add_status = "Backup Playlist cleared."
+            (.None, [push_snapshot_env(mut p)])
+        }
+        "mode-queue" => { p.view_mode = "queue"; (.None, [push_snapshot_env(mut p)]) }
+        "mode-history" => { p.view_mode = "history"; (.None, [push_snapshot_env(mut p)]) }
+        "mode-unplayable" => { p.view_mode = "unplayable"; (.None, [push_snapshot_env(mut p)]) }
+        "quick-add-input" => {
+            p.quick_add_text = ev.string_value.clone()
+            if (ev.kind == UI_EVENT_SUBMIT) {
+                let q = p.quick_add_text.trim()
+                return (.None, run_quick_add_with(mut p, resolve_track_offline(p, q), ""))
+            }
+            (.None, [])
+        }
+        "quick-add-btn" => {
+            let q = p.quick_add_text.trim()
+            (.None, run_quick_add_with(mut p, resolve_track_offline(p, q), ""))
+        }
+        "backup-search" => {
+            p.backup_filter = ev.string_value.clone()
+            let snap = p.queue_mgr.snapshot()
+            let base = p.revision
+            p.revision += 1u64
+            let node = build_backup_results_node(snap, p.backup_filter, p.show_more_backup)
+            (.Some(UIPatchBatch { view_id: "player", base_revision: base, revision: p.revision, ops: [patch_replace_node("backup-results", node)] }), [])
+        }
+        "backup-clear" => {
+            p.backup_filter = ""
+            let snap = p.queue_mgr.snapshot()
+            let base = p.revision
+            p.revision += 1u64
+            let node = build_backup_results_node(snap, "", p.show_more_backup)
+            (.Some(UIPatchBatch {
+                view_id: "player", base_revision: base, revision: p.revision
+                ops: [patch_set_value("backup-search", "", true), patch_replace_node("backup-results", node)]
+            }), [])
+        }
+        "clear-queue-btn" => {
+            let _ = p.queue_mgr.clear_requests()
+            p.add_status = "Cleared requests queue"
+            (.None, [push_snapshot_env(mut p)])
+        }
+        "test-overlay" => {
+            let test_tr = cdj_config.Track {
+                id: "test-1", title: "CrowdDJ Test Track - Synthwave Mix", artist: "Mr. Poundsign"
+                duration_ms: 225000, requester: "@StreamTester"
+            }
+            let payload = encode_now_playing_state(p.cfg, .Playing, .Some(test_tr), 42.0, 3u64)
+            (.None, [PluginEnvelope { request_id: 0u64, payload: .OverlayBroadcast(OverlayBroadcastRequest { event_name: "now_playing", json_payload: payload }) }])
+        }
+        _ => (.None, [])
+    }
+}
+
+pub fn CrowdDJPlugin.render_view(mut p: CrowdDJPlugin, view_id: str) -> UISnapshot {
+    if (p.revision == 0u64) { p.revision = 1u64 }
+    build_plugin_snapshot(p, view_id, p.revision)
+}
+
+pub fn CrowdDJPlugin.dispatch_host_envelope(mut p: CrowdDJPlugin, env: HostEnvelope) -> Vec<PluginEnvelope> {
+    let rid = env.request_id
+    match (env.payload) {
+        .GetManifest => {
+            let m = p.manifest()
+            [PluginEnvelope { request_id: rid, payload: .Manifest(ManifestResponse { manifest: .Some(m) }) }]
+        }
+        .Init(req) => {
+            let out: Vec<PluginEnvelope> = [PluginEnvelope { request_id: rid, payload: .Ack(AckResponse { ok: true }) }]
+            push_all_emits(mut out, p.init(req))
+            out
+        }
+        .Shutdown => {
+            p.shutdown_requested = true
+            [PluginEnvelope { request_id: rid, payload: .Ack(AckResponse { ok: true }) }]
+        }
+        .OnEvent(ev) => {
+            let ack = p.on_event(ev)
+            [PluginEnvelope { request_id: rid, payload: .Ack(ack) }]
+        }
+        .OnGlobalSettings(gs) => {
+            p.apply_global_settings(gs)
+            let out: Vec<PluginEnvelope> = [PluginEnvelope { request_id: rid, payload: .Ack(AckResponse { ok: true }) }]
+            out.push(push_snapshot_env(mut p))
+            out
+        }
+        .OnConfigAction { action_key, settings } => {
+            let _ = settings
+            let ack = match (action_key) {
+                "yt_signout" => { p.yt_signed_in = false; AckResponse { ok: true } }
+                "test_audio_device" => AckResponse { ok: true }
+                "yt_signin" => AckResponse { ok: false, error: .Some(APIError { code: ERROR_CODE_UNSUPPORTED_CAPABILITY, message: "WebView2 sign-in requires desktop host" }) }
+                _ => AckResponse { ok: false, error: .Some(APIError { code: ERROR_CODE_INVALID_ARGUMENT, message: "unknown config action \"${action_key}\"" }) }
+            }
+            [PluginEnvelope { request_id: rid, payload: .Ack(ack) }]
+        }
+        .RenderView(vid) => {
+            let snap = p.render_view(vid)
+            [PluginEnvelope { request_id: rid, payload: .UISnapshot(snap) }]
+        }
+        .OnUIEvent(ue) => {
+            let (batch_opt, emits) = p.on_ui_event(ue)
+            let out: Vec<PluginEnvelope> = []
+            if batch_opt is .Some(b) {
+                out.push(PluginEnvelope { request_id: rid, payload: .UIPatch(b) })
+            } else {
+                out.push(PluginEnvelope { request_id: rid, payload: .Ack(AckResponse { ok: true }) })
+            }
+            push_all_emits(mut out, emits)
+            out
+        }
+        .RunAction(ra) => {
+            let (res, emits) = p.run_action(ra)
+            let out: Vec<PluginEnvelope> = [PluginEnvelope { request_id: rid, payload: .RunActionResponse(res) }]
+            push_all_emits(mut out, emits)
+            out
+        }
+        .GetOverlayAsset(asset_path) => {
+            let resp = get_overlay_asset(asset_path)
+            [PluginEnvelope { request_id: rid, payload: .GetOverlayAssetResponse(resp) }]
+        }
+        .OnOverlayStyleChanged(sc) => {
+            apply_overlay_style_changed(mut p.cfg, sc)
+            [PluginEnvelope { request_id: rid, payload: .Ack(AckResponse { ok: true }) }]
+        }
+        .HostCallResponse => []
+        _ => [PluginEnvelope { request_id: rid, payload: .Ack(AckResponse { ok: true }) }]
+    }
+}
+
+// Blood TownCrier (`tc-proto`) string-kind envelope bridge.
+pub fn CrowdDJPlugin.dispatch_simple_host_envelope(mut p: CrowdDJPlugin, env: SimpleHostEnvelope) -> Vec<SimplePluginEnvelope> {
+    let rid = env.request_id
+    match (env.kind) {
+        "get_manifest" => {
+            let ev_list = "[\"tts_lifecycle\",\"mic_activity\"]"
+            let trigs_count = manifest_triggers().len()
+            let act_count = bot_automation_action_ids().len()
+            let json = "{\"id\":\"${PLUGIN_UUID}\",\"name\":\"${PLUGIN_NAME}\",\"version\":\"${PLUGIN_VERSION}\",\"subscribed_events\":${ev_list},\"triggers_count\":${trigs_count},\"bot_actions_count\":${act_count}}"
+            [SimplePluginEnvelope { request_id: rid, kind: "manifest", payload: json }]
+        }
+        "init" => [SimplePluginEnvelope { request_id: rid, kind: "ack", payload: "{\"ok\":true}" }]
+        "shutdown" => {
+            p.shutdown_requested = true
+            [SimplePluginEnvelope { request_id: rid, kind: "ack", payload: "{\"ok\":true}" }]
+        }
+        "run_action" => {
+            let cur = std.json.Cursor.new(std.bytes.of_str(env.payload).view_of())
+            let aid_opt: Option<str> = try { .Some(cur.field("action_id")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+            let query_opt: Option<str> = try { .Some(cur.field("query")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+            let user_opt: Option<str> = try { .Some(cur.field("user")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+            let aid = aid_opt ?? ""
+            let query = query_opt ?? ""
+            let user = user_opt ?? ""
+            let aa = action_args_new()
+            if (!query.is_empty()) { action_args_set_str(mut aa, "query", query) }
+            if (!user.is_empty()) { action_args_set_str(mut aa, "user", user) }
+            let (res, emits) = p.run_action(RunActionRequest { action_id: aid, args: aa })
+            let reply = action_args_get_str(res.updated_args, "reply", "")
+            let out: Vec<SimplePluginEnvelope> = [
+                SimplePluginEnvelope { request_id: rid, kind: "run_action_response", payload: "{\"continue_chain\":${res.continue_chain},\"reply\":${std.json.encode(reply)}}" }
+            ]
+            for e in emits {
+                if e.payload is .EmitTrigger(et) {
+                    out.push(SimplePluginEnvelope { request_id: 0u64, kind: "bot.emit_trigger", payload: "{\"event\":\"${et.trigger_id}\"}" })
+                }
+            }
+            out
+        }
+        "on_event" => {
+            let cur = std.json.Cursor.new(std.bytes.of_str(env.payload).view_of())
+            let kind_opt: Option<str> = try { .Some(cur.field("event_type")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+            let kind = kind_opt ?? ""
+            if (kind == "tts_lifecycle") {
+                let id_opt: Option<str> = try { .Some(cur.field("id")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+                let fin_opt: Option<bool> = try { .Some(cur.field("finished")?.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                let _ = p.ducking.on_tts_lifecycle(id_opt ?? "_default", fin_opt ?? false)
+            } else if (kind == "mic_activity") {
+                let act_opt: Option<bool> = try { .Some(cur.field("active")?.as_bool()?) } catch { std.json.Bad { .. } => .None }
+                let _ = p.ducking.on_mic_activity(act_opt ?? false)
+            }
+            [SimplePluginEnvelope { request_id: rid, kind: "ack", payload: "{\"ok\":true}" }]
+        }
+        _ => [SimplePluginEnvelope { request_id: rid, kind: "ack", payload: "{\"ok\":true}" }]
+    }
+}
+
+priv fn read_and_verify_handshake_fd(fd: std.os.Fd) -> Result<(), str> needs { std.sys.Net } {
+    let hs_bytes = read_frame_fd(fd) catch {
+        err => return .Err("read handshake response failed: ${err}")
+    }
+    let hs = decode_handshake_response(hs_bytes.view_of()) catch {
+        err => return .Err("decode handshake response failed: ${err}")
+    }
+    if (!hs.ok) {
+        let msg = match (hs.error) {
+            .Some(e) => if (!e.message.is_empty()) { e.message.clone() } else { "code ${e.code}" }
+            .None => "host rejected handshake"
+        }
+        return .Err("handshake rejected: ${msg}")
+    }
+    .Ok(())
+}
+
+pub fn CrowdDJPlugin.run_plugin_tcp(mut p: CrowdDJPlugin, addr: str, token: str) -> Result<(), str> needs { std.sys.Net } {
+    let sock_addr = parse_ipc_addr(addr) catch {
+        err => return .Err("invalid TOWNCRIER_IPC_ADDR: ${err}")
+    }
+    let fd = std.sys.Net.connect(sock_addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) catch {
+        err => return .Err("connect failed: ${err}")
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    write_preamble_fd(fd, ABI_MAJOR, MIN_HOST_MINOR, token) catch {
+        err => return .Err("write TCRP preamble failed: ${err}")
+    }
+    read_and_verify_handshake_fd(fd)?
+
+    while (!p.shutdown_requested) {
+        let frame = read_frame_fd(fd) catch {
+            err => {
+                if (err is .Truncated) { return .Ok(()) }
+                return .Err("read frame failed: ${err}")
+            }
+        }
+        let mode = detect_envelope_mode(frame.view_of())
+        p.envelope_mode = mode
+        if (mode is .BloodSimple) {
+            let senv = decode_simple_host_envelope(frame.view_of()) catch {
+                err => return .Err("decode simple host envelope failed: ${err}")
+            }
+            let replies = p.dispatch_simple_host_envelope(senv)
+            for rep in replies {
+                let wire = encode_simple_plugin_envelope(rep)
+                write_frame_fd(fd, wire.view_of()) catch {
+                    err => return .Err("write simple frame failed: ${err}")
+                }
+            }
+        } else {
+            let henv = decode_host_envelope_v1(frame.view_of()) catch {
+                err => return .Err("decode v1 host envelope failed: ${err}")
+            }
+            let replies = p.dispatch_host_envelope(henv)
+            for rep in replies {
+                let wire = encode_plugin_envelope_v1(rep)
+                write_frame_fd(fd, wire.view_of()) catch {
+                    err => return .Err("write v1 frame failed: ${err}")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_quick_add_with(mut p: CrowdDJPlugin, resolved_opt: Option<cdj_config.Track>, err_msg: str) -> Vec<PluginEnvelope> {
+    let query = p.quick_add_text.trim()
+    if (query.is_empty()) {
+        p.add_status = "Enter a YouTube link or search query."
+        return [push_snapshot_env(mut p)]
+    }
+    match (resolved_opt) {
+        .None => {
+            let msg = if (err_msg.is_empty()) { "Media resolver unavailable." } else { "Resolve failed: ${err_msg}" }
+            p.add_status = msg
+            [push_snapshot_env(mut p)]
+        }
+        .Some(tr) => {
+            let tr_mut = cdj_config.clone_track(tr)
+            tr_mut.requester = "Streamer"
+            tr_mut.requester_role = cdj_config.USER_LEVEL_BROADCASTER
+            tr_mut.paid = true
+            tr_mut.is_backup = false
+            tr_mut.request_query = query.clone()
+            let tr_for_trig = cdj_config.clone_track(tr_mut)
+            let pos = p.queue_mgr.add_streamer_request(move tr_mut)
+            p.quick_add_text = ""
+            p.add_status = "Added \"${tr_for_trig.title}\" (#${pos})"
+            let emits: Vec<PluginEnvelope> = [push_snapshot_env(mut p)]
+            let extra = action_args_new()
+            action_args_set_str(mut extra, "source", "ui")
+            action_args_set_bool(mut extra, "paid", true)
+            action_args_set_str(mut extra, "status", "queued")
+            action_args_set_str(mut extra, "outcome", "queued")
+            action_args_set_bool(mut extra, "success", true)
+            action_args_set_int(mut extra, "queuePosition", pos.to_i64())
+            action_args_set_str(mut extra, "query", query)
+            emits.push(emit_trigger_env(p, TRIGGER_SONG_REQUEST, .None, .Some(cdj_config.clone_track(tr_for_trig)), action_args_clone(extra)))
+            emits.push(emit_trigger_env(p, TRIGGER_SONG_REQUESTED, .None, .Some(tr_for_trig), extra))
+            push_all_emits(mut emits, collect_visual_updates(mut p))
+            emits
+        }
+    }
+}
+
+pub fn CrowdDJPlugin.run_action_live(
+    mut p: CrowdDJPlugin,
+    req: RunActionRequest,
+) -> (RunActionResponse, Vec<PluginEnvelope>) needs { cdj_tls.TlsSys, cdj_audio.AudioCodecSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let action_id = std.text.ascii_lower_str(req.action_id.trim())
+    if (action_id == "request_song") {
+        let query = extract_request_query(req.args)
+        if (!query.is_empty() && resolve_track_offline(p, query) is .None && p.live_resolve) {
+            return match (p.resolve_live_track(query)) {
+                .Ok(track) => run_request_song_with(mut p, req.args, .Some(track), "")
+                .Err(err) => run_request_song_with(mut p, req.args, .None, err)
+            }
+        }
+    }
+    p.run_action(req)
+}
+
+pub fn CrowdDJPlugin.on_ui_event_live(
+    mut p: CrowdDJPlugin,
+    ev: UIEvent,
+) -> (Option<UIPatchBatch>, Vec<PluginEnvelope>) needs { cdj_tls.TlsSys, cdj_audio.AudioCodecSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let is_quick_add = ev.node_id == "quick-add-btn" || (ev.node_id == "quick-add-input" && ev.kind == UI_EVENT_SUBMIT)
+    if (is_quick_add) {
+        if (ev.node_id == "quick-add-input") {
+            p.quick_add_text = ev.string_value.clone()
+        }
+        let query = p.quick_add_text.trim()
+        if (!query.is_empty() && p.live_resolve) {
+            return match (p.resolve_live_track(query)) {
+                .Ok(track) => (.None, run_quick_add_with(mut p, .Some(track), ""))
+                .Err(err) => (.None, run_quick_add_with(mut p, .None, err))
+            }
+        }
+        let mock_opt = resolve_track_offline(p, query)
+        return (.None, run_quick_add_with(mut p, mock_opt, ""))
+    }
+    p.on_ui_event(ev)
+}
+
+pub fn CrowdDJPlugin.dispatch_host_envelope_live(
+    mut p: CrowdDJPlugin,
+    env: HostEnvelope,
+) -> Vec<PluginEnvelope> needs { cdj_tls.TlsSys, cdj_audio.AudioCodecSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let rid = env.request_id
+    match (env.payload) {
+        .RunAction(ra) => {
+            let (res, emits) = p.run_action_live(ra)
+            let out: Vec<PluginEnvelope> = [PluginEnvelope { request_id: rid, payload: .RunActionResponse(res) }]
+            push_all_emits(mut out, emits)
+            out
+        }
+        .OnUIEvent(ue) => {
+            let (batch_opt, emits) = p.on_ui_event_live(ue)
+            let out: Vec<PluginEnvelope> = []
+            if batch_opt is .Some(b) {
+                out.push(PluginEnvelope { request_id: rid, payload: .UIPatch(b) })
+            } else {
+                out.push(PluginEnvelope { request_id: rid, payload: .Ack(AckResponse { ok: true }) })
+            }
+            push_all_emits(mut out, emits)
+            out
+        }
+        _ => p.dispatch_host_envelope(env)
+    }
+}
+
+pub fn CrowdDJPlugin.dispatch_simple_host_envelope_live(
+    mut p: CrowdDJPlugin,
+    env: SimpleHostEnvelope,
+) -> Vec<SimplePluginEnvelope> needs { cdj_tls.TlsSys, cdj_audio.AudioCodecSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if (env.kind == "run_action") {
+        let rid = env.request_id
+        let cur = std.json.Cursor.new(std.bytes.of_str(env.payload).view_of())
+        let aid_opt: Option<str> = try { .Some(cur.field("action_id")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        let query_opt: Option<str> = try { .Some(cur.field("query")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        let user_opt: Option<str> = try { .Some(cur.field("user")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        let aid = aid_opt ?? ""
+        let query = query_opt ?? ""
+        let user = user_opt ?? ""
+        let aa = action_args_new()
+        if (!query.is_empty()) { action_args_set_str(mut aa, "query", query) }
+        if (!user.is_empty()) { action_args_set_str(mut aa, "user", user) }
+        let (res, emits) = p.run_action_live(RunActionRequest { action_id: aid, args: aa })
+        let reply = action_args_get_str(res.updated_args, "reply", "")
+        let out: Vec<SimplePluginEnvelope> = [
+            SimplePluginEnvelope { request_id: rid, kind: "run_action_response", payload: "{\"continue_chain\":${res.continue_chain},\"reply\":${std.json.encode(reply)}}" }
+        ]
+        for e in emits {
+            if e.payload is .EmitTrigger(et) {
+                out.push(SimplePluginEnvelope { request_id: 0u64, kind: "bot.emit_trigger", payload: "{\"event\":\"${et.trigger_id}\"}" })
+            }
+        }
+        return out
+    }
+    p.dispatch_simple_host_envelope(env)
+}
+
+// =========================================================================
+// Live `--towncrier-plugin` Runtime: Config/DB/Secrets + Streaming Audio + Ducking
+// =========================================================================
+
+pub enum PluginPlayCmd {
+    Play { track: cdj_config.Track, my_gen: u64, device_name: str }
+    Stop
+    TestChime { vol: f32, muted: bool, device_name: str }
+    Shutdown
+}
+
+pub enum PluginAudioEv {
+    Started { id: str, duration_ms: i64 }
+    Progress { elapsed_ms: i64, duration_ms: i64 }
+    Finished { id: str }
+    Failed { track: cdj_config.Track, reason: str }
+}
+
+pub struct PluginDuckingRamp {
+    pub last_ramp_gen: u64 = 0u64
+    pub steps: Vec<f32> = []
+    pub cursor: u64 = 0u64
+    pub applied_gain: f32 = 0.8f32
+}
+
+pub fn PluginDuckingRamp.new(initial_gain: f32) -> PluginDuckingRamp {
+    let g = if (!(initial_gain > 0.0f32)) { 0.0f32 } else if (initial_gain > 1.0f32) { 1.0f32 } else { initial_gain }
+    PluginDuckingRamp { applied_gain: g }
+}
+
+/// Steps any pending ducking ramp and syncs effective gain & mute state into atomics.
+pub fn sync_ducking_atomics(
+    d: DuckingController,
+    mut ramp: PluginDuckingRamp,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+) -> f32 {
+    let muted = d.is_muted()
+    if (muted) {
+        ramp.last_ramp_gen = d.ramp_gen
+        ramp.steps = []
+        ramp.cursor = 0u64
+        ramp.applied_gain = 0.0f32
+        muted_flag.store(true, .Release)
+        vol_bits.store(std.f32.to_bits(0.0f32), .Release)
+        return 0.0f32
+    }
+    if (d.ramp_gen != ramp.last_ramp_gen) {
+        ramp.last_ramp_gen = d.ramp_gen
+        ramp.steps = d.last_ramp_steps.clone()
+        ramp.cursor = 0u64
+    }
+    let gain: f32 = if (ramp.cursor < ramp.steps.len()) {
+        let v = ramp.steps[ramp.cursor]
+        ramp.cursor += 1u64
+        v
+    } else {
+        d.effective_volume()
+    }
+    let safe_gain: f32 = if (!(gain > 0.0f32)) { 0.0f32 } else if (gain > 1.0f32) { 1.0f32 } else { gain }
+    ramp.applied_gain = safe_gain
+    muted_flag.store(false, .Release)
+    vol_bits.store(std.f32.to_bits(safe_gain), .Release)
+    safe_gain
+}
+
+priv fn plugin_go_secret_keys() -> Vec<str> {
+    [
+        "twitch_access_token"
+        "twitch_refresh_token"
+        "twitch_user_id"
+        "twitch_user_login"
+        "twitch_display_name"
+        "twitch_token_expiry"
+        "youtube_music_cookies"
+    ]
+}
+
+// Imports missing keys from Go CrowdDJ's secrets.json into keyring (never logs values!).
+priv fn import_plugin_go_secrets(secrets_path: str) needs { std.sys.Fs, cdj_secrets.SecretsSys } {
+    if (secrets_path.is_empty()) { return }
+    let exists = try { std.sys.Fs.exists(secrets_path)? } catch { std.sys.IoError { .. } => false }
+    if (!exists) { return }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(secrets_path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return }
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = root_opt else { return }
+    if (!root.is_object()) { return }
+    for k in plugin_go_secret_keys() {
+        let already = match (cdj_secrets.get_secret(k)) {
+            .Some(existing) => !existing.trim().is_empty()
+            .None => false
+        }
+        if (already) { continue }
+        if (root.get_view(k) is .Some(v)) {
+            if (v.as_str() is .Some(val)) {
+                if (!val.trim().is_empty()) {
+                    let _ = cdj_secrets.set_secret(k, val)
+                }
+            }
+        }
+    }
+}
+
+priv fn populate_plugin_audio_devices(mut p: CrowdDJPlugin) needs { cdj_audio.WinAudioSys } {
+    let devs: Vec<str> = ["Default Audio Device"]
+    if (cdj_audio.WinAudioSys.available() != 0) {
+        let count = cdj_audio.WinAudioSys.device_count()
+        for i in 0..count {
+            let buf: buf<u8> = std.buf.filled<u8>(256u64, 0u8)
+            let n = {
+                let dst: [u8] = std.buf.slice_mut<u8>(mut buf, 0u64, 256u64)
+                cdj_audio.WinAudioSys.device_name(i, mut dst, 256)
+            }
+            if (n > 0) {
+                let len = std.num.min<u64>(n.to_u64(), 255u64)
+                let slice: [u8] = std.buf.slice<u8>(buf, 0u64, len)
+                let name = std.text.from_utf8_slice(slice) catch {
+                    std.Malformed { .. } => "(device)"
+                }
+                let trimmed = name.trim()
+                if (!trimmed.is_empty() && !devs.contains(trimmed)) {
+                    devs.push(trimmed)
+                }
+            }
+        }
+    }
+    let saved = p.cfg.audio_device_name.trim()
+    if (!saved.is_empty() && saved != "default" && !devs.contains(saved)) {
+        devs.push(saved)
+    }
+    p.device_names = devs
+}
+
+priv fn load_live_plugin_state(mut p: CrowdDJPlugin) -> str needs { std.sys.Env, std.sys.Fs, cdj_secrets.SecretsSys, cdj_audio.WinAudioSys } {
+    let cfg_dir_opt: Option<str> = try { .Some(cdj_config.config_dir()?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let cfg_dir = cfg_dir_opt ?? ""
+    if (cfg_dir.is_empty()) {
+        let _ = p.refresh_cookies_from_keyring()
+        populate_plugin_audio_devices(mut p)
+        return ""
+    }
+
+    let cfg_path = std.path.join(cfg_dir, "config.json")
+    let loaded_cfg: Option<cdj_config.Config> = try {
+        .Some(cdj_config.load_from(cfg_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.json.Bad { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if loaded_cfg is .Some(cfg) {
+        p.cfg = cfg
+        sync_queue_config(mut p)
+        let _ = p.ducking.set_user_volume(p.cfg.volume.to_f32())
+    }
+
+    p.webview_data_dir = std.path.join(cfg_dir, "webview2")
+    let db_path = std.path.join(cfg_dir, "crowddj.db")
+    let db_res: Result<cdj_media.PlaylistDB, cdj_media.PlaylistDbError> = try {
+        .Ok(cdj_media.PlaylistDB.open_at(db_path)?)
+    } catch { err => .Err(err) }
+    match (move db_res) {
+        .Ok(db) => {
+            let tracks: Vec<cdj_config.Track> = try {
+                db.list_active()?
+            } catch {
+                cdj_media.PlaylistDbError.OpenFailed(_) => []
+                cdj_media.PlaylistDbError.QueryFailed(_) => []
+                cdj_media.PlaylistDbError.InvalidTrack(_) => []
+                cdj_media.PlaylistDbError.IoFailed(_) => []
+            }
+            db.close()
+            if (!tracks.is_empty()) {
+                p.queue_mgr.set_backup_playlist(tracks.view_of(), p.cfg.shuffle_backup)
+            }
+        }
+        .Err(_) => ()
+    }
+
+    let secrets_path = std.path.join(cfg_dir, "secrets.json")
+    import_plugin_go_secrets(secrets_path)
+    let _ = p.refresh_cookies_from_keyring()
+    populate_plugin_audio_devices(mut p)
+
+    std.path.join(cfg_dir, "tmp")
+}
+
+priv fn plugin_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn plugin_now_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn plugin_read_live_vol(vol_bits: std.sync.Atomic<u32>) -> f32 {
+    let v = std.f32.from_bits(vol_bits.load(.Relaxed))
+    if (!(v > 0.0f32)) { 0.0f32 } else if (v > 1.5f32) { 1.5f32 } else { v }
+}
+
+priv fn plugin_frames_to_ms(frames: u64) -> i64 {
+    (frames.to_i64() * 1000) / cdj_audio.SAMPLE_RATE.to_i64()
+}
+
+priv fn plugin_is_aborted(stop_flag: std.sync.Atomic<bool>, play_gen: std.sync.Atomic<u64>, my_gen: u64) -> bool {
+    stop_flag.load(.Acquire) || play_gen.load(.Acquire) != my_gen
+}
+
+priv fn plugin_open_win_audio(dev_name: str) -> bool needs { cdj_audio.WinAudioSys } {
+    let trimmed = dev_name.trim()
+    let target = if (trimmed == "default" || trimmed == "Default Audio Device") { "" } else { trimmed }
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(target) catch { std.Malformed { .. } => return false }
+        cdj_audio.WinAudioSys.open(cs, cdj_audio.SAMPLE_RATE) != 0
+    }
+}
+
+priv fn plugin_open_mf_reader(path: str) -> bool needs { cdj_audio.AudioCodecSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        cdj_audio.AudioCodecSys.mf_reader_open(cs) != 0
+    }
+}
+
+priv fn plugin_close_pulse(move opt: Option<cdj_audio.PulsePlayer>) needs { std.sys.Net } {
+    match (move opt) {
+        .Some(pp) => cdj_audio.PulsePlayer.close(move pp)
+        .None => ()
+    }
+}
+
+priv fn plugin_is_local_track(tr: cdj_config.Track) -> bool {
+    let wp = std.text.ascii_lower_str(tr.webpage_url.trim())
+    let st = std.text.ascii_lower_str(tr.stream_url.trim())
+    if (wp.starts_with("file://") || st.starts_with("file://")) { return true }
+    if (!st.is_empty() && !st.starts_with("http")) { return true }
+    if (!wp.is_empty() && !wp.starts_with("http")) { return true }
+    false
+}
+
+priv fn plugin_local_track_path(tr: cdj_config.Track) -> str {
+    let candidate = if (!tr.stream_url.trim().is_empty()) { tr.stream_url.trim() } else { tr.webpage_url.trim() }
+    if (candidate.starts_with("file:///") && candidate.len() > 8u64) {
+        let rest = candidate[8u64..candidate.len()].clone()
+        if (rest.len() >= 2u64 && rest.byte(1u64) == ':') { return rest }
+        return candidate[7u64..candidate.len()].clone()
+    }
+    if (candidate.starts_with("file://") && candidate.len() > 7u64) {
+        return candidate[7u64..candidate.len()].clone()
+    }
+    candidate
+}
+
+priv fn plugin_detect_audio_ext(raw_bytes: [u8]) -> str {
+    if (raw_bytes.len() >= 8u64) {
+        if (raw_bytes[0u64] == 0x1Au8 && raw_bytes[1u64] == 0x45u8 && raw_bytes[2u64] == 0xDFu8 && raw_bytes[3u64] == 0xA3u8) { return ".webm" }
+        if (raw_bytes[0u64] == 'O' && raw_bytes[1u64] == 'g' && raw_bytes[2u64] == 'g' && raw_bytes[3u64] == 'S') { return ".ogg" }
+        if (raw_bytes[0u64] == 'R' && raw_bytes[1u64] == 'I' && raw_bytes[2u64] == 'F' && raw_bytes[3u64] == 'F') { return ".wav" }
+    }
+    ".m4a"
+}
+
+priv fn plugin_is_mp4_magic(chunk: [u8]) -> bool {
+    if (chunk.len() < 8u64) { return false }
+    let b4 = chunk[4u64]
+    let b5 = chunk[5u64]
+    let b6 = chunk[6u64]
+    let b7 = chunk[7u64]
+    (b4 == 'f' && b5 == 't' && b6 == 'y' && b7 == 'p')
+        || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'v')
+        || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'f')
+        || (b4 == 's' && b5 == 'i' && b6 == 'd' && b7 == 'x')
+}
+
+priv fn plugin_copy_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src { out.push(b) }
+    out
+}
+
+priv fn plugin_push_ev(tx: std.sync.Sink<PluginAudioEv>, move ev: PluginAudioEv) {
+    let _ = tx.try_send(move ev)
+}
+
+struct PluginAacBuf {
+    meta_ready: bool = false
+    sample_rate: i32 = 44100
+    channels: i32 = 2
+    asc: Vec<u8> = []
+    frames: Vec<Vec<u8>> = []
+    eof: bool = false
+    err: str = ""
+    fallback_pcm: Option<Vec<f32>> = .None
+    fallback_file_path: str = ""
+}
+
+priv fn plugin_play_pcm(
+    pcm_f32: [f32],
+    dev_name: str,
+    mut pulse_opt: Option<cdj_audio.PulsePlayer>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    ev_tx: std.sync.Sink<PluginAudioEv>,
+) -> Result<bool, str> needs { cdj_audio.WinAudioSys, std.sys.Net, std.sys.Clock } {
+    let total_frames = pcm_f32.len() / 2u64
+    let total_ms = plugin_frames_to_ms(total_frames)
+    if (total_frames == 0u64) { return .Ok(true) }
+
+    let ring: Vec<f32> = Vec.filled(cdj_audio.SPECTRUM_FFT_SIZE, 0.0f32)
+    let ring_pos: u64 = 0u64
+    let out_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+    let played_frames: u64 = 0u64
+    let offset_frames: u64 = 0u64
+
+    if (cdj_audio.WinAudioSys.available() != 0) {
+        if (!plugin_open_win_audio(dev_name)) {
+            return .Err("Audio device open failed: ${cdj_audio.winaudio_last_error_str()}")
+        }
+        let _ = cdj_audio.WinAudioSys.clear_abort()
+        defer { let _ = cdj_audio.WinAudioSys.close() }
+        let was_paused = false
+        while (offset_frames < total_frames) {
+            if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                return .Ok(false)
+            }
+            if (paused_flag.load(.Relaxed)) {
+                if (!was_paused) {
+                    let _ = cdj_audio.WinAudioSys.pause()
+                    was_paused = true
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if (was_paused) {
+                let _ = cdj_audio.WinAudioSys.resume()
+                was_paused = false
+            }
+            let count_frames = std.num.min(cdj_audio.PLAYBACK_CHUNK_FRAMES, total_frames - offset_frames)
+            let src_slice = pcm_f32[offset_frames * 2u64..(offset_frames + count_frames) * 2u64]
+            let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+            let out_s = out_buf.items.slice_mut(0u64, count_frames * 2u64)
+            let written = cdj_audio.apply_gain_and_record(
+                src_slice, plugin_read_live_vol(vol_bits), muted_flag.load(.Relaxed), 1.0f32,
+                mut ring_s, mut ring_pos, mut out_s,
+            )
+            if (cdj_audio.WinAudioSys.write_f32(out_buf.view_of()[0u64..written * 2u64], (written * 2u64).to_i32()) == 0) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                if (plugin_is_aborted(stop_flag, play_gen, my_gen)) { return .Ok(false) }
+                return .Err("Audio output write failed: ${cdj_audio.winaudio_last_error_str()}")
+            }
+            offset_frames += written
+            played_frames += written
+            if ((played_frames % (cdj_audio.PLAYBACK_CHUNK_FRAMES * 4u64)) < cdj_audio.PLAYBACK_CHUNK_FRAMES) {
+                plugin_push_ev(ev_tx, .Progress { elapsed_ms: plugin_frames_to_ms(played_frames), duration_ms: total_ms })
+            }
+        }
+        let _ = cdj_audio.WinAudioSys.drain()
+        return .Ok(!plugin_is_aborted(stop_flag, play_gen, my_gen))
+    }
+
+    let taken = std.mem.replace(mut pulse_opt, .None)
+    match (move taken) {
+        .None => .Err("Audio device unavailable (PulseAudio not connected)")
+        .Some(pp) => {
+            let ok_stream = try { let _ = pp.open_stream()?; true } catch { cdj_audio.PulseError { .. } => false }
+            if (!ok_stream) {
+                plugin_close_pulse(std.mem.replace(mut pulse_opt, .Some(move pp)))
+                return .Err("PulseAudio stream open failed")
+            }
+            let completed = true
+            let write_failed = false
+            while (offset_frames < total_frames) {
+                if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+                    pp.flush()
+                    completed = false
+                    break
+                }
+                if (paused_flag.load(.Relaxed)) {
+                    pp.flush()
+                    while (paused_flag.load(.Relaxed)) {
+                        if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+                            completed = false
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(20))
+                    }
+                    if (!completed) { break }
+                }
+                let count_frames = std.num.min(cdj_audio.PLAYBACK_CHUNK_FRAMES, total_frames - offset_frames)
+                let src_slice = pcm_f32[offset_frames * 2u64..(offset_frames + count_frames) * 2u64]
+                let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+                let out_s = out_buf.items.slice_mut(0u64, count_frames * 2u64)
+                let written = cdj_audio.apply_gain_and_record(
+                    src_slice, plugin_read_live_vol(vol_bits), muted_flag.load(.Relaxed), 1.0f32,
+                    mut ring_s, mut ring_pos, mut out_s,
+                )
+                if (!pp.write_stereo_f32(out_buf.view_of()[0u64..written * 2u64], false)) {
+                    completed = false
+                    write_failed = !plugin_is_aborted(stop_flag, play_gen, my_gen)
+                    break
+                }
+                offset_frames += written
+                played_frames += written
+                if ((played_frames % (cdj_audio.PLAYBACK_CHUNK_FRAMES * 4u64)) < cdj_audio.PLAYBACK_CHUNK_FRAMES) {
+                    plugin_push_ev(ev_tx, .Progress { elapsed_ms: plugin_frames_to_ms(played_frames), duration_ms: total_ms })
+                }
+            }
+            pp.delete_stream()
+            plugin_close_pulse(std.mem.replace(mut pulse_opt, .Some(move pp)))
+            if (write_failed) { return .Err("PulseAudio write failed") }
+            .Ok(completed && !plugin_is_aborted(stop_flag, play_gen, my_gen))
+        }
+    }
+}
+
+priv fn plugin_play_local_file(
+    path: str,
+    dev_name: str,
+    mut pulse_opt: Option<cdj_audio.PulsePlayer>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    ev_tx: std.sync.Sink<PluginAudioEv>,
+) -> Result<bool, str> needs { cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if (cdj_audio.WinAudioSys.available() != 0 && plugin_open_mf_reader(path)) {
+        defer { cdj_audio.AudioCodecSys.mf_reader_close() }
+        if (!plugin_open_win_audio(dev_name)) {
+            return .Err("Audio device open failed: ${cdj_audio.winaudio_last_error_str()}")
+        }
+        let _ = cdj_audio.WinAudioSys.clear_abort()
+        defer { let _ = cdj_audio.WinAudioSys.close() }
+        let read_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+        let out_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+        let ring: Vec<f32> = Vec.filled(cdj_audio.SPECTRUM_FFT_SIZE, 0.0f32)
+        let ring_pos: u64 = 0u64
+        let played_frames: u64 = 0u64
+        let was_paused = false
+        while (true) {
+            if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                return .Ok(false)
+            }
+            if (paused_flag.load(.Relaxed)) {
+                if (!was_paused) {
+                    let _ = cdj_audio.WinAudioSys.pause()
+                    was_paused = true
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if (was_paused) {
+                let _ = cdj_audio.WinAudioSys.resume()
+                was_paused = false
+            }
+            let rb_s = read_buf.items.slice_mut(0u64, cdj_audio.PLAYBACK_CHUNK_FLOATS)
+            let got = cdj_audio.AudioCodecSys.mf_reader_read_f32(mut rb_s, cdj_audio.PLAYBACK_CHUNK_FLOATS.to_i32())
+            if (got <= 0) { break }
+            let pairs = got.to_u64() / 2u64
+            let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+            let out_s = out_buf.items.slice_mut(0u64, pairs * 2u64)
+            let written = cdj_audio.apply_gain_and_record(
+                read_buf.view_of()[0u64..pairs * 2u64], plugin_read_live_vol(vol_bits), muted_flag.load(.Relaxed), 1.0f32,
+                mut ring_s, mut ring_pos, mut out_s,
+            )
+            if (cdj_audio.WinAudioSys.write_f32(out_buf.view_of()[0u64..written * 2u64], (written * 2u64).to_i32()) == 0) {
+                let _ = cdj_audio.WinAudioSys.flush()
+                if (plugin_is_aborted(stop_flag, play_gen, my_gen)) { return .Ok(false) }
+                return .Err("Audio output write failed: ${cdj_audio.winaudio_last_error_str()}")
+            }
+            played_frames += written
+            if ((played_frames % (cdj_audio.PLAYBACK_CHUNK_FRAMES * 4u64)) < cdj_audio.PLAYBACK_CHUNK_FRAMES) {
+                plugin_push_ev(ev_tx, .Progress { elapsed_ms: plugin_frames_to_ms(played_frames), duration_ms: 0 })
+            }
+        }
+        let _ = cdj_audio.WinAudioSys.drain()
+        return .Ok(!plugin_is_aborted(stop_flag, play_gen, my_gen))
+    }
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read local audio file")
+    }
+    let pcm = cdj_audio.decode_audio_bytes_to_48k_stereo(raw.view_of())?
+    plugin_play_pcm(pcm.view_of(), dev_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, my_gen, ev_tx)
+}
+
+priv fn plugin_aac_producer(
+    track_id: str,
+    cookies: Vec<cdj_ytauth.StoredCookie>,
+    prefer_aac: bool,
+    webview_dir: str,
+    temp_dir: str,
+    track_buf: std.sync.Shared<std.sync.Mutex<PluginAacBuf>>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_abort: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+) needs {
+    cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys,
+    cdj_tls.TlsSys, cdj_ytauth.WebViewSys,
+    std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock,
+} {
+    let demux = cdj_audio.StreamingMp4AacDemuxer.new()
+    let checked_fmt = false
+    let is_mp4 = false
+    let sent_meta = false
+    let streamed_any = false
+    let raw_fb = std.bytes.Bytes.new()
+    let max_fb_bytes: u64 = 33_554_432u64
+
+    let stream_res = cdj_media.resolve_and_stream_audio_abortable(
+        track_id, cookies.view_of(), prefer_aac, webview_dir, play_abort, plugin_now_sec(), plugin_now_ms(),
+    ) { chunk =>
+        if (stop_flag.load(.Acquire) || play_abort.load(.Acquire) || play_gen.load(.Acquire) != my_gen) {
+            return false
+        }
+        if (!checked_fmt && !chunk.is_empty()) {
+            checked_fmt = true
+            is_mp4 = plugin_is_mp4_magic(chunk)
+        }
+        if (is_mp4) {
+            let aus = demux.feed(chunk)
+            if (!sent_meta && demux.has_moov()) {
+                let sr = demux.sample_rate()
+                let ch = demux.channels()
+                let asc = demux.audio_specific_cfg()
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    b.sample_rate = if (sr > 0) { sr } else { 44100 }
+                    b.channels = if (ch > 0) { ch } else { 2 }
+                    b.asc = asc
+                    b.meta_ready = true
+                }
+                sent_meta = true
+            }
+            if (!aus.is_empty()) {
+                streamed_any = true
+                if (raw_fb.len() > 0u64) { raw_fb.clear() }
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    for au in aus {
+                        b.frames.push(plugin_copy_u8(au.view_of()))
+                    }
+                }
+            }
+        }
+        if (!streamed_any && raw_fb.len() < max_fb_bytes) {
+            let room = max_fb_bytes - raw_fb.len()
+            let take = std.num.min<u64>(chunk.len(), room)
+            raw_fb.push_bytes(chunk[0u64..take])
+        }
+        true
+    }
+
+    if (stop_flag.load(.Acquire) || play_abort.load(.Acquire) || play_gen.load(.Acquire) != my_gen) {
+        return
+    }
+    match (stream_res) {
+        .Err(e) => {
+            if (e != "aborted") {
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    b.err = e
+                    b.eof = true
+                }
+            }
+        }
+        .Ok(_) => {
+            if (streamed_any) {
+                std.sync.Shared.with_mutex(track_buf) { mut b => b.eof = true }
+                return
+            }
+            if (raw_fb.len() == 0u64) {
+                std.sync.Shared.with_mutex(track_buf) { mut b =>
+                    b.err = "empty audio stream"
+                    b.eof = true
+                }
+                return
+            }
+            let raw_vec = std.bytes.Bytes.into_vec(move raw_fb)
+            if (is_mp4) {
+                let parsed_opt: Option<cdj_audio.Mp4AacStream> = try {
+                    .Some(cdj_audio.demux_mp4_aac(raw_vec.view_of())?)
+                } catch { cdj_audio.Mp4Error { .. } => .None }
+                if (parsed_opt is .Some(parsed)) {
+                    if (!parsed.access_units.is_empty()) {
+                        let sr = if (parsed.meta.sample_rate > 0) { parsed.meta.sample_rate } else { 44100 }
+                        let ch = if (parsed.meta.channels > 0) { parsed.meta.channels } else { 2 }
+                        let asc = parsed.meta.audio_specific_cfg
+                        let aus = parsed.access_units
+                        std.sync.Shared.with_mutex(track_buf) { mut b =>
+                            b.sample_rate = sr
+                            b.channels = ch
+                            b.asc = asc
+                            b.meta_ready = true
+                            for au in aus { b.frames.push(plugin_copy_u8(au.view_of())) }
+                            b.eof = true
+                        }
+                        return
+                    }
+                }
+            }
+            match (cdj_audio.decode_audio_bytes_to_48k_stereo(raw_vec.view_of())) {
+                .Ok(pcm) => {
+                    std.sync.Shared.with_mutex(track_buf) { mut b =>
+                        b.fallback_pcm = .Some(pcm)
+                        b.eof = true
+                    }
+                }
+                .Err(dec_err) => {
+                    if (cdj_audio.WinAudioSys.available() == 0 || temp_dir.is_empty()) {
+                        std.sync.Shared.with_mutex(track_buf) { mut b =>
+                            b.err = dec_err
+                            b.eof = true
+                        }
+                    } else {
+                        let ext = plugin_detect_audio_ext(raw_vec.view_of())
+                        let tmp_path = std.path.join(temp_dir, "cdj-plugin-${my_gen}${ext}")
+                        let wr_ok = try {
+                            std.sys.Fs.make_dir_all(temp_dir)?
+                            std.sys.Fs.write(tmp_path, raw_vec)?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        if (!wr_ok) {
+                            std.sync.Shared.with_mutex(track_buf) { mut b =>
+                                b.err = dec_err
+                                b.eof = true
+                            }
+                        } else {
+                            std.sync.Shared.with_mutex(track_buf) { mut b =>
+                                b.fallback_file_path = tmp_path
+                                b.eof = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn plugin_consume_aac(
+    total_ms: i64,
+    dev_name: str,
+    mut pulse_opt: Option<cdj_audio.PulsePlayer>,
+    track_buf: std.sync.Shared<std.sync.Mutex<PluginAacBuf>>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_abort: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    ev_tx: std.sync.Sink<PluginAudioEv>,
+) -> Result<bool, str> needs { cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys, cdj_ytauth.WebViewSys, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let init_meta_ready = false
+    let init_sr = 44100
+    let init_ch = 2
+    let init_asc: Vec<u8> = []
+    let init_frames_len: u64 = 0u64
+    let init_eof = false
+    let init_err = ""
+    let init_fb_pcm: Option<Vec<f32>> = .None
+    let init_fb_path = ""
+
+    while (true) {
+        if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+            play_abort.store(true, .Release)
+            cdj_ytauth.cancel_webview()
+            return .Ok(false)
+        }
+        let ready = false
+        std.sync.Shared.with_mutex(track_buf) { mut b =>
+            if (b.meta_ready && !b.frames.is_empty()) {
+                init_meta_ready = true
+                init_sr = b.sample_rate
+                init_ch = b.channels
+                init_asc = plugin_copy_u8(b.asc.view_of())
+                init_frames_len = b.frames.len()
+                ready = true
+            } else if (b.fallback_pcm is .Some(_)) {
+                init_fb_pcm = std.mem.replace(mut b.fallback_pcm, .None)
+                ready = true
+            } else if (!b.fallback_file_path.is_empty()) {
+                init_fb_path = b.fallback_file_path.clone()
+                b.fallback_file_path = ""
+                ready = true
+            } else if (b.eof || !b.err.is_empty()) {
+                init_eof = b.eof
+                init_err = b.err.clone()
+                init_frames_len = b.frames.len()
+                ready = true
+            }
+        }
+        if (ready) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+
+    if (init_fb_pcm is .Some(fb_pcm)) {
+        return plugin_play_pcm(
+            fb_pcm.view_of(), dev_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, my_gen, ev_tx,
+        )
+    }
+    if (!init_fb_path.is_empty()) {
+        let mr = plugin_play_local_file(
+            init_fb_path, dev_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, my_gen, ev_tx,
+        )
+        let _ = try { std.sys.Fs.remove(init_fb_path)?; true } catch { std.sys.IoError { .. } => false }
+        return mr
+    }
+    if (!init_meta_ready || init_frames_len == 0u64) {
+        if (!init_err.is_empty()) { return .Err(init_err) }
+        if (init_eof) { return .Err("empty audio stream") }
+        return .Err("AAC stream missing moov metadata")
+    }
+    if (cdj_audio.WinAudioSys.available() == 0 || cdj_audio.AudioCodecSys.mf_aac_available() == 0) {
+        play_abort.store(true, .Release)
+        cdj_ytauth.cancel_webview()
+        return .Err("Windows Media Foundation AAC decoder not available")
+    }
+    if (cdj_audio.AudioCodecSys.mf_aac_open(init_sr, init_ch, init_asc.view_of(), init_asc.len().to_i32()) == 0) {
+        play_abort.store(true, .Release)
+        cdj_ytauth.cancel_webview()
+        return .Err("failed to open Media Foundation AAC MFT")
+    }
+    defer { cdj_audio.AudioCodecSys.mf_aac_close() }
+    if (!plugin_open_win_audio(dev_name)) {
+        play_abort.store(true, .Release)
+        cdj_ytauth.cancel_webview()
+        return .Err("Audio device open failed: ${cdj_audio.winaudio_last_error_str()}")
+    }
+    let _ = cdj_audio.WinAudioSys.clear_abort()
+    defer { let _ = cdj_audio.WinAudioSys.close() }
+
+    let scratch: Vec<f32> = Vec.filled(65536u64, 0.0f32)
+    let ring: Vec<f32> = Vec.filled(cdj_audio.SPECTRUM_FFT_SIZE, 0.0f32)
+    let ring_pos: u64 = 0u64
+    let out_buf: Vec<f32> = Vec.filled(cdj_audio.PLAYBACK_CHUNK_FLOATS, 0.0f32)
+    let out_sr = init_sr
+    let out_ch = init_ch
+    let cur_au: u64 = 0u64
+    let was_paused = false
+
+    while (true) {
+        if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+            play_abort.store(true, .Release)
+            cdj_ytauth.cancel_webview()
+            let _ = cdj_audio.WinAudioSys.flush()
+            return .Ok(false)
+        }
+        if (paused_flag.load(.Relaxed)) {
+            if (!was_paused) {
+                let _ = cdj_audio.WinAudioSys.pause()
+                was_paused = true
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        if (was_paused) {
+            let _ = cdj_audio.WinAudioSys.resume()
+            was_paused = false
+        }
+        let got_au = false
+        let au: Vec<u8> = []
+        let cur_frames_len: u64 = 0u64
+        let is_eof = false
+        let err_str = ""
+        std.sync.Shared.with_mutex(track_buf) { b =>
+            cur_frames_len = b.frames.len()
+            is_eof = b.eof
+            if (cur_au < cur_frames_len) {
+                au = plugin_copy_u8(b.frames[cur_au].view_of())
+                got_au = true
+            } else {
+                err_str = b.err.clone()
+            }
+        }
+        if (!got_au) {
+            if (is_eof) {
+                if (!err_str.is_empty()) { return .Err(err_str) }
+                let _ = cdj_audio.WinAudioSys.drain()
+                return .Ok(!plugin_is_aborted(stop_flag, play_gen, my_gen))
+            }
+            if (!err_str.is_empty()) { return .Err(err_str) }
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        let pcm = cdj_audio.decode_single_aac_au_to_48k_stereo(au.view_of(), mut scratch, mut out_sr, mut out_ch)
+        if (!pcm.is_empty()) {
+            let total_f = pcm.len() / 2u64
+            let off_f: u64 = 0u64
+            while (off_f < total_f) {
+                if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+                    let _ = cdj_audio.WinAudioSys.flush()
+                    play_abort.store(true, .Release)
+                    cdj_ytauth.cancel_webview()
+                    return .Ok(false)
+                }
+                let cnt = std.num.min(cdj_audio.PLAYBACK_CHUNK_FRAMES, total_f - off_f)
+                let src = pcm[off_f * 2u64..(off_f + cnt) * 2u64]
+                let ring_s = ring.items.slice_mut(0u64, cdj_audio.SPECTRUM_FFT_SIZE)
+                let out_s = out_buf.items.slice_mut(0u64, cnt * 2u64)
+                let written = cdj_audio.apply_gain_and_record(
+                    src, plugin_read_live_vol(vol_bits), muted_flag.load(.Relaxed), 1.0f32,
+                    mut ring_s, mut ring_pos, mut out_s,
+                )
+                if (cdj_audio.WinAudioSys.write_f32(out_buf.view_of()[0u64..written * 2u64], (written * 2u64).to_i32()) == 0) {
+                    let _ = cdj_audio.WinAudioSys.flush()
+                    if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+                        play_abort.store(true, .Release)
+                        cdj_ytauth.cancel_webview()
+                        return .Ok(false)
+                    }
+                    play_abort.store(true, .Release)
+                    cdj_ytauth.cancel_webview()
+                    return .Err("Audio output write failed: ${cdj_audio.winaudio_last_error_str()}")
+                }
+                off_f += written
+            }
+        }
+        cur_au += 1u64
+        if ((cur_au % 4u64) == 0u64) {
+            plugin_push_ev(ev_tx, .Progress { elapsed_ms: cdj_audio.aac_au_index_to_ms(cur_au, out_sr), duration_ms: total_ms })
+        }
+    }
+    .Ok(false)
+}
+
+priv fn run_plugin_playback_worker(
+    play_rx: std.sync.Channel<PluginPlayCmd>,
+    ev_tx: std.sync.Sink<PluginAudioEv>,
+    vol_bits: std.sync.Atomic<u32>,
+    muted_flag: std.sync.Atomic<bool>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_abort: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+    webview_dir: str,
+    temp_dir: str,
+) needs {
+    cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys,
+    cdj_secrets.SecretsSys, cdj_tls.TlsSys, cdj_ytauth.WebViewSys,
+    std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let pulse_opt: Option<cdj_audio.PulsePlayer> = .None
+    let running = true
+    while (running) {
+        match (play_rx.try_recv()) {
+            .Ok(.Shutdown) => { running = false }
+            .Ok(.Stop) => ()
+            .Ok(.TestChime { vol, muted, device_name }) => {
+                let raw = cdj_audio.synthesize_test_chime()
+                let gain: f32 = if (muted || !(vol > 0.0f32)) { 0.0f32 } else { std.num.clamp<f32>(vol, 0.0f32, 1.0f32) }
+                let scaled: Vec<f32> = Vec.with_capacity(raw.len())
+                for i in 0..raw.len() {
+                    scaled.push(if (gain == 0.0f32) { 0.0f32 } else { raw[i] * gain })
+                }
+                if (cdj_audio.WinAudioSys.available() != 0) {
+                    let _ = cdj_audio.winaudio_play_chime_oneshot(device_name, scaled.view_of())
+                }
+            }
+            .Ok(.Play { track, my_gen, device_name }) => {
+                if (plugin_is_aborted(stop_flag, play_gen, my_gen)) { continue }
+                play_abort.store(false, .Release)
+                if (plugin_is_aborted(stop_flag, play_gen, my_gen)) {
+                    play_abort.store(true, .Release)
+                    continue
+                }
+                let tid = track.id.clone()
+                plugin_push_ev(ev_tx, .Started { id: tid.clone(), duration_ms: track.duration_ms })
+
+                let play_res: Result<bool, str> = if (plugin_is_local_track(track)) {
+                    let fpath = plugin_local_track_path(track)
+                    plugin_play_local_file(
+                        fpath, device_name, mut pulse_opt, vol_bits, muted_flag, paused_flag, stop_flag, play_gen, my_gen, ev_tx,
+                    )
+                } else {
+                    let cookies = match (cdj_ytauth.load_cookie_bundle()) {
+                        .Some(b) => b.cookies
+                        .None => []
+                    }
+                    let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+                    let track_buf = std.sync.Shared.new_mutex(PluginAacBuf {})
+                    let prod_tid = tid.clone()
+                    let out_res: Result<bool, str> = .Ok(false)
+                    scope {
+                        let prod_task = fork {
+                            let p_buf = std.sync.Shared.share(track_buf)
+                            plugin_aac_producer(
+                                prod_tid, cookies, prefer_aac, webview_dir, temp_dir, p_buf,
+                                stop_flag, play_abort, play_gen, my_gen,
+                            )
+                            std.sync.Shared.release_mutex(move p_buf)
+                        }
+                        out_res = plugin_consume_aac(
+                            track.duration_ms, device_name, mut pulse_opt, track_buf,
+                            vol_bits, muted_flag, paused_flag, stop_flag, play_abort, play_gen, my_gen, ev_tx,
+                        )
+                        let _ = std.tasks.Task.join_ok(move prod_task)
+                    }
+                    std.sync.Shared.release_mutex(move track_buf)
+                    out_res
+                }
+
+                if (plugin_is_aborted(stop_flag, play_gen, my_gen) || play_abort.load(.Acquire)) {
+                    continue
+                }
+                match (play_res) {
+                    .Ok(completed) => {
+                        if (completed) {
+                            plugin_push_ev(ev_tx, .Finished { id: tid })
+                        }
+                    }
+                    .Err(reason) => {
+                        if (reason != "aborted") {
+                            plugin_push_ev(ev_tx, .Failed { track: cdj_config.clone_track(track), reason: reason })
+                        }
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(25))
+            .Err(.Closed) => { running = false }
+        }
+    }
+    plugin_close_pulse(move pulse_opt)
+}
+
+priv fn sync_plugin_playback_cmd(
+    p: CrowdDJPlugin,
+    mut prev_track_id: str,
+    mut prev_playing: bool,
+    mut prev_paused: bool,
+    play_tx: std.sync.Sink<PluginPlayCmd>,
+    paused_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
+    play_abort: std.sync.Atomic<bool>,
+    play_gen: std.sync.Atomic<u64>,
+) needs { cdj_ytauth.WebViewSys } {
+    let cur_opt = p.queue_mgr.current_track()
+    let cur_id = if cur_opt is .Some(t) { t.id.clone() } else { "" }
+    let playing = p.is_playing()
+    let paused = p.is_paused()
+
+    paused_flag.store(paused, .Release)
+    if (playing && !cur_id.is_empty()) {
+        if (cur_id != prev_track_id || (!prev_playing && !prev_paused)) {
+            if cur_opt is .Some(tr) {
+                let next_gen = play_gen.fetch_add(1u64, .AcqRel) + 1u64
+                stop_flag.store(false, .Release)
+                paused_flag.store(false, .Release)
+                play_abort.store(true, .Release)
+                cdj_ytauth.cancel_webview()
+                let _ = play_tx.try_send(.Play {
+                    track: cdj_config.clone_track(tr)
+                    my_gen: next_gen
+                    device_name: p.cfg.audio_device_name.clone()
+                })
+            }
+        }
+    } else if (!playing && !paused && (!prev_track_id.is_empty() || prev_playing || prev_paused)) {
+        let _ = play_gen.fetch_add(1u64, .AcqRel)
+        stop_flag.store(true, .Release)
+        play_abort.store(true, .Release)
+        cdj_ytauth.cancel_webview()
+        let _ = play_tx.try_send(.Stop)
+    }
+
+    prev_track_id = cur_id
+    prev_playing = playing
+    prev_paused = paused
+}
+
+priv fn send_plugin_replies_nb(
+    fd: std.os.Fd,
+    mode: EnvelopeMode,
+    v1_replies: [PluginEnvelope],
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    if (mode is .BloodSimple) {
+        for e in v1_replies {
+            if e.payload is .EmitTrigger(et) {
+                let wire = encode_simple_plugin_envelope(SimplePluginEnvelope {
+                    request_id: 0u64, kind: "bot.emit_trigger", payload: "{\"event\":\"${et.trigger_id}\"}"
+                })
+                write_frame_nb_fd(fd, wire.view_of()) catch {
+                    err => return .Err("write simple async frame failed: ${err}")
+                }
+            }
+        }
+        return .Ok(())
+    }
+    for rep in v1_replies {
+        let wire = encode_plugin_envelope_v1(rep)
+        write_frame_nb_fd(fd, wire.view_of()) catch {
+            err => return .Err("write v1 frame failed: ${err}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn handle_plugin_audio_failure(mut p: CrowdDJPlugin, track: cdj_config.Track, reason: str, mut consecutive_errs: i32) -> Vec<PluginEnvelope> {
+    let emits: Vec<PluginEnvelope> = []
+    p.unplayable.push(UnplayableEntry { id: track.id.clone(), title: track.title.clone(), reason: reason.clone() })
+    if (track.is_backup && !track.id.is_empty()) {
+        let _ = p.queue_mgr.remove_backup_track(track.id)
+    }
+    p.queue_mgr.discard_current_track()
+    consecutive_errs += 1
+    let stopped_after = p.ducking.stop_after_current
+    p.ducking.stop_after_current = false
+    let should_stop = stopped_after || consecutive_errs >= 5 || !p.cfg.autoplay
+
+    let ex_fail = action_args_new()
+    action_args_set_str(mut ex_fail, "reason", reason)
+    emits.push(emit_trigger_env(p, TRIGGER_TRACK_FAILED, .None, .Some(cdj_config.clone_track(track)), ex_fail))
+
+    if (should_stop) {
+        p.ducking.play_mode = false
+        if (stopped_after) {
+            let ex_chg = action_args_new()
+            action_args_set_bool(mut ex_chg, "enabled", false)
+            emits.push(emit_trigger_env(p, TRIGGER_STOP_AFTER_CURRENT_CHANGED, .None, .Some(cdj_config.clone_track(track)), ex_chg))
+            let ex_trig = action_args_new()
+            action_args_set_str(mut ex_trig, "reason", "stop_after_current")
+            emits.push(emit_trigger_env(p, TRIGGER_STOP_AFTER_CURRENT_TRIGGERED, .None, .Some(cdj_config.clone_track(track)), ex_trig))
+            let ex_stop = action_args_new()
+            action_args_set_str(mut ex_stop, "reason", "stop_after_current")
+            emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, .Some(cdj_config.clone_track(track)), ex_stop))
+        } else {
+            let stop_reason = if (consecutive_errs >= 5) { "error" } else { "autoplay_off" }
+            let ex_stop = action_args_new()
+            action_args_set_str(mut ex_stop, "reason", stop_reason)
+            emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, .Some(cdj_config.clone_track(track)), ex_stop))
+        }
+    } else {
+        let (next_opt, _) = p.queue_mgr.next_track()
+        if next_opt is .Some(next) {
+            let cp = cdj_config.clone_track(next)
+            p.queue_mgr.set_current_track(.Some(next))
+            p.vote_skip.reset(cp.id)
+            p.ducking.play_mode = true
+            p.elapsed_ms = 0
+        } else {
+            p.ducking.play_mode = false
+            let ex_stop = action_args_new()
+            action_args_set_str(mut ex_stop, "reason", "queue_empty")
+            emits.push(emit_trigger_env(p, TRIGGER_PLAYBACK_STOPPED, .None, .Some(cdj_config.clone_track(track)), ex_stop))
+        }
+    }
+    if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+    emits.push(push_snapshot_env(mut p))
+    push_all_emits(mut emits, collect_visual_updates(mut p))
+    emits
+}
+
+pub fn CrowdDJPlugin.run_plugin_tcp_live(
+    mut p: CrowdDJPlugin,
+    addr: str,
+    token: str,
+) -> Result<(), str> needs {
+    std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs,
+    std.tasks.Tasks,
+    cdj_tls.TlsSys, cdj_audio.AudioCodecSys, cdj_audio.WinAudioSys,
+    cdj_secrets.SecretsSys, cdj_ytauth.WebViewSys,
+} {
+    p.enable_live_resolver()
+    let temp_dir = load_live_plugin_state(mut p)
+    let webview_dir = p.webview_data_dir.clone()
+
+    let sock_addr = parse_ipc_addr(addr) catch {
+        err => return .Err("invalid TOWNCRIER_IPC_ADDR: ${err}")
+    }
+    let fd = std.sys.Net.connect(sock_addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) catch {
+        err => return .Err("connect failed: ${err}")
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    write_preamble_fd(fd, ABI_MAJOR, MIN_HOST_MINOR, token) catch {
+        err => return .Err("write TCRP preamble failed: ${err}")
+    }
+    read_and_verify_handshake_fd(fd)?
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if (!nb_ok) {
+        return .Err("failed to set non-blocking mode on plugin IPC socket")
+    }
+
+    let play_rx = std.sync.Channel.new<PluginPlayCmd>(16)
+    let play_tx = play_rx.sink()
+    let ev_rx = std.sync.Channel.new<PluginAudioEv>(64)
+    let ev_tx = ev_rx.sink()
+    let vol_bits = std.sync.Atomic.new(std.f32.to_bits(p.ducking.effective_volume()))
+    let muted_flag = std.sync.Atomic.new(p.ducking.is_muted())
+    let paused_flag = std.sync.Atomic.new(false)
+    let stop_flag = std.sync.Atomic.new(true)
+    let play_abort = std.sync.Atomic.new(false)
+    let play_gen = std.sync.Atomic.new(0u64)
+
+    let duck_ramp = PluginDuckingRamp.new(p.ducking.effective_volume())
+    let prev_track_id = ""
+    let prev_playing = false
+    let prev_paused = false
+    let consecutive_errs: i32 = 0
+    let last_ui_progress_sec: i64 = -1
+
+    let loop_res: Result<(), str> = .Ok(())
+    scope {
+        let play_task = fork {
+            let w_ev_tx = std.sync.Sink.share(ev_tx)
+            run_plugin_playback_worker(
+                play_rx, w_ev_tx, vol_bits, muted_flag, paused_flag, stop_flag, play_abort, play_gen,
+                webview_dir, temp_dir,
+            )
+            std.sync.Sink.release(move w_ev_tx)
+        }
+
+        while (!p.shutdown_requested) {
+            let frame_opt: Option<Vec<u8>> = try {
+                read_frame_fd_timeout(fd, 100)?
+            } catch {
+                TcrpError.Truncated => {
+                    p.shutdown_requested = true
+                    break
+                }
+                err => {
+                    loop_res = .Err("read frame failed: ${err}")
+                    break
+                }
+            }
+
+            if frame_opt is .Some(frame) {
+                let mode = detect_envelope_mode(frame.view_of())
+                p.envelope_mode = mode
+                if (mode is .BloodSimple) {
+                    let senv = decode_simple_host_envelope(frame.view_of()) catch {
+                        err => {
+                            loop_res = .Err("decode simple host envelope failed: ${err}")
+                            break
+                        }
+                    }
+                    let replies = p.dispatch_simple_host_envelope_live(senv)
+                    let write_ok = for rep in replies {
+                        let wire = encode_simple_plugin_envelope(rep)
+                        let sent_ok = try {
+                            write_frame_nb_fd(fd, wire.view_of())?
+                            true
+                        } catch {
+                            err => {
+                                loop_res = .Err("write simple frame failed: ${err}")
+                                false
+                            }
+                        }
+                        if (!sent_ok) { break false }
+                    } else {
+                        true
+                    }
+                    if (!write_ok) { break }
+                } else {
+                    let henv = decode_host_envelope_v1(frame.view_of()) catch {
+                        err => {
+                            loop_res = .Err("decode v1 host envelope failed: ${err}")
+                            break
+                        }
+                    }
+                    let is_test_chime = match (henv.payload) {
+                        .OnConfigAction { action_key, .. } => action_key == "test_audio_device"
+                        _ => false
+                    }
+                    let replies = p.dispatch_host_envelope_live(henv)
+                    let send_res = send_plugin_replies_nb(fd, mode, replies.view_of())
+                    if send_res is .Err(err) {
+                        loop_res = .Err(err)
+                        break
+                    }
+                    if (is_test_chime) {
+                        let _ = play_tx.try_send(.TestChime {
+                            vol: p.ducking.effective_volume()
+                            muted: p.ducking.is_muted()
+                            device_name: p.cfg.audio_device_name.clone()
+                        })
+                    }
+                }
+                sync_plugin_playback_cmd(
+                    p, mut prev_track_id, mut prev_playing, mut prev_paused,
+                    play_tx, paused_flag, stop_flag, play_abort, play_gen,
+                )
+            }
+
+            // Advance smooth TTS/mic ducking ramp and push live effective gain into atomics.
+            let _ = sync_ducking_atomics(p.ducking, mut duck_ramp, vol_bits, muted_flag)
+
+            // Drain background audio worker events.
+            loop {
+                match (ev_rx.try_recv()) {
+                    .Err(.Empty) => break
+                    .Err(.Closed) => break
+                    .Ok(.Started { id, duration_ms }) => {
+                        let emits: Vec<PluginEnvelope> = []
+                        if p.queue_mgr.current_track() is .Some(cur) {
+                            if (cur.id == id) {
+                                let _ = duration_ms
+                                emits.push(emit_trigger_env(p, TRIGGER_TRACK_STARTED, .None, .Some(cur), action_args_new()))
+                                if make_overlay_broadcast_env(mut p, true) is .Some(oe) { emits.push(oe) }
+                                push_all_emits(mut emits, collect_visual_updates(mut p))
+                            }
+                        }
+                        if (!emits.is_empty()) {
+                            let _ = send_plugin_replies_nb(fd, p.envelope_mode, emits.view_of())
+                        }
+                    }
+                    .Ok(.Progress { elapsed_ms, duration_ms }) => {
+                        p.elapsed_ms = elapsed_ms
+                        if (elapsed_ms > 3000) { consecutive_errs = 0 }
+                        let sec = elapsed_ms / 1000
+                        if (sec != last_ui_progress_sec) {
+                            last_ui_progress_sec = sec
+                            let emits: Vec<PluginEnvelope> = []
+                            let cur_dur = if (duration_ms > 0) {
+                                duration_ms
+                            } else if p.queue_mgr.current_track() is .Some(ct) {
+                                ct.duration_ms
+                            } else {
+                                0
+                            }
+                            let pct = if (cur_dur > 0) {
+                                let r = elapsed_ms.to_f64() / cur_dur.to_f64()
+                                if (r > 1.0) { 1.0 } else if (r < 0.0) { 0.0 } else { r }
+                            } else {
+                                0.0
+                            }
+                            let time_str = "${cdj_config.format_time_ms(elapsed_ms)} / ${cdj_config.format_time_ms(cur_dur)}"
+                            let base = p.revision
+                            p.revision += 1u64
+                            emits.push(PluginEnvelope {
+                                request_id: 0u64
+                                payload: .PushUIPatch(UIPatchBatch {
+                                    view_id: "player", base_revision: base, revision: p.revision
+                                    ops: [patch_set_progress("now-progress", pct), patch_set_text("now-time", time_str)]
+                                })
+                            })
+                            if make_overlay_broadcast_env(mut p, p.is_playing()) is .Some(oe) { emits.push(oe) }
+                            push_all_emits(mut emits, collect_visual_updates(mut p))
+                            let _ = send_plugin_replies_nb(fd, p.envelope_mode, emits.view_of())
+                        }
+                    }
+                    .Ok(.Finished { id }) => {
+                        if p.queue_mgr.current_track() is .Some(cur) {
+                            if (cur.id == id && p.is_playing()) {
+                                consecutive_errs = 0
+                                let emits = p.finish_current_track()
+                                let _ = send_plugin_replies_nb(fd, p.envelope_mode, emits.view_of())
+                                sync_plugin_playback_cmd(
+                                    p, mut prev_track_id, mut prev_playing, mut prev_paused,
+                                    play_tx, paused_flag, stop_flag, play_abort, play_gen,
+                                )
+                            }
+                        }
+                    }
+                    .Ok(.Failed { track, reason }) => {
+                        let emits = handle_plugin_audio_failure(mut p, track, reason, mut consecutive_errs)
+                        let _ = send_plugin_replies_nb(fd, p.envelope_mode, emits.view_of())
+                        sync_plugin_playback_cmd(
+                            p, mut prev_track_id, mut prev_playing, mut prev_paused,
+                            play_tx, paused_flag, stop_flag, play_abort, play_gen,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Clean shutdown: abort active playback/WebView2, stop worker, join task.
+        stop_flag.store(true, .Release)
+        play_abort.store(true, .Release)
+        let _ = play_gen.fetch_add(1u64, .AcqRel)
+        cdj_ytauth.cancel_webview()
+        let _ = play_tx.try_send(.Shutdown)
+        let _ = std.tasks.Task.join_ok(move play_task)
+    }
+    std.sync.Sink.release(move play_tx)
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move play_rx)
+    std.sync.Channel.release(move ev_rx)
+    loop_res
+}
+
+pub fn CrowdDJPlugin.run_plugin_from_env(
+    mut p: CrowdDJPlugin,
+) -> Result<(), str> needs {
+    std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs,
+    std.tasks.Tasks,
+    cdj_tls.TlsSys, cdj_audio.AudioCodecSys, cdj_audio.WinAudioSys,
+    cdj_secrets.SecretsSys, cdj_ytauth.WebViewSys,
+} {
+    let Some(addr) = std.sys.Env.var_non_empty(ENV_IPC_ADDR) else {
+        return .Err("missing ${ENV_IPC_ADDR}")
+    }
+    let Some(token) = std.sys.Env.var_non_empty(ENV_IPC_TOKEN) else {
+        return .Err("missing ${ENV_IPC_TOKEN}")
+    }
+    p.run_plugin_tcp_live(addr, token)
+}

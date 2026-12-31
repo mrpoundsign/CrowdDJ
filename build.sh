@@ -2,34 +2,44 @@
 set -euo pipefail
 
 # CrowdDJ Build Script (WSL / Linux / macOS)
+# Builds the Blood desktop/plugin application (blood/cdj-desktop) for Windows,
+# Linux, and macOS, plus the slim Go Windows setup installer (cmd/installer).
+#
 # Usage:
-#   ./build.sh win           # Cross-compile Windows GUI -> ./build/bin/crowddj.exe
-#   ./build.sh installer     # Cross-compile Windows installer -> ./build/bin/CrowdDJ-Setup.exe & dist/
-#   ./build.sh linux         # Build native Linux GUI -> ./build/bin/crowddj
+#   ./build.sh win           # Build/stage Blood Windows GUI -> ./build/bin/crowddj.exe & CrowdDJ.exe
+#   ./build.sh installer     # Pack Blood CrowdDJ.exe into Go CrowdDJ-Setup.exe & dist/
+#   ./build.sh linux         # Build native Blood Linux GUI -> ./build/bin/crowddj
 #   ./build.sh package-linux # Package Linux archive into dist/
-#   ./build.sh mac           # Build native macOS GUI -> ./build/bin/crowddj
+#   ./build.sh mac           # Build native Blood macOS GUI -> ./build/bin/crowddj
 #   ./build.sh package-mac   # Package macOS .app archive into dist/
 #   ./build.sh package       # Build Windows installer + portable zip + checksums into dist/
-#   ./build.sh test          # Run unit tests with race detector
+#   ./build.sh test          # Run Go installer tests (-race) + Blood check & tests
 #   ./build.sh screenshots   # Generate isolated headless documentation screenshots -> docs/screenshots/
-#   ./build.sh lint          # Run go fix -diff & golangci-lint-v2
+#   ./build.sh lint          # Run Go installer lint + Blood lint
 #   ./build.sh clean         # Clean build & dist outputs
 
 TARGET="${1:-win}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BLOOD_DIR="$ROOT_DIR/blood"
 BUILD_DIR="$ROOT_DIR/build"
 BIN_DIR="$BUILD_DIR/bin"
 BIN_OUTPUT="$BIN_DIR/crowddj.exe"
+WIN_CANON_BIN="$BIN_DIR/CrowdDJ.exe"
 SETUP_OUTPUT="$BIN_DIR/CrowdDJ-Setup.exe"
 LINUX_BIN="$BIN_DIR/crowddj"
 MAC_BIN="$BIN_DIR/crowddj"
 DIST_DIR="$ROOT_DIR/dist"
-DEFAULT_VERSION="$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT_DIR/FyneApp.toml" | head -n1)"
+WIN_STAGE_WSL="/mnt/c/Users/mrpou/Documents/Projects/Builds/CrowdDJ/rewrite_crowddj_blood"
+
+DEFAULT_VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT_DIR/plugin.json" 2>/dev/null | head -n1 || true)"
+if [ -z "$DEFAULT_VERSION" ] && [ -f "$ROOT_DIR/FyneApp.toml" ]; then
+    DEFAULT_VERSION="$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT_DIR/FyneApp.toml" | head -n1 || true)"
+fi
 VERSION="${VERSION:-${DEFAULT_VERSION:-0.0.1}}"
 VERSION="${VERSION#v}"
 
-# Ensure asdf, brew, and local go tools are in PATH
-for dir in "/home/linuxbrew/.linuxbrew/bin" "/home/linuxbrew/.linuxbrew/sbin" "$HOME/.asdf/shims" "$HOME/.asdf/bin" "$HOME/go/bin" "/usr/local/go/bin"; do
+# Ensure blood, asdf, brew, and local go tools are in PATH
+for dir in "$HOME/.blood/bin" "/home/linuxbrew/.linuxbrew/bin" "/home/linuxbrew/.linuxbrew/sbin" "$HOME/.asdf/shims" "$HOME/.asdf/bin" "$HOME/go/bin" "/usr/local/go/bin"; do
     if [ -d "$dir" ] && [[ ":$PATH:" != *":$dir:"* ]]; then
         export PATH="$dir:$PATH"
     fi
@@ -42,7 +52,7 @@ if command -v git &>/dev/null && [ -d "$ROOT_DIR/.git" ] && [ -d "$ROOT_DIR/.git
 fi
 
 run_lint() {
-    echo "==> Verifying code modernizations (go fix -diff)..."
+    echo "==> Verifying Go installer code modernizations (go fix -diff)..."
     local diff_out
     diff_out="$(go fix -diff ./...)"
     if [ -n "$diff_out" ]; then
@@ -52,25 +62,38 @@ run_lint() {
     fi
     echo "✓ Code modernizations verified (0 diff)!"
 
+    echo "==> Running go vet..."
+    go vet ./...
+
     echo "==> Running golangci-lint-v2..."
     if ! command -v golangci-lint-v2 &>/dev/null; then
         echo "Error: golangci-lint-v2 not found in PATH."
         exit 1
     fi
     golangci-lint-v2 run ./...
-    echo "✓ Lint passed (0 issues)!"
+    echo "✓ Go lint passed (0 issues)!"
+
+    echo "==> Running Blood lint..."
+    (cd "$BLOOD_DIR" && blood lint)
+    echo "✓ Blood lint passed!"
 }
 
 run_test() {
-    echo "==> Running unit tests (with race detector)..."
+    echo "==> Running Go installer unit tests (with race detector)..."
     CGO_ENABLED=1 go test -race -count=1 ./...
-    echo "✓ All tests passed!"
+    echo "✓ Go installer tests passed!"
+
+    echo "==> Running Blood check & tests..."
+    (cd "$BLOOD_DIR" && blood check && blood test --timeout 60)
+    echo "✓ Blood tests passed!"
 }
 
 run_screenshots() {
-    echo "==> Generating isolated headless documentation screenshots..."
-    mkdir -p "$ROOT_DIR/docs/screenshots"
-    CGO_ENABLED=1 go test -tags docshots -count=1 -run '^TestGenerateDocShots$' ./internal/ui
+    echo "==> Building Blood cdj-desktop for headless screenshots..."
+    mkdir -p "$ROOT_DIR/docs/screenshots" "$BIN_DIR"
+    (cd "$BLOOD_DIR" && blood pkg fetch && blood build --release cdj-desktop -o "$LINUX_BIN")
+    chmod +x "$LINUX_BIN"
+    "$LINUX_BIN" --screenshot "$ROOT_DIR/docs/screenshots"
     echo "✓ Documentation screenshots generated in $ROOT_DIR/docs/screenshots"
 }
 
@@ -98,45 +121,58 @@ generate_winres_syso() {
         --original-filename "$orig_filename"
 }
 
-build_win() {
-    echo "==> Building Windows GUI executable v${VERSION} (MinGW CGO)..."
-    if ! command -v x86_64-w64-mingw32-gcc &>/dev/null; then
-        echo "Error: x86_64-w64-mingw32-gcc cross-compiler not found in WSL PATH."
+verify_standard_win_dlls() {
+    local exe_path="$1"
+    if ! command -v x86_64-w64-mingw32-objdump &>/dev/null; then
+        return 0
+    fi
+    echo "==> Verifying $(basename "$exe_path") DLL Dependencies..."
+    local dlls
+    dlls="$(x86_64-w64-mingw32-objdump -p "$exe_path" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p' || true)"
+    echo "$dlls" | sed 's/^/  /'
+    local bad=""
+    while IFS= read -r dll; do
+        [ -z "$dll" ] && continue
+        local lower
+        lower="$(echo "$dll" | tr '[:upper:]' '[:lower:]')"
+        case "$lower" in
+            kernel32.dll|user32.dll|gdi32.dll|shell32.dll|advapi32.dll|ole32.dll|oleaut32.dll|comdlg32.dll|comctl32.dll|winmm.dll|ws2_32.dll|crypt32.dll|bcrypt.dll|opengl32.dll|dwmapi.dll|shlwapi.dll|imm32.dll|winhttp.dll|userenv.dll|psapi.dll|version.dll|ntdll.dll|uxtheme.dll|cfgmgr32.dll|setupapi.dll|propsys.dll|shcore.dll|powrprof.dll|msvcrt.dll|ucrtbase.dll|vcruntime*.dll|msvcp*.dll|api-ms-win-*.dll|mf*.dll|d3d*.dll|dcomp.dll|dxgi.dll|d2d1.dll|dwrite.dll|netapi32.dll|iphlpapi.dll|secur32.dll|ncrypt.dll|rpcrt4.dll|dbghelp.dll|wininet.dll|credui.dll|wtsapi32.dll|msimg32.dll|glu32.dll)
+                ;;
+            *)
+                bad="${bad} ${dll}"
+                ;;
+        esac
+    done <<< "$dlls"
+    if [ -n "$bad" ]; then
+        echo "Error: non-standard DLL dependencies detected in $(basename "$exe_path"):$bad" >&2
         exit 1
     fi
+}
 
-    local core_syso="$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"
-    trap 'rm -f "$ROOT_DIR/cmd/crowddj/rsrc_windows_amd64.syso"' RETURN
-    generate_winres_syso "$ROOT_DIR/cmd/crowddj/rsrc" "CrowdDJ" "CrowdDJ Interactive Livestream Song Request System" "CrowdDJ.exe"
-
+build_win() {
+    echo "==> Preparing Blood Windows GUI executable v${VERSION}..."
     mkdir -p "$BIN_DIR"
-    if [ -f "$BIN_OUTPUT" ]; then
-        rm -f "$BIN_OUTPUT.old" 2>/dev/null || true
-        mv -f "$BIN_OUTPUT" "$BIN_OUTPUT.old" 2>/dev/null || true
+    if [ -n "${PREBUILT_WIN_BIN:-}" ] && [ -f "$PREBUILT_WIN_BIN" ]; then
+        echo "==> Using prebuilt Windows binary: $PREBUILT_WIN_BIN"
+        local src_abs dst_abs
+        src_abs="$(readlink -f "$PREBUILT_WIN_BIN" 2>/dev/null || echo "$PREBUILT_WIN_BIN")"
+        dst_abs="$(readlink -f "$WIN_CANON_BIN" 2>/dev/null || echo "$WIN_CANON_BIN")"
+        if [ "$src_abs" != "$dst_abs" ]; then
+            cp -f "$PREBUILT_WIN_BIN" "$WIN_CANON_BIN"
+        fi
+        cp -f "$PREBUILT_WIN_BIN" "$BIN_OUTPUT"
+    else
+        "$BLOOD_DIR/scripts/build-windows.sh"
+        cp -f "$BIN_DIR/CrowdDJ-blood.exe" "$BIN_OUTPUT"
+        cp -f "$BIN_DIR/CrowdDJ-blood.exe" "$WIN_CANON_BIN"
     fi
-
-    CC=x86_64-w64-mingw32-gcc \
-    CGO_ENABLED=1 \
-    GOOS=windows \
-    GOARCH=amd64 \
-        go build -trimpath \
-        -ldflags="-H windowsgui -s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=${VERSION} -X github.com/mrpoundsign/CrowdDJ/internal/plugin.PluginVersion=${VERSION} -extldflags '-static-libgcc'" \
-        -o "$BIN_OUTPUT" \
-        ./cmd/crowddj
-
-    rm -f "$BIN_OUTPUT.old" "$core_syso" 2>/dev/null || true
-    trap - RETURN
 
     if [ -f "$ROOT_DIR/plugin.json" ]; then
         cp -f "$ROOT_DIR/plugin.json" "$BIN_DIR/plugin.json"
     fi
 
-    if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
-        echo "==> Verifying crowddj.exe DLL Dependencies..."
-        x86_64-w64-mingw32-objdump -p "$BIN_OUTPUT" | grep "DLL Name"
-    fi
-
-    echo "✓ Successfully built $BIN_OUTPUT"
+    verify_standard_win_dlls "$BIN_OUTPUT"
+    echo "✓ Ready: $BIN_OUTPUT (and $WIN_CANON_BIN)"
 }
 
 clean_installer_payload() {
@@ -149,6 +185,11 @@ clean_installer_payload() {
 }
 
 build_installer() {
+    if ! command -v x86_64-w64-mingw32-gcc &>/dev/null; then
+        echo "Error: x86_64-w64-mingw32-gcc cross-compiler not found in PATH."
+        exit 1
+    fi
+
     build_win
 
     local inst_payload_dir="$ROOT_DIR/cmd/installer/payload"
@@ -158,12 +199,11 @@ build_installer() {
 
     generate_winres_syso "$ROOT_DIR/cmd/installer/rsrc" "CrowdDJ Setup" "CrowdDJ Guided Setup Installer" "CrowdDJ-Setup.exe"
 
-    echo "==> Packing compressed Windows payload for setup installer..."
+    echo "==> Packing compressed Blood Windows payload for setup installer..."
     mkdir -p "$DIST_DIR" "$stage_dir"
     cp -f "$BIN_OUTPUT" "$stage_dir/crowddj-core.exe"
     [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$stage_dir/plugin.json"
     [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$stage_dir/LICENSE"
-    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$stage_dir/FyneApp.toml"
     go run github.com/mrpoundsign/appinstaller/cmd/packpayload \
         -src "$stage_dir" \
         -out "$inst_payload_dir/payload.tar.zst"
@@ -180,10 +220,13 @@ build_installer() {
         ./cmd/installer
 
     cp -f "$SETUP_OUTPUT" "$DIST_DIR/CrowdDJ-v${VERSION}-windows-amd64-setup.exe"
+    verify_standard_win_dlls "$SETUP_OUTPUT"
 
-    if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
-        echo "==> Verifying CrowdDJ-Setup.exe DLL Dependencies..."
-        x86_64-w64-mingw32-objdump -p "$SETUP_OUTPUT" | grep "DLL Name"
+    # Stage into Windows Builds folder when running on WSL
+    if [ -d "/mnt/c/Users/mrpou/Documents/Projects/Builds" ]; then
+        mkdir -p "$WIN_STAGE_WSL"
+        cp -f "$SETUP_OUTPUT" "$WIN_STAGE_WSL/CrowdDJ-Setup.exe"
+        echo "✓ Staged installer: $WIN_STAGE_WSL/CrowdDJ-Setup.exe"
     fi
 
     clean_installer_payload
@@ -193,13 +236,9 @@ build_installer() {
 }
 
 build_linux() {
-    echo "==> Building CrowdDJ v${VERSION} (Linux amd64 CGO)..."
+    echo "==> Building Blood CrowdDJ v${VERSION} (Linux)..."
     mkdir -p "$BIN_DIR"
-    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
-        go build -trimpath \
-        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=${VERSION} -X github.com/mrpoundsign/CrowdDJ/internal/plugin.PluginVersion=${VERSION}" \
-        -o "$LINUX_BIN" \
-        ./cmd/crowddj
+    (cd "$BLOOD_DIR" && blood pkg fetch && blood build --release cdj-desktop -o "$LINUX_BIN")
     chmod +x "$LINUX_BIN"
     echo "✓ Built $LINUX_BIN"
 }
@@ -214,7 +253,6 @@ package_linux() {
     cp -f "$LINUX_BIN" "$stage/crowddj"
     [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$stage/"
     [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$stage/"
-    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$stage/"
     [ -f "$ROOT_DIR/assets/icon.png" ] && cp -f "$ROOT_DIR/assets/icon.png" "$stage/icon.png"
     (cd "$stage" && tar -czf "$tar_file" .)
     rm -rf "$stage"
@@ -224,18 +262,14 @@ package_linux() {
 build_mac() {
     local arch
     arch="$(uname -m)"
-    local goarch="arm64"
+    local pkg_arch="arm64"
     if [ "$arch" = "x86_64" ]; then
-        goarch="amd64"
+        pkg_arch="amd64"
     fi
 
-    echo "==> Building CrowdDJ v${VERSION} (macOS ${goarch} CGO)..."
+    echo "==> Building Blood CrowdDJ v${VERSION} (macOS ${pkg_arch})..."
     mkdir -p "$BIN_DIR"
-    CGO_ENABLED=1 GOOS=darwin GOARCH="${goarch}" \
-        go build -trimpath \
-        -ldflags="-s -w -X github.com/mrpoundsign/CrowdDJ/internal/ui.AppVersion=${VERSION} -X github.com/mrpoundsign/CrowdDJ/internal/plugin.PluginVersion=${VERSION}" \
-        -o "$MAC_BIN" \
-        ./cmd/crowddj
+    (cd "$BLOOD_DIR" && blood pkg fetch && blood build --release cdj-desktop -o "$MAC_BIN")
     chmod +x "$MAC_BIN"
     echo "✓ Built $MAC_BIN"
 }
@@ -318,7 +352,6 @@ EOF
 
     [ -f "$ROOT_DIR/plugin.json" ] && cp "$ROOT_DIR/plugin.json" "$staging/"
     [ -f "$ROOT_DIR/LICENSE" ] && cp "$ROOT_DIR/LICENSE" "$staging/"
-    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp "$ROOT_DIR/FyneApp.toml" "$staging/"
     # Curated installers resolve the darwin binary beside plugin.json at the tar root.
     cp -f "$MAC_BIN" "$staging/crowddj"
     chmod +x "$staging/crowddj"
@@ -339,7 +372,6 @@ package_all() {
     cp -f "$BIN_OUTPUT" "$zip_stage/CrowdDJ.exe"
     [ -f "$ROOT_DIR/plugin.json" ] && cp -f "$ROOT_DIR/plugin.json" "$zip_stage/plugin.json"
     [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$zip_stage/LICENSE"
-    [ -f "$ROOT_DIR/FyneApp.toml" ] && cp -f "$ROOT_DIR/FyneApp.toml" "$zip_stage/FyneApp.toml"
 
     if command -v zip >/dev/null 2>&1; then
         (cd "$zip_stage" && zip -r "$DIST_DIR/$zip_name" .)

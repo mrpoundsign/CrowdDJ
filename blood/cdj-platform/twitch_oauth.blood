@@ -1,0 +1,359 @@
+namespace cdj_platform
+
+// Twitch OAuth 2.0 Device Code flow, token refresh, Helix user fetch, and keyring helpers.
+// Uses cdj_config.DEFAULT_TWITCH_CLIENT_ID, cdj_secrets, and cdj_tls.
+
+pub const TWITCH_DEVICE_ENDPOINT: str = "https://id.twitch.tv/oauth2/device"
+pub const TWITCH_TOKEN_ENDPOINT: str = "https://id.twitch.tv/oauth2/token"
+pub const TWITCH_USERS_ENDPOINT: str = "https://api.twitch.tv/helix/users"
+pub const TWITCH_VALIDATE_ENDPOINT: str = "https://id.twitch.tv/oauth2/validate"
+
+pub const DEFAULT_TWITCH_SCOPES: str = "user:read:chat user:write:chat channel:read:redemptions chat:read chat:edit"
+
+pub const SECRET_TWITCH_ACCESS_TOKEN: str = "twitch_access_token"
+pub const SECRET_TWITCH_REFRESH_TOKEN: str = "twitch_refresh_token"
+pub const SECRET_TWITCH_TOKEN_EXPIRY: str = "twitch_token_expiry"
+pub const SECRET_TWITCH_USER_ID: str = "twitch_user_id"
+pub const SECRET_TWITCH_USER_LOGIN: str = "twitch_user_login"
+pub const SECRET_TWITCH_DISPLAY_NAME: str = "twitch_display_name"
+
+pub const TOKEN_REFRESH_MARGIN_SEC: i64 = 300
+
+@derive(std.Eq, std.Show)
+pub struct DeviceCodeResponse {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub expires_in: i64 = 1800
+    pub interval: i64 = 5
+}
+
+@derive(std.Eq, std.Show)
+pub struct TokenResponse {
+    pub access_token: str
+    pub refresh_token: str = ""
+    pub expires_in: i64 = 0
+    pub token_type: str = "bearer"
+}
+
+@derive(std.Eq, std.Show)
+pub struct TwitchUser {
+    pub id: str
+    pub login: str
+    pub display_name: str
+}
+
+@derive(std.Eq, std.Show)
+pub enum DevicePollResult {
+    Pending
+    SlowDown
+    Authorized(TokenResponse)
+    Denied(str)
+    Expired
+}
+
+pub fn effective_client_id(client_id: str) -> str {
+    let trimmed = client_id.trim()
+    if (trimmed.is_empty()) {
+        return cdj_config.DEFAULT_TWITCH_CLIENT_ID
+    }
+    trimmed.clone()
+}
+
+pub fn strip_oauth_prefix(token: str) -> str {
+    let t = token.trim()
+    if (t.starts_with("oauth:")) {
+        return t[6..t.len()].clone()
+    }
+    t.clone()
+}
+
+pub fn form_encode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let hex = "0123456789ABCDEF"
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if (unreserved) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn json_field_str(cur: std.json.Cursor, name: str) -> Option<str> {
+    try {
+        .Some(cur.field(name)?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_field_u64(cur: std.json.Cursor, name: str) -> Option<u64> {
+    try {
+        .Some(cur.field(name)?.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn parse_device_code_json(raw: str) -> Result<DeviceCodeResponse, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let .Some(dc) = json_field_str(cur, "device_code") else {
+        return .Err("missing device_code")
+    }
+    let .Some(uc) = json_field_str(cur, "user_code") else {
+        return .Err("missing user_code")
+    }
+    let vu = json_field_str(cur, "verification_uri") ?? "https://www.twitch.tv/activate"
+    let exp = (json_field_u64(cur, "expires_in") ?? 1800u64).to_i64()
+    let iv = (json_field_u64(cur, "interval") ?? 5u64).to_i64()
+    .Ok(DeviceCodeResponse {
+        device_code: dc
+        user_code: uc
+        verification_uri: vu
+        expires_in: if (exp <= 0) { 1800 } else { exp }
+        interval: if (iv <= 0) { 5 } else { iv }
+    })
+}
+
+pub fn parse_token_json(raw: str) -> Result<TokenResponse, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let .Some(at) = json_field_str(cur, "access_token") else {
+        return .Err("missing access_token")
+    }
+    let rt = json_field_str(cur, "refresh_token") ?? ""
+    let exp = (json_field_u64(cur, "expires_in") ?? 0u64).to_i64()
+    let tt = json_field_str(cur, "token_type") ?? "bearer"
+    .Ok(TokenResponse {
+        access_token: at
+        refresh_token: rt
+        expires_in: exp
+        token_type: tt
+    })
+}
+
+pub fn parse_helix_user_json(raw: str) -> Result<TwitchUser, str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let u_opt: Option<std.json.Cursor> = try {
+        .Some(cur.field("data")?.index(0u64)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(u) = u_opt else {
+        return .Err("no user data returned")
+    }
+    let .Some(id) = json_field_str(u, "id") else {
+        return .Err("missing user id")
+    }
+    if (id.is_empty()) {
+        return .Err("empty user id")
+    }
+    let login = json_field_str(u, "login") ?? ""
+    let display_name = json_field_str(u, "display_name") ?? login.clone()
+    .Ok(TwitchUser { id: id, login: login, display_name: display_name })
+}
+
+pub fn build_device_code_body(client_id: str, scopes: str) -> str {
+    let cid = effective_client_id(client_id)
+    let sc = if (scopes.trim().is_empty()) { DEFAULT_TWITCH_SCOPES } else { scopes.trim() }
+    "client_id=${form_encode(cid)}&scopes=${form_encode(sc)}"
+}
+
+pub fn build_poll_token_body(client_id: str, device_code: str, scopes: str) -> str {
+    let cid = effective_client_id(client_id)
+    let sc = if (scopes.trim().is_empty()) { DEFAULT_TWITCH_SCOPES } else { scopes.trim() }
+    "client_id=${form_encode(cid)}&scopes=${form_encode(sc)}&device_code=${form_encode(device_code)}&grant_type=${form_encode("urn:ietf:params:oauth:grant-type:device_code")}"
+}
+
+pub fn build_refresh_token_body(client_id: str, refresh_token: str) -> str {
+    let cid = effective_client_id(client_id)
+    "client_id=${form_encode(cid)}&grant_type=refresh_token&refresh_token=${form_encode(refresh_token)}"
+}
+
+pub fn token_needs_refresh(expiry_unix_sec: i64, now_unix_sec: i64) -> bool {
+    if (expiry_unix_sec <= 0) {
+        return false
+    }
+    (expiry_unix_sec - now_unix_sec) < TOKEN_REFRESH_MARGIN_SEC
+}
+
+// --- MemoryStore keyring helpers (isolated offline testing) ---
+
+pub fn mem_save_tokens(mut store: cdj_secrets.MemoryStore, tokens: TokenResponse, now_unix_sec: i64) -> bool {
+    if (tokens.access_token.is_empty()) {
+        return false
+    }
+    if (!store.set(SECRET_TWITCH_ACCESS_TOKEN, tokens.access_token)) {
+        return false
+    }
+    if (!tokens.refresh_token.is_empty()) {
+        let _ = store.set(SECRET_TWITCH_REFRESH_TOKEN, tokens.refresh_token)
+    }
+    if (tokens.expires_in > 0) {
+        let exp = now_unix_sec + tokens.expires_in
+        let _ = store.set(SECRET_TWITCH_TOKEN_EXPIRY, "${exp}")
+    }
+    true
+}
+
+pub fn mem_save_user(mut store: cdj_secrets.MemoryStore, user: TwitchUser) {
+    let _ = store.set(SECRET_TWITCH_USER_ID, user.id)
+    let _ = store.set(SECRET_TWITCH_USER_LOGIN, user.login)
+    let _ = store.set(SECRET_TWITCH_DISPLAY_NAME, user.display_name)
+}
+
+pub fn mem_stored_user(store: cdj_secrets.MemoryStore) -> (str, str, str) {
+    (
+        store.get(SECRET_TWITCH_USER_ID) ?? "",
+        store.get(SECRET_TWITCH_USER_LOGIN) ?? "",
+        store.get(SECRET_TWITCH_DISPLAY_NAME) ?? "",
+    )
+}
+
+pub fn mem_has_token(store: cdj_secrets.MemoryStore) -> bool {
+    if (store.get(SECRET_TWITCH_ACCESS_TOKEN) is .Some(tok)) {
+        return !tok.is_empty()
+    }
+    false
+}
+
+pub fn mem_clear_tokens(mut store: cdj_secrets.MemoryStore) {
+    let _ = store.delete(SECRET_TWITCH_ACCESS_TOKEN)
+    let _ = store.delete(SECRET_TWITCH_REFRESH_TOKEN)
+    let _ = store.delete(SECRET_TWITCH_TOKEN_EXPIRY)
+    let _ = store.delete(SECRET_TWITCH_USER_ID)
+    let _ = store.delete(SECRET_TWITCH_USER_LOGIN)
+    let _ = store.delete(SECRET_TWITCH_DISPLAY_NAME)
+}
+
+// --- OS Keyring helpers (via cdj_secrets.SecretsSys) ---
+
+pub fn keyring_save_tokens(tokens: TokenResponse, now_unix_sec: i64) -> bool needs { cdj_secrets.SecretsSys } {
+    if (tokens.access_token.is_empty()) {
+        return false
+    }
+    if (!cdj_secrets.set_secret(SECRET_TWITCH_ACCESS_TOKEN, tokens.access_token)) {
+        return false
+    }
+    if (!tokens.refresh_token.is_empty()) {
+        let _ = cdj_secrets.set_secret(SECRET_TWITCH_REFRESH_TOKEN, tokens.refresh_token)
+    }
+    if (tokens.expires_in > 0) {
+        let exp = now_unix_sec + tokens.expires_in
+        let _ = cdj_secrets.set_secret(SECRET_TWITCH_TOKEN_EXPIRY, "${exp}")
+    }
+    true
+}
+
+pub fn keyring_save_user(user: TwitchUser) needs { cdj_secrets.SecretsSys } {
+    let _ = cdj_secrets.set_secret(SECRET_TWITCH_USER_ID, user.id)
+    let _ = cdj_secrets.set_secret(SECRET_TWITCH_USER_LOGIN, user.login)
+    let _ = cdj_secrets.set_secret(SECRET_TWITCH_DISPLAY_NAME, user.display_name)
+}
+
+pub fn keyring_stored_user() -> (str, str, str) needs { cdj_secrets.SecretsSys } {
+    (
+        cdj_secrets.get_secret(SECRET_TWITCH_USER_ID) ?? "",
+        cdj_secrets.get_secret(SECRET_TWITCH_USER_LOGIN) ?? "",
+        cdj_secrets.get_secret(SECRET_TWITCH_DISPLAY_NAME) ?? "",
+    )
+}
+
+pub fn keyring_has_token() -> bool needs { cdj_secrets.SecretsSys } {
+    if (cdj_secrets.get_secret(SECRET_TWITCH_ACCESS_TOKEN) is .Some(tok)) {
+        return !tok.is_empty()
+    }
+    false
+}
+
+pub fn keyring_clear_tokens() needs { cdj_secrets.SecretsSys } {
+    let _ = cdj_secrets.delete_secret(SECRET_TWITCH_ACCESS_TOKEN)
+    let _ = cdj_secrets.delete_secret(SECRET_TWITCH_REFRESH_TOKEN)
+    let _ = cdj_secrets.delete_secret(SECRET_TWITCH_TOKEN_EXPIRY)
+    let _ = cdj_secrets.delete_secret(SECRET_TWITCH_USER_ID)
+    let _ = cdj_secrets.delete_secret(SECRET_TWITCH_USER_LOGIN)
+    let _ = cdj_secrets.delete_secret(SECRET_TWITCH_DISPLAY_NAME)
+}
+
+// --- Live HTTPS calls via cdj_tls ---
+
+pub fn request_device_code(
+    client_id: str,
+    scopes: str,
+) -> Result<DeviceCodeResponse, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let body = build_device_code_body(client_id, scopes)
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let resp = cdj_tls.http_request_with_timeout("POST", TWITCH_DEVICE_ENDPOINT, hdrs.view_of(), body, 15000)?
+    if (resp.status != 200) {
+        return .Err("twitch returned status ${resp.status}: ${resp.body}")
+    }
+    parse_device_code_json(resp.body)
+}
+
+pub fn poll_device_token_once(
+    client_id: str,
+    device_code: str,
+    scopes: str,
+) -> DevicePollResult needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let body = build_poll_token_body(client_id, device_code, scopes)
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let resp = match (cdj_tls.http_request_with_timeout("POST", TWITCH_TOKEN_ENDPOINT, hdrs.view_of(), body, 15000)) {
+        .Ok(r) => r
+        .Err(e) => return .Denied(e)
+    }
+    if (resp.status == 200) {
+        return match (parse_token_json(resp.body)) {
+            .Ok(toks) => .Authorized(toks)
+            .Err(e) => .Denied(e)
+        }
+    }
+    let low = std.text.ascii_lower_str(resp.body)
+    if (low.contains("authorization_pending")) {
+        return .Pending
+    }
+    if (low.contains("slow_down")) {
+        return .SlowDown
+    }
+    if (low.contains("expired_token") || low.contains("invalid device code")) {
+        return .Expired
+    }
+    .Denied("HTTP ${resp.status}: ${resp.body}")
+}
+
+pub fn refresh_oauth_token(
+    client_id: str,
+    refresh_token: str,
+) -> Result<TokenResponse, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let body = build_refresh_token_body(client_id, refresh_token)
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let resp = cdj_tls.http_request_with_timeout("POST", TWITCH_TOKEN_ENDPOINT, hdrs.view_of(), body, 15000)?
+    if (resp.status != 200) {
+        return .Err("refresh token failed (${resp.status}): ${resp.body}")
+    }
+    parse_token_json(resp.body)
+}
+
+pub fn fetch_authenticated_user(
+    client_id: str,
+    access_token: str,
+) -> Result<TwitchUser, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let cid = effective_client_id(client_id)
+    let clean = strip_oauth_prefix(access_token)
+    let hdrs: Vec<(str, str)> = [
+        ("Client-Id", cid)
+        ("Authorization", "Bearer ${clean}")
+    ]
+    let resp = cdj_tls.http_request_with_timeout("GET", TWITCH_USERS_ENDPOINT, hdrs.view_of(), "", 15000)?
+    if (resp.status != 200) {
+        return .Err("users endpoint status ${resp.status}: ${resp.body}")
+    }
+    parse_helix_user_json(resp.body)
+}

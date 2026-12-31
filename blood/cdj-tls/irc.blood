@@ -1,0 +1,93 @@
+namespace cdj_tls
+
+// Line-oriented pure-Blood IRC buffer and TLS IRC helper for irc.chat.twitch.tv:6697.
+
+pub struct IrcLineBuffer {
+    priv buf: str
+}
+
+pub fn IrcLineBuffer.new() -> IrcLineBuffer {
+    IrcLineBuffer { buf: "" }
+}
+
+pub fn IrcLineBuffer.push_str(mut ib: IrcLineBuffer, chunk: str) {
+    if (!chunk.is_empty()) {
+        ib.buf.push(chunk)
+    }
+}
+
+pub fn IrcLineBuffer.next_line(mut ib: IrcLineBuffer) -> Option<str> {
+    let lf = ib.buf.find("\n") catch { NotFound => return .None }
+    let line = ib.buf[0..lf].clone()
+    let rest = if (lf + 1u64 < ib.buf.len()) {
+        ib.buf[(lf + 1u64)..ib.buf.len()].clone()
+    } else {
+        ""
+    }
+    ib.buf = rest
+    if (line.ends_with("\r")) {
+        return .Some(line[0..(line.len() - 1u64)].clone())
+    }
+    .Some(line)
+}
+
+pub fn IrcLineBuffer.pending(ib: IrcLineBuffer) -> str {
+    ib.buf.clone()
+}
+
+pub fn IrcLineBuffer.clear(mut ib: IrcLineBuffer) {
+    ib.buf = ""
+}
+
+pub fn format_irc_line(line: str) -> str {
+    let clean = line.replace("\r", "").replace("\n", "")
+    "${clean}\r\n"
+}
+
+@derive(Eq, Show)
+pub enum IrcRead {
+    Line(str)
+    Timeout
+    Closed(str)
+}
+
+pub struct TlsLineClient {
+    priv stream: TlsStream
+    priv lines: IrcLineBuffer
+}
+
+pub fn TlsLineClient.connect(host: str, port: u16, timeout_ms: i32) -> Result<TlsLineClient, str> needs { TlsSys } {
+    let stream = TlsStream.connect(host, port, timeout_ms)?
+    .Ok(TlsLineClient {
+        stream: stream
+        lines: IrcLineBuffer.new()
+    })
+}
+
+pub fn TlsLineClient.send_line(c: TlsLineClient, line: str) -> bool needs { TlsSys } {
+    c.stream.write_str(format_irc_line(line))
+}
+
+pub fn TlsLineClient.read_line(mut c: TlsLineClient, timeout_ms: i32) -> IrcRead needs { TlsSys } {
+    if (c.lines.next_line() is .Some(ln)) {
+        return .Line(ln)
+    }
+    for _ in 0..32 {
+        match (c.stream.read_some(timeout_ms)) {
+            .Data(chunk) => {
+                c.lines.push_str(chunk)
+                if (c.lines.next_line() is .Some(ln)) {
+                    return .Line(ln)
+                }
+            }
+            .Timeout => return .Timeout
+            .Closed(reason) => return .Closed(reason)
+        }
+    }
+    .Timeout
+}
+
+pub fn TlsLineClient.close(mut c: TlsLineClient) needs { TlsSys } {
+    c.lines.clear()
+    c.stream.close()
+}

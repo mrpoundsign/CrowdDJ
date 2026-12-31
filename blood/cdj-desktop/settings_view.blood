@@ -1,0 +1,221 @@
+namespace cdj_desktop
+
+// Scrollable Settings tab matching docs/screenshots/settings.png and full Go settings.
+
+fn draw_tag_chip_list(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    items: [str],
+    on_remove: (move str) -> DesktopMsg,
+) {
+    if (items.is_empty()) {
+        v.text("${key}_empty", "(none)", cdj_kit.st_muted(mut v))
+        return
+    }
+    let chip_st = v.style(ui.Style {
+        bg: .Some(cdj_kit.btn_bg())
+        border_w: 1.0
+        border: .Some(cdj_kit.border())
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 3.0)
+    })
+    let txt_st = cdj_kit.st_label(mut v)
+    v.col(key, ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        for i in 0..items.len() {
+            let val = items[i].clone()
+            v.row("chip_${i}", ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(chip_st)) { mut v =>
+                v.text("lb", val.clone(), txt_st)
+                cdj_kit.btn(mut v, "rm", "", .Ghost, .Some(.Close), false, on_remove(val))
+            }
+        }
+    }
+}
+
+pub fn draw_settings_view(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = cdj_kit.st_muted(mut v)
+    let green_st = cdj_kit.st_green(mut v)
+    let lbl_w: f32 = 195.0
+
+    v.scroll("settings_sc", ui.Box.col(16.0).with_w(.Fill).with_h(.Fill).with_pad_all(18.0)) { mut v =>
+        // 1. Requests
+        cdj_kit.section_header(mut v, "sec_req", "Requests", "How viewers can request, and whether you check each request first", { mut _v => () })
+        v.col("req_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.checkbox(mut v, "chk_accept", "Accepting requests", s.cfg.accepting_requests, .ToggleAcceptingRequests)
+            let mode_opts: Vec<str> = [
+                "Free (In chat with !sr)"
+                "With a tip / Channel Points"
+                "Both"
+            ]
+            cdj_kit.radio_group(mut v, "rg_mode", mode_opts.view_of(), request_mode_index(s.cfg.request_mode), false) { idx =>
+                .SetRequestMode(idx)
+            }
+            cdj_kit.checkbox(mut v, "chk_appr", "Approve requests first (Requests wait for you or a mod before joining queue)", s.cfg.approve_requests_first, .ToggleApproveFirst)
+        }
+        cdj_kit.divider(mut v, "d1")
+
+        // 2. Queue and limits
+        cdj_kit.section_header(mut v, "sec_limits", "Queue and limits", "How long the queue can get, how long a request can run, and how many each viewer gets", { mut _v => () })
+        v.col("limits_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.form_row(mut v, "r_qlim", "Queue limit (songs):", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_qlim", "20", s.queue_limit_input, .Fill) { move t => .SetQueueLimit(t) }
+            }
+            cdj_kit.form_row(mut v, "r_dmin", "Max duration (Minutes):", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_dmin", "7", s.max_dur_min_input, .Fill) { move t => .SetMaxDurMin(t) }
+            }
+            cdj_kit.form_row(mut v, "r_dsec", "Max duration (Seconds):", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_dsec", "0", s.max_dur_sec_input, .Fill) { move t => .SetMaxDurSec(t) }
+            }
+            cdj_kit.form_row(mut v, "r_mfree", "Max free requests per user:", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_mfree", "2", s.max_free_req_input, .Fill) { move t => .SetMaxFreeReq(t) }
+            }
+            cdj_kit.form_row(mut v, "r_mpaid", "Max paid requests per user:", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_mpaid", "10", s.max_paid_req_input, .Fill) { move t => .SetMaxPaidReq(t) }
+            }
+        }
+        cdj_kit.divider(mut v, "d2")
+
+        // 3. Backup playlist
+        cdj_kit.section_header(mut v, "sec_bak", "Backup playlist", "Plays when the queue is empty, so the stream is never silent", { mut _v => () })
+        v.col("bak_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("bak_note", "Import songs once from a YouTube or YouTube Music playlist into your local backlog database. Playlist URLs are not saved or re-synced on startup.", muted_st)
+            v.row("bak_imp_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.text_input_submit(
+                    mut v,
+                    "in_imp",
+                    "https://music.youtube.com/playlist?list=...",
+                    s.import_url_input,
+                    .Fill,
+                    { move t => .SetImportUrl(t) },
+                    .ImportBackupPlaylist,
+                    .None,
+                )
+                cdj_kit.btn(mut v, "btn_imp", "Import", .Primary, .Some(.Plus), false, .ImportBackupPlaylist)
+            }
+            if (!s.backup_status_text.is_empty()) {
+                v.text("bak_st", s.backup_status_text, green_st)
+            }
+            cdj_kit.checkbox(mut v, "chk_shuf", "Shuffle backup playlist", s.cfg.shuffle_backup, .ToggleShuffleBackup)
+            cdj_kit.checkbox(mut v, "chk_cut", "Requests cut in (interrupt currently playing backup song)", s.cfg.requests_cut_in, .ToggleRequestsCutIn)
+            v.row("bak_clr_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.btn(mut v, "btn_clr_bak", "Clear Backup Playlist", .Danger, .Some(.Trash), false, .OpenClearBackupModal)
+                v.space()
+            }
+        }
+        cdj_kit.divider(mut v, "d3")
+
+        // 4. Chat & Loyalty
+        cdj_kit.section_header(mut v, "sec_chat", "Chat & Loyalty", "Permissions, loyalty point pricing, and democratic skip voting", { mut _v => () })
+        v.col("chat_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.form_row(mut v, "r_loy", "Loyalty cost:", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_loy", "5", s.loyalty_cost_input, .Fill) { move t => .SetLoyaltyCost(t) }
+            }
+            cdj_kit.form_row(mut v, "r_subd", "Subscriber discount (%):", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_subd", "100", s.sub_discount_input, .Fill) { move t => .SetSubDiscount(t) }
+            }
+            let lvl_opts = user_level_options()
+            cdj_kit.form_row(mut v, "r_minlvl", "Minimum user level:", lbl_w) { mut v =>
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_minlvl",
+                    lvl_opts.view_of(),
+                    option_index(lvl_opts.view_of(), s.cfg.minimum_user_level),
+                    s.open_dd == .MinLevel,
+                    220.0,
+                    .ToggleDropdown(.MinLevel),
+                ) { idx => .PickMinUserLevel(idx) }
+            }
+            cdj_kit.form_row(mut v, "r_exlvl", "Exempt user level:", lbl_w) { mut v =>
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_exlvl",
+                    lvl_opts.view_of(),
+                    option_index(lvl_opts.view_of(), s.cfg.exempt_user_level),
+                    s.open_dd == .ExemptLevel,
+                    220.0,
+                    .ToggleDropdown(.ExemptLevel),
+                ) { idx => .PickExemptUserLevel(idx) }
+            }
+            cdj_kit.checkbox(mut v, "chk_vs", "Enable skip voting (!voteskip)", s.cfg.enable_skip_voting, .ToggleSkipVoting)
+            cdj_kit.form_row(mut v, "r_vreq", "Votes required to skip:", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_vreq", "5", s.votes_req_input, .Fill) { move t => .SetVotesRequired(t) }
+            }
+        }
+        cdj_kit.divider(mut v, "d4")
+
+        // 5. Player & Filters
+        cdj_kit.section_header(mut v, "sec_filt", "Player & Filters", "Playback automation, content moderation, and blocklists", { mut _v => () })
+        v.col("filt_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.checkbox(mut v, "chk_auto", "Autoplay next track", s.cfg.autoplay, .ToggleAutoplay)
+            cdj_kit.form_row(mut v, "r_delay", "Delay between videos (sec):", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_delay", "0", s.delay_sec_input, .Fill) { move t => .SetDelayBetween(t) }
+            }
+            cdj_kit.form_row(mut v, "r_sdev", "Sound Output Device:", lbl_w) { mut v =>
+                let dev_idx = option_index(s.audio_devices.view_of(), s.cfg.audio_device_name)
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_sdev",
+                    s.audio_devices.view_of(),
+                    dev_idx,
+                    s.open_dd == .SettingsAudioDevice,
+                    340.0,
+                    .ToggleDropdown(.SettingsAudioDevice),
+                ) { idx => .PickAudioDevice(idx) }
+                cdj_kit.btn(mut v, "btn_sdev_ref", "", .IconBtn, .Some(.Refresh), false, .RefreshAudioDevices)
+                cdj_kit.btn(mut v, "btn_sdev_test", "Test", .Secondary, .Some(.Play), false, .TestAudioOutput)
+            }
+            cdj_kit.checkbox(mut v, "chk_music", "Limit to Music category", s.cfg.limit_to_music, .ToggleLimitToMusic)
+            let af_opts = auto_filter_options()
+            cdj_kit.form_row(mut v, "r_af", "Auto Filter level:", lbl_w) { mut v =>
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_af",
+                    af_opts.view_of(),
+                    option_index(af_opts.view_of(), s.cfg.auto_filter),
+                    s.open_dd == .AutoFilter,
+                    220.0,
+                    .ToggleDropdown(.AutoFilter),
+                ) { idx => .PickAutoFilter(idx) }
+            }
+            cdj_kit.form_row(mut v, "r_loc", "Stream location (ISO):", lbl_w) { mut v =>
+                cdj_kit.text_input(mut v, "in_loc", "US", s.stream_loc_input, .Fill) { move t => .SetStreamLocation(t) }
+            }
+
+            // Banned tags editor
+            v.row("tag_add_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.text_input_submit(
+                    mut v, "in_tag", "Add banned tag (e.g. troll)", s.new_banned_tag_input, .Fill,
+                    { move t => .SetNewBannedTag(t) }, .AddBannedTag, .None,
+                )
+                cdj_kit.btn(mut v, "btn_tag", "Add Tag", .Secondary, .Some(.Plus), false, .AddBannedTag)
+            }
+            draw_tag_chip_list(mut v, "banned_tags", s.cfg.banned_tags.view_of()) { move val => .RemoveBannedTag(val) }
+
+            // Banned users editor
+            v.row("usr_add_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.text_input_submit(
+                    mut v, "in_usr", "Add banned username", s.new_banned_user_input, .Fill,
+                    { move t => .SetNewBannedUser(t) }, .AddBannedUser, .None,
+                )
+                cdj_kit.btn(mut v, "btn_usr", "Ban User", .Secondary, .Some(.Ban), false, .AddBannedUser)
+            }
+            draw_tag_chip_list(mut v, "banned_users", s.cfg.banned_users.view_of()) { move val => .RemoveBannedUser(val) }
+
+            // Video blacklist editor
+            v.row("blk_add_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.text_input_submit(
+                    mut v, "in_blk", "Add blacklisted YouTube URL or video ID", s.new_blacklist_input, .Fill,
+                    { move t => .SetNewBlacklist(t) }, .AddBlacklist, .None,
+                )
+                cdj_kit.btn(mut v, "btn_blk", "Blacklist", .Secondary, .Some(.Close), false, .AddBlacklist)
+            }
+            draw_tag_chip_list(mut v, "video_blacklist", s.cfg.video_blacklist.view_of()) { move val => .RemoveBlacklist(val) }
+        }
+        cdj_kit.divider(mut v, "d5")
+
+        // 6. Updates
+        cdj_kit.section_header(mut v, "sec_upd", "Updates", "CrowdDJ v${cdj_config.version()}", { mut _v => () })
+        v.col("upd_body", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.checkbox(mut v, "chk_upd", "Check for updates on startup", s.cfg.update.check_on_startup, .ToggleCheckUpdates)
+        }
+    }
+}

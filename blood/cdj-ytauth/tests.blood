@@ -1,0 +1,173 @@
+namespace cdj_ytauth
+
+test "cdj_ytauth version and constants" {
+    assert version() == "0.5.0"
+    assert SECRET_KEY_COOKIES == "youtube_music_cookies"
+    assert DEFAULT_STALE_AFTER_MS == 21600000
+    assert DEFAULT_REFRESH_INTERVAL_MS == 43200000
+}
+
+test "has_authenticated_cookies requires SAPISID and SID family" {
+    let empty: Vec<StoredCookie> = []
+    assert !has_authenticated_cookies(empty.view_of())
+
+    let only_sapisid: Vec<StoredCookie> = [
+        StoredCookie { name: "SAPISID", value: "abc", domain: ".youtube.com" },
+    ]
+    assert !has_authenticated_cookies(only_sapisid.view_of())
+
+    let valid_1p: Vec<StoredCookie> = [
+        StoredCookie { name: "__Secure-1PAPISID", value: "s1", domain: ".youtube.com" },
+        StoredCookie { name: "__Secure-1PSID", value: "d1", domain: ".youtube.com" },
+    ]
+    assert has_authenticated_cookies(valid_1p.view_of())
+
+    let blank_val: Vec<StoredCookie> = [
+        StoredCookie { name: "SAPISID", value: "", domain: ".youtube.com" },
+        StoredCookie { name: "SID", value: "d1", domain: ".youtube.com" },
+    ]
+    assert !has_authenticated_cookies(blank_val.view_of())
+}
+
+test "format_cookie_header_for_host prefers exact host over parent domain" {
+    let cookies: Vec<StoredCookie> = [
+        StoredCookie { name: "PREF", value: "parent", domain: ".youtube.com" },
+        StoredCookie { name: "PREF", value: "music_exact", domain: "music.youtube.com" },
+        StoredCookie { name: "SID", value: "sid123", domain: ".youtube.com" },
+        StoredCookie { name: "OTHER", value: "skip", domain: "example.com" },
+        StoredCookie { name: "EMPTYDOM", value: "keep", domain: "" },
+    ]
+    let hdr = format_cookie_header_for_host(cookies.view_of(), "music.youtube.com")
+    assert hdr == "PREF=music_exact; SID=sid123; EMPTYDOM=keep"
+
+    let hdr_www = format_cookie_header_for_host(cookies.view_of(), "www.youtube.com")
+    assert hdr_www == "PREF=parent; SID=sid123; EMPTYDOM=keep"
+}
+
+test "sapisidhash_header and auth_headers match SHA-1 spec" {
+    // Known SHA-1("1700000000 mysapisid https://music.youtube.com") verified via Python hashlib
+    let h = sapisidhash_header("mysapisid", "https://music.youtube.com", 1700000000)
+    assert h == "SAPISIDHASH 1700000000_166d5b6e6eba28932081f8174f3ca1f732647020"
+
+    // Empty when no SAPISID present
+    let no_sap: Vec<StoredCookie> = [StoredCookie { name: "SID", value: "abc" }]
+    assert auth_headers(no_sap.view_of(), "https://music.youtube.com", 1700000000).len() == 0u64
+
+    let full: Vec<StoredCookie> = [
+        StoredCookie { name: "SAPISID", value: "sap0" },
+        StoredCookie { name: "__Secure-1PAPISID", value: "sap1" },
+        StoredCookie { name: "__Secure-3PAPISID", value: "sap3" },
+    ]
+    let hdrs = auth_headers(full.view_of(), "https://music.youtube.com", 1700000000)
+    assert hdrs.len() == 4u64
+    let (ak, av) = hdrs[0]
+    assert ak == "Authorization"
+    assert av.contains("SAPISIDHASH 1700000000_")
+    assert av.contains("SAPISID1PHASH 1700000000_")
+    assert av.contains("SAPISID3PHASH 1700000000_")
+    let (ok, ov) = hdrs[2]
+    assert ok == "Origin"
+    assert ov == "https://music.youtube.com"
+}
+
+test "cookie bundle persistence round-trip with isolated MemoryStore" {
+    let mem = cdj_secrets.MemoryStore.new()
+    assert load_cookie_bundle_mem(mem) is .None
+    let st0 = session_status_from_bundle(load_cookie_bundle_mem(mem), false, "Linux")
+    assert !st0.signed_in
+    assert !st0.supported
+
+    let bundle = CookieBundle {
+        cookies: [
+            StoredCookie { name: "SAPISID", value: "s_val", domain: ".youtube.com", secure: true },
+            StoredCookie { name: "SID", value: "d_val", domain: ".youtube.com", http_only: true },
+        ],
+        refreshed_at_ms: 1700000000000,
+    }
+    assert save_cookie_bundle_mem(mut mem, bundle)
+    let .Some(loaded) = load_cookie_bundle_mem(mem) else {
+        assert false
+        return
+    }
+    assert loaded.refreshed_at_ms == 1700000000000
+    assert loaded.cookies.len() == 2u64
+    let st1 = session_status_from_bundle(.Some(loaded), true, "WebView2")
+    assert st1.signed_in
+    assert st1.last_refreshed_ms == 1700000000000
+
+    assert clear_cookie_bundle_mem(mut mem)
+    assert load_cookie_bundle_mem(mem) is .None
+}
+
+test "clean_googlevideo_audio_url strips MSE params and rejects SABR/non-audio" {
+    let good = "https://rr1---sn.googlevideo.com/videoplayback?expire=99&mime=audio%2Fwebm&range=0-100&rn=1&rbuf=50&ump=1&srfvp=1&alr=yes&sig=KEEP"
+    let .Some(cleaned) = clean_googlevideo_audio_url(good) else {
+        assert false
+        return
+    }
+    assert cleaned == "https://rr1---sn.googlevideo.com/videoplayback?expire=99&mime=audio%2Fwebm&sig=KEEP"
+
+    assert clean_googlevideo_audio_url("https://rr1.googlevideo.com/videoplayback?mime=video%2Fmp4") is .None
+    assert clean_googlevideo_audio_url("https://rr1.googlevideo.com/videoplayback?mime=audio%2Fwebm&sabr=1") is .None
+    assert clean_googlevideo_audio_url("https://example.com/videoplayback?mime=audio%2Fwebm") is .None
+}
+
+test "parse_sabr_capture_message validates host, video ID, base64, and formats" {
+    let payload = r#"{"video_id":"dQw4w9WgXcQ","server_url":"https://rr2.googlevideo.com/videoplayback?expire=1&sabr=1&rn=5","initial_abr_request_b64":"AQID","ustreamer_config_b64":"BAU=","user_agent":"TestUA","audio_formats":[{"itag":774,"last_modified":"12345","mime_type":"audio/webm; codecs=\"opus\"","bitrate":256000},{"itag":18,"mime_type":"video/mp4","bitrate":500000}]}"#
+    let .Some(sess) = parse_sabr_capture_message(payload, "dQw4w9WgXcQ") else {
+        assert false
+        return
+    }
+    assert sess.video_id == "dQw4w9WgXcQ"
+    assert sess.server_url == "https://rr2.googlevideo.com/videoplayback?expire=1&sabr=1"
+    assert sess.initial_abr_request == [1u8, 2u8, 3u8]
+    assert sess.ustreamer_config == [4u8, 5u8]
+    assert sess.audio_formats.len() == 1u64
+    assert sess.audio_formats[0].itag == 774
+    assert sess.audio_formats[0].last_modified == 12345u64
+    assert parse_sabr_capture_message(payload, "otherVideo1") is .None
+}
+
+test "parse_audio_stream_result_json supports direct URL and nested SABR" {
+    let direct = r#"{"direct_url":"https://rr3.googlevideo.com/videoplayback?mime=audio%2Fmp4&itag=140&range=0-99&sig=OK","user_agent":"WV2UA"}"#
+    let .Some(dr) = parse_audio_stream_result_json(direct, "abc12345678") else {
+        assert false
+        return
+    }
+    assert dr.direct_url == "https://rr3.googlevideo.com/videoplayback?mime=audio%2Fmp4&itag=140&sig=OK"
+    assert dr.user_agent == "WV2UA"
+    assert dr.sabr is .None
+
+    let sabr_wrap = r#"{"sabr":{"video_id":"dQw4w9WgXcQ","server_url":"https://rr2.googlevideo.com/videoplayback?expire=1&sabr=1&rn=2","initial_abr_request_b64":"AQID","user_agent":"SABRUA","audio_formats":[{"itag":140,"mime_type":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000}]}}"#
+    let .Some(sr) = parse_audio_stream_result_json(sabr_wrap, "dQw4w9WgXcQ") else {
+        assert false
+        return
+    }
+    assert sr.direct_url.is_empty()
+    assert sr.user_agent == "SABRUA"
+    assert sr.sabr is .Some(_)
+}
+
+test "decode_cookie_bundle parses Go secrets.json RFC3339 format and cancel_webview is safe" {
+    let go_json = r#"{"cookies":[{"name":"SAPISID","value":"sap-go","domain":".youtube.com","path":"/","expires":"2027-06-15T12:00:00Z","secure":true,"http_only":false},{"name":"__Secure-3PSID","value":"sid-go","domain":".youtube.com","path":"/","expires":"0001-01-01T00:00:00Z","secure":true,"http_only":true}],"refreshed_at":"2026-12-27T18:30:45.123456Z"}"#
+    let .Some(b) = decode_cookie_bundle(go_json) else {
+        assert false
+        return
+    }
+    assert b.cookies.len() == 2u64
+    assert has_authenticated_cookies(b.cookies.view_of())
+    assert b.cookies[0].name == "SAPISID"
+    assert b.cookies[0].value == "sap-go"
+    assert b.cookies[0].secure
+    assert b.cookies[0].expires_ms > 1800000000000
+    assert b.cookies[1].http_only
+    assert b.cookies[1].expires_ms == 0
+    assert b.refreshed_at_ms > 1798000000000
+
+    assert decode_cookie_bundle("{not json") is .None
+    assert decode_cookie_bundle("   ") is .None
+
+    provide { WebViewSys } {
+        cancel_webview()
+    }
+}

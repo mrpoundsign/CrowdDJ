@@ -1,0 +1,763 @@
+namespace cdj_audio
+
+// Pure-Blood ISO BMFF / MP4 / M4A box parser extracting AAC-LC metadata (esds AudioSpecificConfig),
+// sample tables (stsz, stco, co64, stsc), fragmented moof/traf/trun, and raw AAC access units.
+// Direct port of internal/audio/mp4_aac.go extended with full stco/co64/stsc offset resolution.
+
+@derive(Eq, Show)
+pub struct Mp4Error {
+    pub message: str
+}
+
+pub struct StscEntry {
+    pub first_chunk: u32 // 1-based
+    pub samples_per_chunk: u32
+    pub sample_desc_idx: u32
+}
+
+pub struct Mp4TrackMeta {
+    pub sample_rate: i32
+    pub channels: i32
+    pub audio_specific_cfg: Vec<u8>
+    pub default_sample_size: u32
+    pub sample_sizes: Vec<u32>
+    pub chunk_offsets: Vec<u64>
+    pub stsc: Vec<StscEntry>
+}
+
+pub struct Mp4AacStream {
+    pub meta: Mp4TrackMeta
+    pub access_units: Vec<Vec<u8>>
+}
+
+fn mp4_u16_be(buf: [u8], off: u64) -> u16 {
+    if (off + 2 > buf.len()) { return 0u16 }
+    (buf[off].to_u16() << 8) | buf[off + 1].to_u16()
+}
+
+fn mp4_u32_be(buf: [u8], off: u64) -> u32 {
+    if (off + 4 > buf.len()) { return 0u32 }
+    (buf[off].to_u32() << 24) |
+        (buf[off + 1].to_u32() << 16) |
+        (buf[off + 2].to_u32() << 8) |
+        buf[off + 3].to_u32()
+}
+
+fn mp4_u64_be(buf: [u8], off: u64) -> u64 {
+    if (off + 8 > buf.len()) { return 0u64 }
+    (mp4_u32_be(buf, off).to_u64() << 32) | mp4_u32_be(buf, off + 4).to_u64()
+}
+
+fn mp4_box_type(buf: [u8], off: u64) -> str {
+    if (off + 4 > buf.len()) { return "" }
+    let b = std.bytes.Bytes.with_capacity(4)
+    for i in 0..4u64 {
+        let ch = buf[off + i]
+        if (ch < 0x20u8 || ch > 0x7Eu8) { return "" }
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+fn mp4_copy(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src { out.push(b) }
+    out
+}
+
+// Builds a 2-byte ISO 14496-3 AudioSpecificConfig for AAC-LC when esds omits it.
+pub fn synthesize_aac_lc_config(sample_rate: i32, channels: i32) -> Vec<u8> {
+    let sr_idx: i32 = match (sample_rate) {
+        96000 => 0
+        88200 => 1
+        64000 => 2
+        48000 => 3
+        44100 => 4
+        32000 => 5
+        24000 => 6
+        22050 => 7
+        16000 => 8
+        _ => 4
+    }
+    let ch = if (channels <= 0 || channels > 7) { 2 } else { channels }
+    let b0 = ((2 << 3) | ((sr_idx >> 1) & 0x07)).to_u8()
+    let b1 = (((sr_idx & 0x01) << 7) | ((ch & 0x0F) << 3)).to_u8()
+    [b0, b1]
+}
+
+fn read_esds_length(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let off = start
+    let length: u64 = 0
+    for _ in 0..4 {
+        if (off >= data.len()) { return .None }
+        let v = data[off]
+        off += 1
+        length = (length << 7) | (v & 0x7Fu8).to_u64()
+        if ((v & 0x80u8) == 0u8) {
+            return .Some((length, off))
+        }
+    }
+    .None
+}
+
+// Walks ISO 14496-1 descriptors (0x03 -> 0x04 -> 0x05) inside an esds payload
+// (starting after the 4-byte FullBox version/flags) to extract AudioSpecificConfig.
+pub fn parse_esds_audio_specific_config(data: [u8]) -> Option<Vec<u8>> {
+    let off: u64 = 0
+    while (off + 2 < data.len()) {
+        let tag = data[off]
+        off += 1
+        let .Some((desc_len, next_off)) = read_esds_length(data, off) else { break }
+        if (desc_len == 0 || next_off + desc_len > data.len()) { break }
+        if (tag == 0x03u8) {
+            // ES_Descriptor: ES_ID(2) + flags(1) + optional fields
+            let p = next_off + 2
+            if (p >= next_off + desc_len) { return .None }
+            let flags = data[p]
+            p += 1
+            if ((flags & 0x80u8) != 0u8) { p += 2 }
+            if ((flags & 0x40u8) != 0u8 && p < next_off + desc_len) {
+                let url_len = data[p].to_u64()
+                p += 1 + url_len
+            }
+            if ((flags & 0x20u8) != 0u8) { p += 2 }
+            off = p
+        } else if (tag == 0x04u8) {
+            // DecoderConfigDescriptor: 13 fixed bytes before DecoderSpecificInfo
+            off = next_off + 13
+        } else if (tag == 0x05u8) {
+            return .Some(mp4_copy(data[next_off..next_off + desc_len]))
+        } else {
+            off = next_off + desc_len
+        }
+    }
+    .None
+}
+
+fn mp4_iter_sub_boxes(data: [u8], start: u64, end: u64, mut meta: Mp4TrackMeta) {
+    let off = start
+    while (off + 8 <= end && off + 8 <= data.len()) {
+        let size32 = mp4_u32_be(data, off).to_u64()
+        let btype = mp4_box_type(data, off + 4)
+        let hdr_len: u64 = 8
+        let box_size = size32
+        if (size32 == 1 && off + 16 <= end) {
+            box_size = mp4_u64_be(data, off + 8)
+            hdr_len = 16
+        } else if (size32 == 0) {
+            box_size = end - off
+        }
+        if (box_size < hdr_len || box_size > end - off) {
+            break
+        }
+        let p_start = off + hdr_len
+        let p_end = off + box_size
+
+        if (btype == "trak" || btype == "mdia" || btype == "minf" || btype == "stbl" || btype == "mvex") {
+            mp4_iter_sub_boxes(data, p_start, p_end, mut meta)
+        } else if (btype == "trex") {
+            if (p_end - p_start >= 20) {
+                meta.default_sample_size = mp4_u32_be(data, p_start + 16)
+            }
+        } else if (btype == "stsd") {
+            if (p_end - p_start > 8) {
+                mp4_parse_stsd(data, p_start + 8, p_end, mut meta)
+            }
+        } else if (btype == "stsz") {
+            if (p_end - p_start >= 12) {
+                let uniform = mp4_u32_be(data, p_start + 4)
+                let count = mp4_u32_be(data, p_start + 8).to_u64()
+                meta.sample_sizes.clear()
+                if (uniform > 0 && count > 0) {
+                    for _ in 0..count {
+                        meta.sample_sizes.push(uniform)
+                    }
+                } else if (count > 0 && p_end - p_start >= 12 + count * 4) {
+                    for i in 0..count {
+                        meta.sample_sizes.push(mp4_u32_be(data, p_start + 12 + i * 4))
+                    }
+                }
+            }
+        } else if (btype == "stco") {
+            if (p_end - p_start >= 8) {
+                let count = mp4_u32_be(data, p_start + 4).to_u64()
+                if (p_end - p_start >= 8 + count * 4) {
+                    meta.chunk_offsets.clear()
+                    for i in 0..count {
+                        meta.chunk_offsets.push(mp4_u32_be(data, p_start + 8 + i * 4).to_u64())
+                    }
+                }
+            }
+        } else if (btype == "co64") {
+            if (p_end - p_start >= 8) {
+                let count = mp4_u32_be(data, p_start + 4).to_u64()
+                if (p_end - p_start >= 8 + count * 8) {
+                    meta.chunk_offsets.clear()
+                    for i in 0..count {
+                        meta.chunk_offsets.push(mp4_u64_be(data, p_start + 8 + i * 8))
+                    }
+                }
+            }
+        } else if (btype == "stsc") {
+            if (p_end - p_start >= 8) {
+                let count = mp4_u32_be(data, p_start + 4).to_u64()
+                if (p_end - p_start >= 8 + count * 12) {
+                    meta.stsc.clear()
+                    for i in 0..count {
+                        let base = p_start + 8 + i * 12
+                        meta.stsc.push(StscEntry {
+                            first_chunk: mp4_u32_be(data, base)
+                            samples_per_chunk: mp4_u32_be(data, base + 4)
+                            sample_desc_idx: mp4_u32_be(data, base + 8)
+                        })
+                    }
+                }
+            }
+        }
+
+        off += box_size
+    }
+}
+
+fn mp4_parse_stsd(data: [u8], start: u64, end: u64, mut meta: Mp4TrackMeta) {
+    let off = start
+    while (off + 8 <= end) {
+        let size = mp4_u32_be(data, off).to_u64()
+        let entry_type = mp4_box_type(data, off + 4)
+        if (size < 8 || size > end - off) { break }
+        let p_start = off + 8
+        let p_end = off + size
+        if (entry_type == "mp4a" && p_end - p_start >= 28) {
+            let ch = mp4_u16_be(data, p_start + 16).to_i32()
+            let sr = (mp4_u32_be(data, p_start + 24) >> 16).to_i32()
+            if (ch > 0) { meta.channels = ch }
+            if (sr > 0) { meta.sample_rate = sr }
+            let sub = p_start + 28
+            while (sub + 8 <= p_end) {
+                let ssz = mp4_u32_be(data, sub).to_u64()
+                let stype = mp4_box_type(data, sub + 4)
+                if (ssz < 8 || ssz > p_end - sub) { break }
+                if (stype == "esds" && ssz > 12) {
+                    if (parse_esds_audio_specific_config(data[sub + 12..sub + ssz]) is .Some(asc)) {
+                        meta.audio_specific_cfg = asc
+                    }
+                }
+                sub += ssz
+            }
+        }
+        off += size
+    }
+}
+
+pub fn parse_moof_sample_sizes(data: [u8], start: u64, end: u64, default_sample_size: u32, mut out_sizes: Vec<u32>) {
+    let traf_default = default_sample_size
+    let off = start
+    while (off + 8 <= end && off + 8 <= data.len()) {
+        let size = mp4_u32_be(data, off).to_u64()
+        let btype = mp4_box_type(data, off + 4)
+        if (size < 8 || size > end - off) { break }
+        let p_start = off + 8
+        let p_end = off + size
+
+        if (btype == "traf") {
+            parse_moof_sample_sizes(data, p_start, p_end, traf_default, mut out_sizes)
+        } else if (btype == "tfhd") {
+            if (p_end - p_start >= 8) {
+                let flags = (data[p_start + 1].to_u32() << 16) |
+                    (data[p_start + 2].to_u32() << 8) |
+                    data[p_start + 3].to_u32()
+                let cur = p_start + 8
+                if ((flags & 0x000001u32) != 0u32) { cur += 8 }
+                if ((flags & 0x000002u32) != 0u32) { cur += 4 }
+                if ((flags & 0x000008u32) != 0u32) { cur += 4 }
+                if ((flags & 0x000010u32) != 0u32 && cur + 4 <= p_end) {
+                    traf_default = mp4_u32_be(data, cur)
+                }
+            }
+        } else if (btype == "trun") {
+            if (p_end - p_start >= 8) {
+                let flags = (data[p_start + 1].to_u32() << 16) |
+                    (data[p_start + 2].to_u32() << 8) |
+                    data[p_start + 3].to_u32()
+                let count = mp4_u32_be(data, p_start + 4).to_u64()
+                let cur = p_start + 8
+                if ((flags & 0x000001u32) != 0u32) { cur += 4 }
+                if ((flags & 0x000004u32) != 0u32) { cur += 4 }
+                let has_dur = (flags & 0x000100u32) != 0u32
+                let has_sz = (flags & 0x000200u32) != 0u32
+                let has_fl = (flags & 0x000400u32) != 0u32
+                let has_cto = (flags & 0x000800u32) != 0u32
+                for _ in 0..count {
+                    if (cur > p_end) { break }
+                    if (has_dur) { cur += 4 }
+                    let sz = traf_default
+                    if (has_sz && cur + 4 <= p_end) {
+                        sz = mp4_u32_be(data, cur)
+                        cur += 4
+                    }
+                    if (has_fl) { cur += 4 }
+                    if (has_cto) { cur += 4 }
+                    if (sz > 0) {
+                        out_sizes.push(sz)
+                    }
+                }
+            }
+        }
+        off += size
+    }
+}
+
+fn samples_per_chunk_for(stsc: [StscEntry], chunk_idx_1based: u32) -> u32 {
+    if (stsc.len() == 0) { return 0u32 }
+    let spc = stsc[0].samples_per_chunk
+    for i in 0..stsc.len() {
+        if (stsc[i].first_chunk <= chunk_idx_1based) {
+            spc = stsc[i].samples_per_chunk
+        } else {
+            break
+        }
+    }
+    spc
+}
+
+// Parses a complete MP4/M4A buffer (fragmented or non-fragmented) and extracts raw AAC access units.
+pub fn demux_mp4_aac(data: [u8]) -> Mp4AacStream fails { Mp4Error } {
+    if (data.len() < 8) {
+        fail Mp4Error { message: "mp4 buffer too short" }
+    }
+    let meta = Mp4TrackMeta {
+        sample_rate: 0
+        channels: 0
+        audio_specific_cfg: []
+        default_sample_size: 0u32
+        sample_sizes: []
+        chunk_offsets: []
+        stsc: []
+    }
+    let access_units: Vec<Vec<u8>> = []
+    let frag_sizes: Vec<u32> = []
+    let mdat_ranges: Vec<(u64, u64)> = []
+
+    let off: u64 = 0
+    while (off + 8 <= data.len()) {
+        let size32 = mp4_u32_be(data, off).to_u64()
+        let btype = mp4_box_type(data, off + 4)
+        let hdr_len: u64 = 8
+        let box_size = size32
+        if (size32 == 1 && off + 16 <= data.len()) {
+            box_size = mp4_u64_be(data, off + 8)
+            hdr_len = 16
+        } else if (size32 == 0) {
+            box_size = data.len() - off
+        }
+        if (box_size < hdr_len || box_size > data.len() - off) {
+            break
+        }
+        let p_start = off + hdr_len
+        let p_end = off + box_size
+
+        if (btype == "moov") {
+            mp4_iter_sub_boxes(data, p_start, p_end, mut meta)
+        } else if (btype == "moof") {
+            frag_sizes.clear()
+            parse_moof_sample_sizes(data, p_start, p_end, meta.default_sample_size, mut frag_sizes)
+        } else if (btype == "mdat") {
+            if (frag_sizes.len() > 0) {
+                let cur = p_start
+                for sz_u in frag_sizes.view_of() {
+                    let sz = sz_u.to_u64()
+                    if (cur + sz > p_end) { break }
+                    access_units.push(mp4_copy(data[cur..cur + sz]))
+                    cur += sz
+                }
+                frag_sizes.clear()
+            } else {
+                mdat_ranges.push((p_start, p_end))
+            }
+        }
+        off += box_size
+    }
+
+    if (meta.sample_rate == 0) { meta.sample_rate = 44100 }
+    if (meta.channels == 0) { meta.channels = 2 }
+    if (meta.audio_specific_cfg.len() == 0) {
+        meta.audio_specific_cfg = synthesize_aac_lc_config(meta.sample_rate, meta.channels)
+    }
+
+    // For non-fragmented MP4, prefer stco/co64 + stsc + stsz random-access offsets when available.
+    if (access_units.len() == 0 && meta.sample_sizes.len() > 0) {
+        if (meta.chunk_offsets.len() > 0 && meta.stsc.len() > 0) {
+            let sample_idx: u64 = 0
+            for c in 0..meta.chunk_offsets.len() {
+                let spc = samples_per_chunk_for(meta.stsc.view_of(), (c + 1).to_u32()).to_u64()
+                let cur = meta.chunk_offsets[c]
+                for _ in 0..spc {
+                    if (sample_idx >= meta.sample_sizes.len()) { break }
+                    let sz = meta.sample_sizes[sample_idx].to_u64()
+                    sample_idx += 1
+                    if (cur + sz <= data.len()) {
+                        access_units.push(mp4_copy(data[cur..cur + sz]))
+                    }
+                    cur += sz
+                }
+            }
+        } else if (mdat_ranges.len() > 0) {
+            let (mstart, mend) = mdat_ranges[0]
+            let cur = mstart
+            for sz_u in meta.sample_sizes.view_of() {
+                let sz = sz_u.to_u64()
+                if (cur + sz > mend) { break }
+                access_units.push(mp4_copy(data[cur..cur + sz]))
+                cur += sz
+            }
+        }
+    }
+
+    Mp4AacStream {
+        meta: meta
+        access_units: access_units
+    }
+}
+
+// Incremental fragmented-MP4 AAC demuxer for low-latency streaming playback.
+// Consumes complete top-level boxes as chunks arrive (moov, moof, mdat, skipping ftyp/styp/sidx/free/etc.),
+// emits AAC access units immediately per fragment, and retains any partial trailing box for the next feed.
+pub struct StreamingMp4AacDemuxer {
+    buf: Vec<u8>
+    pos: u64
+    has_moov_box: bool
+    pub meta: Mp4TrackMeta
+    frag_sizes: Vec<u32>
+}
+
+pub fn StreamingMp4AacDemuxer.new() -> StreamingMp4AacDemuxer {
+    StreamingMp4AacDemuxer {
+        buf: []
+        pos: 0u64
+        has_moov_box: false
+        meta: Mp4TrackMeta {
+            sample_rate: 0
+            channels: 0
+            audio_specific_cfg: []
+            default_sample_size: 0u32
+            sample_sizes: []
+            chunk_offsets: []
+            stsc: []
+        }
+        frag_sizes: []
+    }
+}
+
+pub fn StreamingMp4AacDemuxer.has_moov(d: StreamingMp4AacDemuxer) -> bool {
+    d.has_moov_box
+}
+
+pub fn StreamingMp4AacDemuxer.sample_rate(d: StreamingMp4AacDemuxer) -> i32 {
+    d.meta.sample_rate
+}
+
+pub fn StreamingMp4AacDemuxer.channels(d: StreamingMp4AacDemuxer) -> i32 {
+    d.meta.channels
+}
+
+pub fn StreamingMp4AacDemuxer.audio_specific_cfg(d: StreamingMp4AacDemuxer) -> Vec<u8> {
+    mp4_copy(d.meta.audio_specific_cfg.view_of())
+}
+
+pub fn StreamingMp4AacDemuxer.feed(mut d: StreamingMp4AacDemuxer, chunk: [u8]) -> Vec<Vec<u8>> {
+    for b in chunk {
+        d.buf.push(b)
+    }
+
+    let emitted: Vec<Vec<u8>> = []
+    let buf_len = d.buf.len()
+    while (d.pos + 8 <= buf_len) {
+        let bv = d.buf.view_of()
+        let avail = buf_len - d.pos
+        let size32 = mp4_u32_be(bv, d.pos).to_u64()
+        let btype = mp4_box_type(bv, d.pos + 4)
+        let hdr_len: u64 = 8
+        let box_size = size32
+        if (size32 == 1) {
+            if (avail < 16) {
+                break
+            }
+            box_size = mp4_u64_be(bv, d.pos + 8)
+            hdr_len = 16
+        } else if (size32 == 0) {
+            // Unbounded box extends to EOF; cannot safely consume mid-stream.
+            break
+        }
+        if (box_size < hdr_len) {
+            break
+        }
+        if (box_size > avail) {
+            break
+        }
+        let p_start = d.pos + hdr_len
+        let p_end = d.pos + box_size
+
+        if (btype == "moov") {
+            mp4_iter_sub_boxes(bv, p_start, p_end, mut d.meta)
+            if (d.meta.sample_rate == 0) { d.meta.sample_rate = 44100 }
+            if (d.meta.channels == 0) { d.meta.channels = 2 }
+            if (d.meta.audio_specific_cfg.len() == 0) {
+                d.meta.audio_specific_cfg = synthesize_aac_lc_config(d.meta.sample_rate, d.meta.channels)
+            }
+            d.has_moov_box = true
+        } else if (btype == "moof") {
+            d.frag_sizes.clear()
+            parse_moof_sample_sizes(bv, p_start, p_end, d.meta.default_sample_size, mut d.frag_sizes)
+        } else if (btype == "mdat") {
+            if (d.frag_sizes.len() > 0) {
+                let cur = p_start
+                for sz_u in d.frag_sizes.view_of() {
+                    let sz = sz_u.to_u64()
+                    if (cur + sz > p_end) { break }
+                    emitted.push(mp4_copy(bv[cur..cur + sz]))
+                    cur += sz
+                }
+                d.frag_sizes.clear()
+            }
+        }
+        d.pos += box_size
+    }
+
+    if (d.pos > 0) {
+        if (d.pos >= d.buf.len()) {
+            d.buf.clear()
+        } else {
+            let rem = d.buf.len() - d.pos
+            let next_buf: Vec<u8> = Vec.with_capacity(rem)
+            for i in d.pos..d.buf.len() {
+                next_buf.push(d.buf[i])
+            }
+            d.buf = next_buf
+        }
+        d.pos = 0u64
+    }
+
+    emitted
+}
+
+fn mp4_make_box(btype: str, payload: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(8 + payload.len())
+    b.push_u32_be((8 + payload.len()).to_u32())
+    b.push_str(btype)
+    b.push_bytes(payload)
+    b
+}
+
+test "mp4 esds AudioSpecificConfig parser and synthesizer" {
+    // 0x03 len=23, ES_ID=1, flags=0, 0x04 len=18, 13 fixed bytes, 0x05 len=2, ASC=[0x11, 0x90] (AAC-LC 48kHz stereo)
+    let esds: Vec<u8> = [
+        0x03u8, 22u8, 0x00u8, 0x01u8, 0x00u8,
+        0x04u8, 17u8, 0x40u8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 2u8, 0x11u8, 0x90u8
+    ]
+    let .Some(asc) = parse_esds_audio_specific_config(esds.view_of()) else { assert false }
+    assert asc.len() == 2 && asc[0] == 0x11u8 && asc[1] == 0x90u8
+
+    let syn = synthesize_aac_lc_config(48000, 2)
+    assert syn.len() == 2 && syn[0] == 0x11u8 && syn[1] == 0x90u8
+}
+
+test "mp4 non-fragmented stsd/stsz/stsc/stco extracts aac access units" {
+    // Build ftyp (16B) + mdat (15B: 3 frames of 5B) + moov with stco pointing into mdat at offset 24.
+    let ftyp = mp4_make_box("ftyp", std.bytes.of_str("isom\x00\x00\x00\x00").view_of())
+    let mdat_payload: Vec<u8> = [
+        1u8, 1u8, 1u8, 1u8, 1u8,
+        2u8, 2u8, 2u8, 2u8, 2u8,
+        3u8, 3u8, 3u8, 3u8, 3u8
+    ]
+    let mdat = mp4_make_box("mdat", mdat_payload.view_of())
+    let mdat_data_off = (ftyp.len() + 8).to_u32()
+
+    let esds_body = std.bytes.Bytes.new()
+    esds_body.push_u32_be(0u32) // version + flags
+    esds_body.push_bytes([
+        0x03u8, 22u8, 0x00u8, 0x01u8, 0x00u8,
+        0x04u8, 17u8, 0x40u8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 2u8, 0x11u8, 0x90u8
+    ])
+    let esds_box = mp4_make_box("esds", esds_body.view_of())
+
+    let mp4a_body = std.bytes.Bytes.new()
+    for _ in 0..16 { mp4a_body.push_byte(0u8) }
+    mp4a_body.push_u16_be(2u16) // channels
+    mp4a_body.push_u16_be(16u16) // sampleSize
+    mp4a_body.push_u32_be(0u32) // predef + reserved
+    mp4a_body.push_u32_be(48000u32 << 16) // 16.16 sampleRate
+    mp4a_body.push_bytes(esds_box.view_of())
+    let mp4a_box = mp4_make_box("mp4a", mp4a_body.view_of())
+
+    let stsd_body = std.bytes.Bytes.new()
+    stsd_body.push_u32_be(0u32)
+    stsd_body.push_u32_be(1u32)
+    stsd_body.push_bytes(mp4a_box.view_of())
+    let stsd_box = mp4_make_box("stsd", stsd_body.view_of())
+
+    let stsz_body = std.bytes.Bytes.new()
+    stsz_body.push_u32_be(0u32)
+    stsz_body.push_u32_be(5u32) // uniform sample size = 5
+    stsz_body.push_u32_be(3u32) // 3 samples
+    let stsz_box = mp4_make_box("stsz", stsz_body.view_of())
+
+    let stsc_body = std.bytes.Bytes.new()
+    stsc_body.push_u32_be(0u32)
+    stsc_body.push_u32_be(1u32)
+    stsc_body.push_u32_be(1u32) // first_chunk
+    stsc_body.push_u32_be(3u32) // samples_per_chunk
+    stsc_body.push_u32_be(1u32) // sample_desc_idx
+    let stsc_box = mp4_make_box("stsc", stsc_body.view_of())
+
+    let stco_body = std.bytes.Bytes.new()
+    stco_body.push_u32_be(0u32)
+    stco_body.push_u32_be(1u32)
+    stco_body.push_u32_be(mdat_data_off)
+    let stco_box = mp4_make_box("stco", stco_body.view_of())
+
+    let stbl_body = std.bytes.Bytes.new()
+    stbl_body.push_bytes(stsd_box.view_of())
+    stbl_body.push_bytes(stsz_box.view_of())
+    stbl_body.push_bytes(stsc_box.view_of())
+    stbl_body.push_bytes(stco_box.view_of())
+    let stbl = mp4_make_box("stbl", stbl_body.view_of())
+    let minf = mp4_make_box("minf", stbl.view_of())
+    let mdia = mp4_make_box("mdia", minf.view_of())
+    let trak = mp4_make_box("trak", mdia.view_of())
+    let moov = mp4_make_box("moov", trak.view_of())
+
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(ftyp.view_of())
+    file.push_bytes(mdat.view_of())
+    file.push_bytes(moov.view_of())
+
+    let parsed = demux_mp4_aac(file.view_of())?
+    assert parsed.meta.sample_rate == 48000
+    assert parsed.meta.channels == 2
+    assert parsed.meta.audio_specific_cfg.len() == 2 && parsed.meta.audio_specific_cfg[0] == 0x11u8
+    assert parsed.access_units.len() == 3
+    assert parsed.access_units[0][0] == 1u8 && parsed.access_units[0].len() == 5
+    assert parsed.access_units[1][0] == 2u8 && parsed.access_units[1].len() == 5
+    assert parsed.access_units[2][0] == 3u8 && parsed.access_units[2].len() == 5
+}
+
+test "mp4 fragmented moof/traf/trun/mdat extracts aac access units" {
+    let tfhd_body = std.bytes.Bytes.new()
+    tfhd_body.push_u32_be(0x000010u32) // default_sample_size present
+    tfhd_body.push_u32_be(1u32) // track_id
+    tfhd_body.push_u32_be(3u32) // default_sample_size = 3
+    let tfhd = mp4_make_box("tfhd", tfhd_body.view_of())
+
+    let trun_body = std.bytes.Bytes.new()
+    trun_body.push_u32_be(0x000200u32) // sample_size present
+    trun_body.push_u32_be(2u32) // 2 samples
+    trun_body.push_u32_be(4u32)
+    trun_body.push_u32_be(2u32)
+    let trun = mp4_make_box("trun", trun_body.view_of())
+
+    let traf_body = std.bytes.Bytes.new()
+    traf_body.push_bytes(tfhd.view_of())
+    traf_body.push_bytes(trun.view_of())
+    let traf = mp4_make_box("traf", traf_body.view_of())
+    let moof = mp4_make_box("moof", traf.view_of())
+    let mdat = mp4_make_box("mdat", [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8])
+
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(moof.view_of())
+    file.push_bytes(mdat.view_of())
+
+    let parsed = demux_mp4_aac(file.view_of())?
+    assert parsed.access_units.len() == 2
+    assert parsed.access_units[0].len() == 4 && parsed.access_units[0][0] == 0xAAu8
+    assert parsed.access_units[1].len() == 2 && parsed.access_units[1][0] == 0xEEu8
+}
+
+test "StreamingMp4AacDemuxer parses 7-byte chunks across ftyp, moov, moof1, mdat1, moof2, mdat2" {
+    let ftyp = mp4_make_box("ftyp", std.bytes.of_str("isom\x00\x00\x00\x00").view_of())
+
+    let esds_body = std.bytes.Bytes.new()
+    esds_body.push_u32_be(0u32)
+    esds_body.push_bytes([
+        0x03u8, 22u8, 0x00u8, 0x01u8, 0x00u8,
+        0x04u8, 17u8, 0x40u8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 2u8, 0x11u8, 0x90u8
+    ])
+    let esds_box = mp4_make_box("esds", esds_body.view_of())
+
+    let mp4a_body = std.bytes.Bytes.new()
+    for _ in 0..16 { mp4a_body.push_byte(0u8) }
+    mp4a_body.push_u16_be(2u16)
+    mp4a_body.push_u16_be(16u16)
+    mp4a_body.push_u32_be(0u32)
+    mp4a_body.push_u32_be(48000u32 << 16)
+    mp4a_body.push_bytes(esds_box.view_of())
+    let mp4a_box = mp4_make_box("mp4a", mp4a_body.view_of())
+
+    let stsd_body = std.bytes.Bytes.new()
+    stsd_body.push_u32_be(0u32)
+    stsd_body.push_u32_be(1u32)
+    stsd_body.push_bytes(mp4a_box.view_of())
+    let stsd_box = mp4_make_box("stsd", stsd_body.view_of())
+    let stbl = mp4_make_box("stbl", stsd_box.view_of())
+    let minf = mp4_make_box("minf", stbl.view_of())
+    let mdia = mp4_make_box("mdia", minf.view_of())
+    let trak = mp4_make_box("trak", mdia.view_of())
+    let moov = mp4_make_box("moov", trak.view_of())
+
+    // Fragment 1: 2 samples (4 bytes + 2 bytes)
+    let trun1_b = std.bytes.Bytes.new()
+    trun1_b.push_u32_be(0x000200u32)
+    trun1_b.push_u32_be(2u32)
+    trun1_b.push_u32_be(4u32)
+    trun1_b.push_u32_be(2u32)
+    let traf1 = mp4_make_box("traf", mp4_make_box("trun", trun1_b.view_of()).view_of())
+    let moof1 = mp4_make_box("moof", traf1.view_of())
+    let mdat1 = mp4_make_box("mdat", [0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x20u8, 0x21u8])
+
+    // Fragment 2: 2 samples (3 bytes + 3 bytes)
+    let trun2_b = std.bytes.Bytes.new()
+    trun2_b.push_u32_be(0x000200u32)
+    trun2_b.push_u32_be(2u32)
+    trun2_b.push_u32_be(3u32)
+    trun2_b.push_u32_be(3u32)
+    let traf2 = mp4_make_box("traf", mp4_make_box("trun", trun2_b.view_of()).view_of())
+    let moof2 = mp4_make_box("moof", traf2.view_of())
+    let mdat2 = mp4_make_box("mdat", [0x30u8, 0x31u8, 0x32u8, 0x40u8, 0x41u8, 0x42u8])
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(ftyp.view_of())
+    stream.push_bytes(moov.view_of())
+    stream.push_bytes(moof1.view_of())
+    stream.push_bytes(mdat1.view_of())
+    stream.push_bytes(moof2.view_of())
+    stream.push_bytes(mdat2.view_of())
+
+    let sv = stream.view_of()
+    let demux = StreamingMp4AacDemuxer.new()
+    let all_aus: Vec<Vec<u8>> = []
+    let off: u64 = 0
+    while (off < sv.len()) {
+        let end = std.num.min(off + 7u64, sv.len())
+        let got = demux.feed(sv[off..end])
+        for au in got.view_of() {
+            all_aus.push(mp4_copy(au.view_of()))
+        }
+        off = end
+    }
+
+    assert demux.has_moov()
+    assert demux.sample_rate() == 48000
+    assert demux.channels() == 2
+    let asc = demux.audio_specific_cfg()
+    assert asc.len() == 2 && asc[0] == 0x11u8 && asc[1] == 0x90u8
+    assert demux.meta.sample_rate == 48000
+    assert demux.meta.channels == 2
+    assert demux.meta.audio_specific_cfg.len() == 2 && demux.meta.audio_specific_cfg[0] == 0x11u8
+    assert all_aus.len() == 4
+    assert all_aus[0].len() == 4 && all_aus[0][0] == 0x10u8 && all_aus[0][3] == 0x13u8
+    assert all_aus[1].len() == 2 && all_aus[1][0] == 0x20u8 && all_aus[1][1] == 0x21u8
+    assert all_aus[2].len() == 3 && all_aus[2][0] == 0x30u8 && all_aus[2][2] == 0x32u8
+    assert all_aus[3].len() == 3 && all_aus[3][0] == 0x40u8 && all_aus[3][2] == 0x42u8
+}

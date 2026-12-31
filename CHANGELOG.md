@@ -2,14 +2,45 @@
 
 ## [Unreleased]
 
+---
+
+## v0.5.0 — 2026-12-30
+
 ### Added
-- **Stop After Current Song (`internal/ui`, `internal/plugin`, `internal/ws`, `internal/platform`)**:
-  - Added a one-shot **Stop After Current Song** control across the standalone desktop transport bar (`After Song` / `Stopping After`), TownCrier embedded UI (`stop-after-btn`), local WebSocket/HTTP API (`stop_after_current` / `StateSnapshot.stop_after_current`), and moderator chat command (`!stopafter [on|off]`), keeping `RequestsCutIn` from interrupting or replacing an armed track (including on cued resume) and automatically disarming after the song finishes, fails, empties, or is manually stopped.
-  - Added the TownCrier `stop_after_current` plugin action (with `toggle` / `enable` / `disable` parameter schema and reactive Obsidian Slate SVG deck tile) plus 5 TownCrier Bot Automation triggers (`crowddj_stop_after_current_triggered`, `crowddj_stop_after_current_changed`, `crowddj_track_started`, `crowddj_track_ended`, and `crowddj_playback_stopped`), with `crowddj_track_started` firing only once audio playback actually begins (`PlayReaderWithCallbacks` / `PlayStreamWithCallbacks`).
-- **Continuous Playback Session State & Overlay Visibility Mode (`internal/plugin`, `internal/ui`, `internal/ws`)**:
+- **Blood `v0.0.28` Native Rewrite (`blood/`)**:
+  - Replaced the Go desktop & plugin application with a 13-package Blood `v0.0.28` workspace (`cdj-config`, `cdj-secrets`, `cdj-tls`, `cdj-queue`, `cdj-integrations`, `cdj-audio`, `cdj-ytauth`, `cdj-media`, `cdj-platform`, `cdj-ws`, `cdj-plugin`, `cdj-kit`, `cdj-desktop`) while retaining a slim Go `cmd/installer` wrapper (`appinstaller`) that packages the Blood `CrowdDJ.exe` into `CrowdDJ-Setup.exe`.
+  - **Windows-First Native Backends**: Generation-versioned chunked Windows Credential Manager secrets (up to 64 KiB for YouTube cookies), Schannel TLS 1.2/1.3 (including post-handshake `SEC_I_RENEGOTIATE`) + HTTPS streaming/ALR (`Accept-Encoding: identity`) + RFC 6455 WebSocket, `winmm` 48 kHz stereo playback (strict `0.0` silence at 0% volume/mute/`NaN`), Media Foundation AAC MFT/`IMFSourceReader` + dynamic Opus decoding, WAV/WebM/Ogg/MP4 demuxers, 12-band FFT spectrum analysis, and a zero-DLL Edge WebView2 COM bridge discovering `EmbeddedBrowserWebView.dll` via EdgeUpdate registry.
+  - **macOS Native Backends**: CoreAudio/AudioToolbox playback and decoding, Keychain secrets storage, and Network.framework TLS/HTTP transport.
+  - **Native Desktop GUI (`cdj-kit`, `cdj-desktop`)**: Dark Indigo Slate UI matching CrowdDJ's layout across all views, plus `--screenshot`, `--smoke`, `--smoke-net`, and `--towncrier-plugin` CLI modes and Windows build/staging scripts (`blood/scripts/build-windows.sh`, `blood/scripts/build-windows-gui.ps1`).
+  - **Live YouTube Search, Real Seeking & Low-RAM Streaming**: InnerTube `ANDROID_VR`, updated `IOS` (`21.02.3`), `ANDROID` (`20.10.38`), and `TVHTML5` (`7.20250923.13.00`) clients with `prefer_aac` format selection for stock Windows (no `opus.dll` required), streaming compressed AAC `AacTrackBuffer` with frame-accurate seeking (including while paused), live Chat Simulator YouTube search dispatching real async resolves, and manual-Stop re-queue preservation.
+  - **Full TownCrier Plugin Parity (`--towncrier-plugin`)**: Exact 12-byte `TCRP` preamble, Go `proto/plugin/v1` and Blood `tc-proto` dual envelope bridge, 8 borderless 144×144 SVG deck tiles, dual TTS/mic ducking ramps, declarative `ui.proto` tabs, and embedded `now_playing.html`.
+- **TownCrier Bot Automation Plugin Actions & Event Triggers (#13)**:
+  - Exported 9 TownCrier Bot Automation Plugin Actions (`request_song`, `current_song`, `next_song`, `queue_info`, `when_song`, `remove_user_song`, `remove_song`, `clear_queue`, `vote_skip`) returning `status`, `outcome`, `success`, `reason`, `reply`, queue counts, and track metadata in `UpdatedArgs`.
+  - Added the unified `crowddj_song_request` (**Song Request**) trigger with `status` (`queued`, `pending`, `not_found`, `rejected`), `outcome`, `success`, `reason`, `reply`, `queuePosition`, `approvalPosition`, and full track/origin metadata, plus 10 lifecycle triggers (`crowddj_song_requested`, `crowddj_request_pending`, `crowddj_request_rejected`, `crowddj_request_approved`, `crowddj_request_denied`, `crowddj_request_removed`, `crowddj_track_skipped`, `crowddj_track_failed`, `crowddj_vote_skip`, `crowddj_requests_toggled`) with `%token%` variable descriptors across all 16 CrowdDJ triggers.
+  - Preserved originating platform, channel, user, message ID, and Channel Point reward/redemption metadata across the request queue, approval queue, playback start, and skip/failure lifecycles.
+- **Stop After Current Song**:
+  - Added a one-shot **Stop After Current Song** control across the standalone desktop transport bar (`After Song` / `Stopping After`), TownCrier embedded UI (`stop-after-btn`), local WebSocket/HTTP API (`stop_after_current` / `StateSnapshot.stop_after_current`), and moderator chat command (`!stopafter [on|off]`), keeping `RequestsCutIn` from interrupting an armed track (including on cued resume) and auto-disarming after the song finishes, fails, empties, or is manually stopped.
+  - Added the TownCrier `stop_after_current` plugin action (with `toggle` / `enable` / `disable` parameter schema and reactive Obsidian Slate SVG deck tile) plus 5 triggers (`crowddj_stop_after_current_triggered`, `crowddj_stop_after_current_changed`, `crowddj_track_started`, `crowddj_track_ended`, and `crowddj_playback_stopped`), with `crowddj_track_started` firing only once audio playback actually begins.
+- **Continuous Playback Session State & Overlay Visibility Mode**:
   - Tracked active playback session state (`playMode`) consistently across track transitions and retries in both desktop and TownCrier plugin modes so PoundControl tiles, transport buttons, and overlays stay in the Playing state instead of flashing paused/stopped between songs.
   - Added the **While Playing or Paused** OBS overlay visibility mode across the standalone overlay, TownCrier overlay widget, Style Designer, and Settings tab so the card can remain visible when paused while hiding when stopped.
-- **Nightly Builds of `main` & Discord Release Notifications (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`)**: Added a scheduled (`23:30 UTC`) and manually dispatchable (`force` override) GitHub Actions workflow that runs lint, race tests, and cross-platform builds (`Windows`, `Linux`, `macOS`) when `main` has new commits, publishing a rolling `nightly` pre-release with consolidated SHA-256 checksums, SLSA OIDC provenance attestation, zero-downtime stale asset cleanup, and `DISCORD_WEBHOOK_URL` embed notifications (with compare/changelog/download links) on both tagged releases and nightly builds.
+- **Nightly Builds of `main` & Discord Release Notifications (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`)**:
+  - Added a scheduled (`23:30 UTC`) and manually dispatchable (`force` override) GitHub Actions workflow publishing rolling `nightly` pre-releases with consolidated SHA-256 checksums, SLSA OIDC provenance attestation, zero-downtime stale asset cleanup, and `DISCORD_WEBHOOK_URL` embed notifications on both tagged releases and nightly builds, plus `macos-15` to `macos-26` runner fallback and Node 24 action bumps.
+
+### Changed
+- **Cut Over Packaging & CI/CD to Blood `v0.0.28`**:
+  - Switched desktop/plugin builds across Windows, Linux, and macOS to Blood `v0.0.28` and slimmed the Go module down to the Windows setup installer (`cmd/installer`), `assets`, `internal/streamdeck` installer, and `internal/towncrierlink`.
+  - Handed full ownership of stream chat commands and Channel Point redemptions to TownCrier when CrowdDJ runs as a plugin (`OnEvent` no longer intercepts `message` or `redemption` passively; `SubscribedEvents` is limited to `tts_lifecycle` and `mic_activity`).
+  - Bumped `plugin.json`, `FyneApp.toml` (Build 7), and all 13 Blood workspace packages to `0.5.0`.
+
+### Fixed
+- **YouTube Music SABR/UMP Audio Playback & Diet WebView2 (`cdj-ytauth`, `cdj-media`)**:
+  - Hooked `window.fetch` and `XMLHttpRequest` in the hidden WebView2 resolver to capture signed-in YouTube Music SABR (`sabr=1`) `VideoPlaybackAbrRequest` payloads, `po_token`, `ustreamer_config`, and `audio/*` `adaptiveFormats` metadata while keeping the direct non-SABR `GET` fast-path intact.
+  - Added pure UMP frame parsing, protobuf wire codec, and pull-on-demand audio-only SABR streaming preserving Premium 256kbps Opus (`774`) / AAC (`141`) → standard Opus (`251`) / AAC (`140`) priority, with raw binary protobuf POST transport and `X-Youtube-Client-Name` header alignment.
+  - Added Diet WebView2 lean Chromium flags, disabled unused WebView2 UI settings, `MODE_SABR` subresource/ad/video blocking, session serialization (`g_session_lock`), `0x8007139F` fallback retry, and secret-free extraction diagnostics — cutting peak `msedgewebview2.exe` working set delta by ~240 MB (-35%) and cleanly returning to baseline on exit.
+- **YouTube Text Search Category Lookup & `HTTP 403` Fast-Skip (`cdj-media`)**:
+  - Added lenient `parse_player_category_only` / `fetch_video_category_web` so `UNPLAYABLE` `WEB` player responses still yield video categories for `limit_to_music` searches while metadata comes from `IOS` / `ANDROID` / `ANDROID_VR`.
+  - Immediately broke out of candidate format loops on `HTTP 403` (before any bytes are emitted) instead of retrying all cliff-gated formats sequentially.
 
 ---
 

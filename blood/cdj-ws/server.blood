@@ -1,0 +1,1081 @@
+namespace cdj_ws
+
+// Local TCP HTTP / WebSocket (RFC 6455) / SSE / OBS Overlay server.
+// Default bind: 127.0.0.1:8766.
+// Features constant-time Bearer/query/X-Auth-Token verification, Origin checks,
+// pure handle_http_request(...) for deterministic offline tests, and live start_server loop.
+
+@derive(std.Json, std.Eq)
+pub struct StateSnapshot {
+    pub playing: bool = false
+    pub paused: bool = false
+    pub stop_after_current: bool = false
+    pub volume: f32 = 0.8
+    pub muted: bool = false
+    pub accepting_requests: bool = true
+    pub queue_length: i64 = 0
+    pub backup_length: i64 = 0
+    pub elapsed_sec: f64 = 0.0
+    pub duration_sec: f64 = 0.0
+    @std.Json(omit_empty) pub current_track: Option<cdj_config.Track> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct ControlAction {
+    pub action: str = ""
+    @std.Json(omit_empty) pub volume: Option<f32> = .None
+    @std.Json(omit_empty) pub delta: Option<f32> = .None
+    pub mute_toggle: bool = false
+    @std.Json(omit_empty) pub enabled: Option<bool> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    pub method: str = "GET"
+    pub path: str = "/"
+    pub query: str = ""
+    pub authorization: str = ""
+    pub x_auth_token: str = ""
+    pub origin: str = ""
+    pub sec_fetch_site: str = ""
+    pub upgrade: str = ""
+    pub sec_ws_key: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpResponse {
+    pub status_code: i32 = 200
+    pub status_text: str = "OK"
+    pub content_type: str = "application/json"
+    pub extra_headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+pub struct WsServerState {
+    pub host: str = "127.0.0.1"
+    pub port: i64 = 8766
+    pub auth_token: str = ""
+    pub cfg: cdj_config.Config = cdj_config.default_config()
+    pub state: StateSnapshot = StateSnapshot {}
+    pub style: OverlayStyle = default_overlay_style()
+    pub spectrum_bands: Vec<f32> = []
+    pub sse_rev: u64 = 1u64
+    pub style_rev: u64 = 1u64
+    pub spectrum_rev: u64 = 0u64
+    pub test_alert_rev: u64 = 0u64
+    pub last_test_alert_json: str = ""
+    pub pending_actions: Vec<ControlAction> = []
+}
+
+pub fn WsServerState.new(move cfg: cdj_config.Config) -> WsServerState {
+    let host = if (cfg.web_server.host.is_empty()) { cdj_config.DEFAULT_WS_HOST } else { cfg.web_server.host.clone() }
+    let port = if (cfg.web_server.port == 0) { cdj_config.DEFAULT_WS_PORT } else { cfg.web_server.port }
+    let token = cfg.web_server.auth_token.clone()
+    let style = overlay_style_from_config(cfg)
+    WsServerState {
+        host: host
+        port: port
+        auth_token: token
+        cfg: cfg
+        state: StateSnapshot {}
+        style: style
+        spectrum_bands: Vec.filled(12u64, 0.0)
+    }
+}
+
+// Constant-time string equality check (avoids early-exit timing side channels).
+pub fn ct_equal(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let max_len = if (ab.len() > bb.len()) { ab.len() } else { bb.len() }
+    let diff: u8 = if (ab.len() == bb.len()) { 0u8 } else { 1u8 }
+    for i in 0..max_len {
+        let ba = if (i < ab.len()) { ab[i] } else { 0u8 }
+        let b2 = if (i < bb.len()) { bb[i] } else { 0u8 }
+        diff = diff | (ba ^ b2)
+    }
+    diff == 0u8
+}
+
+pub fn parse_query_param(query: str, key: str) -> str {
+    let prefix = "${key}="
+    for part in query.split("&") {
+        if (part.starts_with(prefix)) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+// Verifies Bearer header, raw Authorization header, X-Auth-Token, or ?token=/?auth_token=
+// using constant-time comparison whenever auth_token is configured (non-empty).
+pub fn is_authorized(configured_token: str, req: HttpRequest) -> bool {
+    let expected = configured_token.trim()
+    if (expected.is_empty()) {
+        return true
+    }
+    let qt = parse_query_param(req.query, "token")
+    if (qt.is_empty()) {
+        qt = parse_query_param(req.query, "auth_token")
+    }
+    let auth_hdr = req.authorization.trim()
+    let bearer = if (auth_hdr.starts_with("Bearer ")) {
+        auth_hdr[7..auth_hdr.len()].trim()
+    } else if (auth_hdr.starts_with("bearer ")) {
+        auth_hdr[7..auth_hdr.len()].trim()
+    } else {
+        auth_hdr
+    }
+    let x_tok = req.x_auth_token.trim()
+    let ok_q = !qt.is_empty() && ct_equal(qt, expected)
+    let ok_b = !bearer.is_empty() && ct_equal(bearer, expected)
+    let ok_x = !x_tok.is_empty() && ct_equal(x_tok, expected)
+    ok_q || ok_b || ok_x
+}
+
+priv fn origin_matches_host(o: str, prefix: str) -> bool {
+    if (o == prefix) {
+        return true
+    }
+    if (!o.starts_with(prefix)) {
+        return false
+    }
+    let next_b = o.byte(prefix.len())
+    next_b == ':' || next_b == '/'
+}
+
+// Rejects cross-site browser origins while allowing empty (OBS/curl/non-browser),
+// "null" (OBS file/browser source sandbox), and exact loopback hosts (127.0.0.1, localhost, [::1]).
+pub fn is_allowed_origin(origin: str, sec_fetch_site: str) -> bool {
+    let o = std.text.ascii_lower_str(origin.trim())
+    let sfs = std.text.ascii_lower_str(sec_fetch_site.trim())
+    if (sfs == "cross-site" && !o.is_empty()) {
+        return false
+    }
+    if (o.is_empty() || o == "null") {
+        return true
+    }
+    origin_matches_host(o, "http://127.0.0.1")
+        || origin_matches_host(o, "https://127.0.0.1")
+        || origin_matches_host(o, "http://localhost")
+        || origin_matches_host(o, "https://localhost")
+        || origin_matches_host(o, "http://[::1]")
+        || origin_matches_host(o, "https://[::1]")
+}
+
+priv fn clamp_vol(v: f32) -> f32 {
+    if (v < 0.0) { return 0.0 }
+    if (v > 1.0) { return 1.0 }
+    v
+}
+
+// Applies a ControlAction to WsServerState and records it in pending_actions.
+// Supports all 9 canonical actions plus Go aliases.
+pub fn apply_control_action(mut st: WsServerState, action: ControlAction) -> StateSnapshot {
+    let act = std.text.ascii_lower_str(action.action.trim())
+    st.pending_actions.push(ControlAction {
+        action: act.clone()
+        volume: action.volume
+        delta: action.delta
+        mute_toggle: action.mute_toggle
+        enabled: action.enabled
+    })
+    if (act == "toggle_play" || act == "play_pause" || act == "toggle") {
+        if (st.state.playing && !st.state.paused) {
+            st.state.paused = true
+        } else {
+            st.state.playing = true
+            st.state.paused = false
+        }
+    } else if (act == "play") {
+        st.state.playing = true
+        st.state.paused = false
+    } else if (act == "pause") {
+        if (st.state.playing) {
+            st.state.paused = true
+        }
+    } else if (act == "stop") {
+        st.state.playing = false
+        st.state.paused = false
+        st.state.elapsed_sec = 0.0
+    } else if (act == "stop_after_current" || act == "stop_after_song" || act == "toggle_stop_after_current") {
+        match (action.enabled) {
+            .Some(v) => { st.state.stop_after_current = v }
+            .None => { st.state.stop_after_current = !st.state.stop_after_current }
+        }
+    } else if (act == "skip" || act == "next") {
+        st.state.elapsed_sec = 0.0
+        if (st.state.queue_length > 0) {
+            st.state.queue_length -= 1
+        }
+    } else if (act == "volume" || act == "vol") {
+        if (action.mute_toggle) {
+            st.state.muted = !st.state.muted
+        }
+        if (action.volume is .Some(v)) {
+            st.state.volume = clamp_vol(v)
+            st.cfg.volume = st.state.volume.to_f64()
+        }
+        if (action.delta is .Some(d)) {
+            st.state.volume = clamp_vol(st.state.volume + d)
+            st.cfg.volume = st.state.volume.to_f64()
+        }
+    } else if (act == "toggle_requests" || act == "requests") {
+        match (action.enabled) {
+            .Some(v) => { st.state.accepting_requests = v }
+            .None => { st.state.accepting_requests = !st.state.accepting_requests }
+        }
+        st.cfg.accepting_requests = st.state.accepting_requests
+    } else if (act == "open_requests" || act == "enable_requests") {
+        st.state.accepting_requests = true
+        st.cfg.accepting_requests = true
+    } else if (act == "close_requests" || act == "disable_requests") {
+        st.state.accepting_requests = false
+        st.cfg.accepting_requests = false
+    } else if (act == "clear_queue" || act == "clear") {
+        st.state.queue_length = 0
+    }
+    st.sse_rev += 1u64
+    clone_snapshot(st.state)
+}
+
+pub fn clone_snapshot(s: StateSnapshot) -> StateSnapshot {
+    let cur: Option<cdj_config.Track> = match (s.current_track) {
+        .Some(t) => .Some(cdj_config.clone_track(t))
+        .None => .None
+    }
+    StateSnapshot {
+        playing: s.playing
+        paused: s.paused
+        stop_after_current: s.stop_after_current
+        volume: s.volume
+        muted: s.muted
+        accepting_requests: s.accepting_requests
+        queue_length: s.queue_length
+        backup_length: s.backup_length
+        elapsed_sec: s.elapsed_sec
+        duration_sec: s.duration_sec
+        current_track: cur
+    }
+}
+
+pub fn build_state_ws_message(snap: StateSnapshot) -> str {
+    "{\"type\":\"state\",\"state\":${std.json.encode(snap)}}"
+}
+
+pub fn build_style_ws_message(style: OverlayStyle) -> str {
+    "{\"type\":\"reload_style\",\"style\":${std.json.encode(style)}}"
+}
+
+pub fn build_spectrum_ws_message(bands: [f32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"type\":\"spectrum\",\"bands\":[")
+    for i in 0..bands.len() {
+        if (i > 0u64) { out.push_byte(',') }
+        let v = bands[i]
+        let clamped = if (v < 0.0) { 0.0 } else if (v > 1.0) { 1.0 } else { v }
+        out.push_str("${clamped}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"type\":\"spectrum\",\"bands\":[]}"
+}
+
+pub fn build_test_alert_ws_message() -> str {
+    let test_track = cdj_config.Track {
+        id: "crowddj-synthwave-test"
+        title: "CrowdDJ Test Track - Synthwave Mix"
+        artist: "Mr. Poundsign"
+        duration_ms: 225000
+        webpage_url: "https://twitch.tv/mrpoundsign"
+        requester: "@StreamTester"
+        requester_role: "vip"
+    }
+    let test_state = StateSnapshot {
+        playing: true
+        paused: false
+        volume: 0.85
+        muted: false
+        accepting_requests: true
+        queue_length: 3
+        backup_length: 12
+        elapsed_sec: 45.0
+        duration_sec: 225.0
+        current_track: .Some(test_track)
+    }
+    "{\"type\":\"test_alert\",\"state\":${std.json.encode(test_state)},\"duration_s\":6}"
+}
+
+priv fn cors_headers() -> Vec<(str, str)> {
+    [
+        ("Access-Control-Allow-Origin", "*")
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        ("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token")
+    ]
+}
+
+priv fn json_resp(code: i32, status_text: str, body: str) -> HttpResponse {
+    HttpResponse {
+        status_code: code
+        status_text: status_text.clone()
+        content_type: "application/json"
+        extra_headers: cors_headers()
+        body: body.clone()
+    }
+}
+
+// Pure HTTP request dispatcher for all CrowdDJ routes (100% deterministic offline testing).
+pub fn handle_http_request(mut st: WsServerState, req: HttpRequest) -> HttpResponse {
+    // CORS preflight
+    if (req.method == "OPTIONS") {
+        return HttpResponse {
+            status_code: 204
+            status_text: "No Content"
+            content_type: "text/plain"
+            extra_headers: cors_headers()
+            body: ""
+        }
+    }
+
+    // Origin guard for API & WebSocket routes
+    let is_api = req.path.starts_with("/api/") || req.path == "/ws" || req.path == "/events"
+    if (is_api && !is_allowed_origin(req.origin, req.sec_fetch_site)) {
+        return json_resp(403, "Forbidden", "{\"error\":\"forbidden_origin\"}")
+    }
+
+    // Auth check across all routes when auth_token is configured
+    if (!is_authorized(st.auth_token, req)) {
+        return json_resp(401, "Unauthorized", "{\"error\":\"unauthorized\"}")
+    }
+
+    // Root redirect
+    if (req.method == "GET" && req.path == "/") {
+        return HttpResponse {
+            status_code: 302
+            status_text: "Found"
+            content_type: "text/plain"
+            extra_headers: [("Location", "/overlay/designer")]
+            body: ""
+        }
+    }
+
+    // GET /api/state (and /api/status alias)
+    if (req.method == "GET" && (req.path == "/api/state" || req.path == "/api/status")) {
+        return json_resp(200, "OK", std.json.encode(st.state))
+    }
+
+    // POST /api/control
+    if (req.path == "/api/control") {
+        if (req.method != "POST") {
+            return json_resp(405, "Method Not Allowed", "{\"error\":\"method not allowed\"}")
+        }
+        let action: ControlAction = try {
+            std.json.decode(req.body)?
+        } catch {
+            std.json.Bad { .. } => {
+                return json_resp(400, "Bad Request", "{\"error\":\"invalid json\"}")
+            }
+        }
+        let snap = apply_control_action(mut st, action)
+        return json_resp(200, "OK", std.json.encode(snap))
+    }
+
+    // GET / POST /api/overlay/style
+    if (req.path == "/api/overlay/style") {
+        if (req.method == "GET") {
+            return json_resp(200, "OK", std.json.encode(st.style))
+        }
+        if (req.method == "POST") {
+            let incoming: OverlayStyle = try {
+                std.json.decode(req.body)?
+            } catch {
+                std.json.Bad { .. } => {
+                    return json_resp(400, "Bad Request", "{\"error\":\"invalid json\"}")
+                }
+            }
+            let updated = apply_overlay_style_to_config(incoming, mut st.cfg)
+            st.style = updated.clone()
+            st.style_rev += 1u64
+            return json_resp(200, "OK", std.json.encode(updated))
+        }
+        return json_resp(405, "Method Not Allowed", "{\"error\":\"method not allowed\"}")
+    }
+
+    // POST /api/overlay/test
+    if (req.path == "/api/overlay/test") {
+        if (req.method != "POST") {
+            return json_resp(405, "Method Not Allowed", "{\"error\":\"method not allowed\"}")
+        }
+        st.last_test_alert_json = build_test_alert_ws_message()
+        st.test_alert_rev += 1u64
+        return json_resp(200, "OK", "{\"success\":true,\"message\":\"Test alert broadcasted\"}")
+    }
+
+    // GET /events (SSE initial frame)
+    if (req.method == "GET" && req.path == "/events") {
+        let init = build_state_ws_message(st.state)
+        let extra: Vec<(str, str)> = [
+            ("Cache-Control", "no-cache")
+            ("Connection", "keep-alive")
+            ("X-Accel-Buffering", "no")
+        ]
+        return HttpResponse {
+            status_code: 200
+            status_text: "OK"
+            content_type: "text/event-stream"
+            extra_headers: extra
+            body: "data: ${init}\n\n"
+        }
+    }
+
+    // GET /ws (RFC 6455 upgrade validation)
+    if (req.method == "GET" && req.path == "/ws") {
+        if (std.text.ascii_lower_str(req.upgrade) != "websocket" || req.sec_ws_key.is_empty()) {
+            return json_resp(426, "Upgrade Required", "{\"error\":\"websocket upgrade required\"}")
+        }
+        let accept = ws_accept_key(req.sec_ws_key)
+        return HttpResponse {
+            status_code: 101
+            status_text: "Switching Protocols"
+            content_type: "application/octet-stream"
+            extra_headers: [
+                ("Upgrade", "websocket")
+                ("Connection", "Upgrade")
+                ("Sec-WebSocket-Accept", accept)
+            ]
+            body: ""
+        }
+    }
+
+    // GET /overlay/nowplaying
+    if (req.method == "GET" && req.path == "/overlay/nowplaying") {
+        return HttpResponse {
+            status_code: 200
+            status_text: "OK"
+            content_type: "text/html; charset=utf-8"
+            extra_headers: [("Cache-Control", "no-cache")]
+            body: overlay_now_playing_html(st.style, st.cfg)
+        }
+    }
+
+    // GET /overlay/designer
+    if (req.method == "GET" && req.path == "/overlay/designer") {
+        return HttpResponse {
+            status_code: 200
+            status_text: "OK"
+            content_type: "text/html; charset=utf-8"
+            extra_headers: [("Cache-Control", "no-cache")]
+            body: overlay_designer_html(st.style, st.auth_token)
+        }
+    }
+
+    json_resp(404, "Not Found", "{\"error\":\"not_found\"}")
+}
+
+// --- Pure-Blood HTTP parsing & formatting + RFC 6455 SHA-1/Base64/Framing ---
+
+pub fn parse_http_request(raw: str) -> HttpRequest {
+    let hdr_end: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound => .None }
+    let head = if (hdr_end is .Some(hi)) { raw[0..hi].clone() } else { raw.clone() }
+    let body = if (hdr_end is .Some(hi)) { raw[(hi + 4u64)..raw.len()].clone() } else { "" }
+    let lines = head.split("\r\n")
+    let req_line = if (lines.len() > 0u64) { lines[0u64].clone() } else { "" }
+    let parts = req_line.split(" ")
+    let method = if (parts.len() > 0u64) { parts[0u64].clone() } else { "GET" }
+    let target = if (parts.len() > 1u64) { parts[1u64].clone() } else { "/" }
+    let q_idx: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound => .None }
+    let path = if (q_idx is .Some(qi)) { target[0..qi].clone() } else { target.clone() }
+    let query = if (q_idx is .Some(qi)) { target[(qi + 1u64)..target.len()].clone() } else { "" }
+    let authorization = ""
+    let x_auth_token = ""
+    let origin = ""
+    let sec_fetch_site = ""
+    let upgrade = ""
+    let sec_ws_key = ""
+    for i in 1..lines.len() {
+        let ln = lines[i]
+        let ll = std.text.ascii_lower_str(ln)
+        if (ll.starts_with("authorization:")) {
+            authorization = ln[14..ln.len()].trim()
+        } else if (ll.starts_with("x-auth-token:")) {
+            x_auth_token = ln[13..ln.len()].trim()
+        } else if (ll.starts_with("origin:")) {
+            origin = ln[7..ln.len()].trim()
+        } else if (ll.starts_with("sec-fetch-site:")) {
+            sec_fetch_site = ln[15..ln.len()].trim()
+        } else if (ll.starts_with("upgrade:")) {
+            upgrade = std.text.ascii_lower_str(ln[8..ln.len()].trim())
+        } else if (ll.starts_with("sec-websocket-key:")) {
+            sec_ws_key = ln[18..ln.len()].trim()
+        }
+    }
+    HttpRequest {
+        method: method
+        path: path
+        query: query
+        authorization: authorization
+        x_auth_token: x_auth_token
+        origin: origin
+        sec_fetch_site: sec_fetch_site
+        upgrade: upgrade
+        sec_ws_key: sec_ws_key
+        body: body
+    }
+}
+
+pub fn format_http_response(resp: HttpResponse) -> std.bytes.Bytes {
+    let bb = std.bytes.of_str(resp.body)
+    let out = std.bytes.Bytes.with_capacity(256u64 + bb.len())
+    out.push_str("HTTP/1.1 ${resp.status_code} ${resp.status_text}\r\n")
+    if (resp.status_code != 101) {
+        out.push_str("Content-Type: ${resp.content_type}\r\n")
+        if (resp.content_type != "text/event-stream") {
+            out.push_str("Content-Length: ${bb.len()}\r\n")
+            out.push_str("Connection: close\r\n")
+        }
+        out.push_str("X-Content-Type-Options: nosniff\r\n")
+    }
+    for (k, v) in resp.extra_headers {
+        out.push_str("${k}: ${v}\r\n")
+    }
+    out.push_str("\r\n")
+    if (bb.len() > 0u64) {
+        out.push_bytes(bb.view_of())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn sha1_digest(data: [u8]) -> [u8; 20] {
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+    let pad = std.bytes.Bytes.with_capacity(data.len() + 72u64)
+    pad.push_bytes(data)
+    pad.push_byte(0x80u8)
+    while ((pad.len() % 64u64) != 56u64) {
+        pad.push_byte(0u8)
+    }
+    pad.push_u64_be(data.len() * 8u64)
+    let pv = pad.view_of()
+    let blocks = pv.len() / 64u64
+    let w: Vec<u32> = Vec.filled(80u64, 0u32)
+    for bi in 0..blocks {
+        let base = bi * 64u64
+        for i in 0..16u64 {
+            let o = base + i * 4u64
+            w[i] = (pv[o].to_u32() << 24)
+                | (pv[o + 1u64].to_u32() << 16)
+                | (pv[o + 2u64].to_u32() << 8)
+                | pv[o + 3u64].to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = rotl32(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0..80u64 {
+            let (f, k) = if (i < 20u64) {
+                ((b & c) | ((b ^ 0xFFFFFFFFu32) & d), 0x5A827999u32)
+            } else if (i < 40u64) {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if (i < 60u64) {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            }
+            let tmp = add32(add32(add32(rotl32(a, 5u32), f), add32(e, k)), w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+    }
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_u32_be(h0)
+    out.push_u32_be(h1)
+    out.push_u32_be(h2)
+    out.push_u32_be(h3)
+    out.push_u32_be(h4)
+    let ov = out.view_of()
+    [
+        ov[0], ov[1], ov[2], ov[3], ov[4], ov[5], ov[6], ov[7], ov[8], ov[9],
+        ov[10], ov[11], ov[12], ov[13], ov[14], ov[15], ov[16], ov[17], ov[18], ov[19],
+    ]
+}
+
+priv fn base64_encode(data: [u8]) -> str {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    let n = data.len()
+    while (i < n) {
+        let b0 = data[i].to_u32()
+        let b1 = if (i + 1u64 < n) { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if (i + 2u64 < n) { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(tbl.byte(((triple >> 18) & 0x3Fu32).to_u64()))
+        out.push_byte(tbl.byte(((triple >> 12) & 0x3Fu32).to_u64()))
+        if (i + 1u64 < n) { out.push_byte(tbl.byte(((triple >> 6) & 0x3Fu32).to_u64())) } else { out.push_byte('=') }
+        if (i + 2u64 < n) { out.push_byte(tbl.byte((triple & 0x3Fu32).to_u64())) } else { out.push_byte('=') }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined = "${client_key.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let h = sha1_digest(std.bytes.of_str(combined).view_of())
+    base64_encode(h[0..20])
+}
+
+pub fn ws_encode_server_text(text: str) -> std.bytes.Bytes {
+    ws_encode_server_frame(1u8, std.bytes.of_str(text).view_of())
+}
+
+pub fn ws_encode_server_frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let n = payload.len()
+    let out = std.bytes.Bytes.with_capacity(n + 10u64)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if (n < 126u64) {
+        out.push_byte(n.to_u8())
+    } else if (n < 65536u64) {
+        out.push_byte(126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+    out
+}
+
+pub fn ws_try_pop_client_frame(mut buf: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> {
+    let v = buf.view_of()
+    if (v.len() < 2u64) { return .None }
+    let opcode = v[0] & 0x0Fu8
+    let masked = (v[1] & 0x80u8) != 0u8
+    let len_code = (v[1] & 0x7Fu8).to_u64()
+    let hdr_len: u64 = 2u64
+    let payload_len: u64 = len_code
+    if (len_code == 126u64) {
+        if (v.len() < 4u64) { return .None }
+        payload_len = (v[2].to_u64() << 8) | v[3].to_u64()
+        hdr_len = 4u64
+    } else if (len_code == 127u64) {
+        if (v.len() < 10u64) { return .None }
+        let acc: u64 = 0u64
+        for bi in 2u64..10u64 {
+            acc = (acc << 8) | v[bi].to_u64()
+        }
+        payload_len = acc
+        hdr_len = 10u64
+    }
+    if (payload_len > 1_048_576u64) { return .None }
+    let mask_len: u64 = if (masked) { 4u64 } else { 0u64 }
+    let total = hdr_len + mask_len + payload_len
+    if (v.len() < total) { return .None }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    if (masked) {
+        let mo = hdr_len
+        let po = hdr_len + 4u64
+        for i in 0..payload_len {
+            payload.push(v[po + i] ^ v[mo + (i & 3u64)])
+        }
+    } else {
+        let po = hdr_len
+        for i in 0..payload_len {
+            payload.push(v[po + i])
+        }
+    }
+    let rem = std.bytes.Bytes.with_capacity(v.len() - total)
+    if (total < v.len()) {
+        rem.push_bytes(v[total..v.len()])
+    }
+    buf = rem
+    .Some((opcode, payload))
+}
+
+struct LiveSseClient {
+    fd: std.os.Fd
+    last_sse_rev: u64
+    last_style_rev: u64
+    last_test_rev: u64
+}
+
+struct LiveWsClient {
+    fd: std.os.Fd
+    rx_buf: std.bytes.Bytes
+    last_sse_rev: u64
+    last_style_rev: u64
+    last_spec_rev: u64
+    last_test_rev: u64
+}
+
+priv fn send_quiet(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn bytes_has_header_end(data: [u8]) -> Option<u64> {
+    if (data.len() < 4u64) {
+        return .None
+    }
+    for i in 0..(data.len() - 3u64) {
+        if (data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8) {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length_from_head(head: str) -> u64 {
+    for ln in head.split("\r\n") {
+        let ll = std.text.ascii_lower_str(ln)
+        if (ll.starts_with("content-length:")) {
+            let val = ln[15..ln.len()].trim()
+            return try { std.num.parse_u64(val)? } catch {
+                std.Malformed => 0u64
+                std.Overflow => 0u64
+            }
+        }
+    }
+    0u64
+}
+
+priv fn accept_client(
+    move client: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<WsServerState>>,
+    stop_flag: std.sync.Atomic<bool>,
+    mut sse_clients: Vec<LiveSseClient>,
+    mut ws_clients: Vec<LiveWsClient>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let max_req_bytes: u64 = 8192u64
+    let buf = std.bytes.Bytes.with_capacity(max_req_bytes)
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let got_eof = false
+    let header_done = false
+    let need_total: u64 = 0u64
+
+    for _iter in 0..25 {
+        if (stop_flag.load(.Acquire)) {
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+        let rem = if (buf.len() < max_req_bytes) { max_req_bytes - buf.len() } else { 0u64 }
+        if (rem == 0u64) {
+            break
+        }
+        let want = if (rem < 4096u64) { rem } else { 4096u64 }
+        tmp.clear()
+        let read_res: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(client, mut tmp, want)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match (read_res) {
+            .Some(0u64) => {
+                got_eof = true
+                break
+            }
+            .Some(_) => {
+                buf.push_bytes(tmp.view_of())
+                if (!header_done) {
+                    if (bytes_has_header_end(buf.view_of()) is .Some(body_off)) {
+                        header_done = true
+                        let head_s = std.text.from_utf8_lossy(buf.view_of()[0..body_off])
+                        let cl = parse_content_length_from_head(head_s)
+                        need_total = if (body_off + cl > max_req_bytes) { max_req_bytes } else { body_off + cl }
+                    }
+                }
+                if (header_done && buf.len() >= need_total) {
+                    break
+                }
+            }
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+    }
+
+    if (stop_flag.load(.Acquire) || !header_done || (got_eof && buf.is_empty())) {
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let raw = buf.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+    }
+    let req = parse_http_request(raw)
+
+    let (resp, sse_revs, ws_revs) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let r = handle_http_request(mut st, req)
+        let sr = (st.sse_rev, st.style_rev, st.test_alert_rev)
+        let wr = (st.sse_rev, st.style_rev, st.spectrum_rev, st.test_alert_rev)
+        (r, sr, wr)
+    }
+
+    let raw_resp = format_http_response(resp)
+    let sent = send_quiet(client, raw_resp.view_of())
+    if (!sent) {
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+
+    if (resp.status_code == 101 && req.path == "/ws") {
+        let init_msg = std.sync.Shared.with_mutex(shared) { mut st => build_state_ws_message(st.state) }
+        let init_frame = ws_encode_server_text(init_msg)
+        if (!send_quiet(client, init_frame.view_of())) {
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+        let (sr, str_r, spr, tr) = ws_revs
+        ws_clients.push(LiveWsClient {
+            fd: move client
+            rx_buf: std.bytes.Bytes.new()
+            last_sse_rev: sr
+            last_style_rev: str_r
+            last_spec_rev: spr
+            last_test_rev: tr
+        })
+        return
+    }
+
+    if (resp.status_code == 200 && req.path == "/events") {
+        let (sr, str_r, tr) = sse_revs
+        sse_clients.push(LiveSseClient {
+            fd: move client
+            last_sse_rev: sr
+            last_style_rev: str_r
+            last_test_rev: tr
+        })
+        return
+    }
+
+    std.sys.Net.close_quiet(move client)
+}
+
+priv fn pump_sse_clients(
+    mut sse_clients: Vec<LiveSseClient>,
+    shared: std.sync.Shared<std.sync.Mutex<WsServerState>>,
+) needs { std.sys.Net } {
+    if (sse_clients.is_empty()) { return }
+    let (s_rev, st_rev, t_rev, state_msg, style_msg, test_msg) = std.sync.Shared.with_mutex(shared) { mut st =>
+        (
+            st.sse_rev,
+            st.style_rev,
+            st.test_alert_rev,
+            build_state_ws_message(st.state),
+            build_style_ws_message(st.style),
+            st.last_test_alert_json.clone(),
+        )
+    }
+    let old = std.mem.take(mut sse_clients)
+    for cli in move old {
+        let keep = true
+        if (s_rev != cli.last_sse_rev) {
+            keep = send_quiet(cli.fd, std.bytes.of_str("data: ${state_msg}\n\n").view_of())
+            cli.last_sse_rev = s_rev
+        }
+        if (keep && st_rev != cli.last_style_rev) {
+            keep = send_quiet(cli.fd, std.bytes.of_str("data: ${style_msg}\n\n").view_of())
+            cli.last_style_rev = st_rev
+        }
+        if (keep && t_rev != cli.last_test_rev && !test_msg.is_empty()) {
+            keep = send_quiet(cli.fd, std.bytes.of_str("data: ${test_msg}\n\n").view_of())
+            cli.last_test_rev = t_rev
+        }
+        if (keep) {
+            sse_clients.push(move cli)
+        } else {
+            std.sys.Net.close_quiet(move cli.fd)
+        }
+    }
+}
+
+priv fn pump_ws_clients(
+    mut ws_clients: Vec<LiveWsClient>,
+    shared: std.sync.Shared<std.sync.Mutex<WsServerState>>,
+) needs { std.sys.Net } {
+    if (ws_clients.is_empty()) { return }
+    let old = std.mem.take(mut ws_clients)
+    for cli in move old {
+        let keep = true
+        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+        let read_res: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(cli.fd, mut tmp, 4096u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if (read_res is .Some(n)) {
+            if (n == 0u64) {
+                keep = false
+            } else {
+                cli.rx_buf.push_bytes(tmp.view_of())
+            }
+        }
+        if (keep) {
+            for _step in 0..8 {
+                let .Some((opcode, payload)) = ws_try_pop_client_frame(mut cli.rx_buf) else { break }
+                if (opcode == 8u8) {
+                    keep = false
+                    break
+                } else if (opcode == 9u8) {
+                    keep = send_quiet(cli.fd, ws_encode_server_frame(10u8, payload.view_of()).view_of())
+                } else if (opcode == 1u8) {
+                    let txt = std.text.from_utf8_lossy(payload.view_of())
+                    let act_opt: Option<ControlAction> = try {
+                        .Some(std.json.decode(txt)?)
+                    } catch {
+                        std.json.Bad { .. } => .None
+                    }
+                    if (act_opt is .Some(act)) {
+                        if (!act.action.is_empty()) {
+                            if (std.text.ascii_lower_str(act.action.trim()) == "get_state") {
+                                let msg = std.sync.Shared.with_mutex(shared) { mut st => build_state_ws_message(st.state) }
+                                keep = send_quiet(cli.fd, ws_encode_server_text(msg).view_of())
+                            } else {
+                                let _ = std.sync.Shared.with_mutex(shared) { mut st => apply_control_action(mut st, act) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (keep) {
+            let (s_rev, st_rev, sp_rev, t_rev, state_msg, style_msg, spec_msg, test_msg) = std.sync.Shared.with_mutex(shared) { mut st =>
+                (
+                    st.sse_rev,
+                    st.style_rev,
+                    st.spectrum_rev,
+                    st.test_alert_rev,
+                    build_state_ws_message(st.state),
+                    build_style_ws_message(st.style),
+                    build_spectrum_ws_message(st.spectrum_bands.view_of()),
+                    st.last_test_alert_json.clone(),
+                )
+            }
+            if (s_rev != cli.last_sse_rev) {
+                keep = send_quiet(cli.fd, ws_encode_server_text(state_msg).view_of())
+                cli.last_sse_rev = s_rev
+            }
+            if (keep && st_rev != cli.last_style_rev) {
+                keep = send_quiet(cli.fd, ws_encode_server_text(style_msg).view_of())
+                cli.last_style_rev = st_rev
+            }
+            if (keep && sp_rev != cli.last_spec_rev) {
+                keep = send_quiet(cli.fd, ws_encode_server_text(spec_msg).view_of())
+                cli.last_spec_rev = sp_rev
+            }
+            if (keep && t_rev != cli.last_test_rev && !test_msg.is_empty()) {
+                keep = send_quiet(cli.fd, ws_encode_server_text(test_msg).view_of())
+                cli.last_test_rev = t_rev
+            }
+        }
+        if (keep) {
+            ws_clients.push(move cli)
+        } else {
+            std.sys.Net.close_quiet(move cli.fd)
+        }
+    }
+}
+
+// Starts the live CrowdDJ HTTP / WebSocket / SSE server bound to bind_host:port (port 0 = ephemeral).
+pub fn start_server(
+    bind_host: str,
+    port: u16,
+    shared: std.sync.Shared<std.sync.Mutex<WsServerState>>,
+    stop_flag: std.sync.Atomic<bool>,
+    on_status: (bool, u16, str) -> (),
+) needs { std.sys.Net, std.sys.Clock } {
+    let trimmed = bind_host.trim()
+    let ip = if (trimmed == "0.0.0.0" || trimmed == "*") {
+        std.sys.Ipv4Addr.UNSPECIFIED
+    } else if (trimmed.is_empty() || trimmed == "127.0.0.1" || trimmed == "localhost") {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        std.sys.Ipv4Addr.parse(trimmed) catch { std.Malformed => std.sys.Ipv4Addr.LOCALHOST }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) catch {
+        err => {
+            on_status(false, port, "HTTP bind failed: ${err}")
+            return
+        }
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let listener_nb = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if (!listener_nb) {
+        on_status(false, port, "Failed to configure non-blocking listener")
+        return
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => port }
+    on_status(true, bound_port, "http://${ip.text()}:${bound_port}")
+
+    let sse_clients: Vec<LiveSseClient> = []
+    let ws_clients: Vec<LiveWsClient> = []
+
+    while (!stop_flag.load(.Acquire)) {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match (move accepted) {
+            .Some(cli) => {
+                let cli_ok = try {
+                    std.sys.Net.set_nonblocking(cli, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if (cli_ok) {
+                    accept_client(move cli, shared, stop_flag, mut sse_clients, mut ws_clients)
+                } else {
+                    std.sys.Net.close_quiet(move cli)
+                }
+            }
+            .None => {
+                pump_sse_clients(mut sse_clients, shared)
+                pump_ws_clients(mut ws_clients, shared)
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+    }
+    for c in move sse_clients { std.sys.Net.close_quiet(move c.fd) }
+    for w in move ws_clients { std.sys.Net.close_quiet(move w.fd) }
+    on_status(false, bound_port, "Server stopped")
+}

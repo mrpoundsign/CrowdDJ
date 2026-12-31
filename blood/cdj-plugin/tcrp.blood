@@ -1,0 +1,311 @@
+namespace cdj_plugin
+
+// Exact TownCrier native plugin loopback TCP framing matching pkg/pluginsdk/framing.go:
+// Preamble: ['T','C','R','P'][u16 BE major=1][u16 BE min_host_minor=1][u32 BE token_len][token_bytes]
+// Frames:   [u32 BE payload_len][protobuf_payload_bytes]
+
+pub const TCRP_MAGIC: u32 = 0x54435250 // "TCRP"
+pub const ABI_MAJOR: u16 = 1u16
+pub const ABI_MINOR: u16 = 1u16
+pub const ABI_PATCH: u16 = 0u16
+pub const MIN_HOST_MINOR: u16 = 1u16
+
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+pub const MAX_TOKEN_BYTES: u64 = 4096u64
+
+pub const ENV_IPC_ADDR: str = "TOWNCRIER_IPC_ADDR"
+pub const ENV_IPC_TOKEN: str = "TOWNCRIER_IPC_TOKEN"
+
+@derive(Copy, Eq, Show)
+pub enum TcrpError {
+    Truncated
+    BadMagic
+    PayloadTooLarge
+    TokenTooLong
+    MalformedAddr
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct TcrpPreamble {
+    pub major: u16 = ABI_MAJOR
+    pub min_host_minor: u16 = MIN_HOST_MINOR
+    pub token: str = ""
+}
+
+pub fn pack_abi_version(major: u32, min_host_minor: u32) -> u64 {
+    (major.to_u64() << 32) | min_host_minor.to_u64()
+}
+
+pub fn unpack_abi_version(packed: u64) -> (u32, u32) {
+    ((packed >> 32).to_u32(), (packed & 0xffffffffu64).to_u32())
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8) | data[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24) |
+        (data[off + 1u64].to_u32() << 16) |
+        (data[off + 2u64].to_u32() << 8) |
+        data[off + 3u64].to_u32()
+}
+
+pub fn encode_preamble(major: u16, min_host_minor: u16, token: str) -> Vec<u8> fails { TcrpError } {
+    let tb = std.bytes.of_str(token)
+    if (tb.len() > MAX_TOKEN_BYTES) {
+        fail .TokenTooLong
+    }
+    let out = std.bytes.Bytes.with_capacity(12u64 + tb.len())
+    out.push_u32_be(TCRP_MAGIC)
+    out.push_u16_be(major)
+    out.push_u16_be(min_host_minor)
+    out.push_u32_be(tb.len().to_u32())
+    out.push_bytes(tb.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_preamble(raw: [u8]) -> (TcrpPreamble, u64) fails { TcrpError } {
+    if (raw.len() < 12u64) {
+        fail .Truncated
+    }
+    let magic = read_u32_be(raw, 0u64)
+    if (magic != TCRP_MAGIC) {
+        fail .BadMagic
+    }
+    let major = read_u16_be(raw, 4u64)
+    let min_host_minor = read_u16_be(raw, 6u64)
+    let token_len = read_u32_be(raw, 8u64).to_u64()
+    if (token_len > MAX_TOKEN_BYTES) {
+        fail .TokenTooLong
+    }
+    if (raw.len() < 12u64 + token_len) {
+        fail .Truncated
+    }
+    let tb = std.bytes.Bytes.with_capacity(token_len)
+    for i in 0..token_len {
+        tb.push_byte(raw[12u64 + i])
+    }
+    let token = tb.to_str() catch {
+        std.Malformed => fail .IoFailed
+    }
+    (TcrpPreamble { major: major, min_host_minor: min_host_minor, token: token }, 12u64 + token_len)
+}
+
+pub fn encode_frame(payload: [u8]) -> Vec<u8> fails { TcrpError } {
+    if (payload.len() > MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_frame(raw: [u8]) -> (Vec<u8>, u64) fails { TcrpError } {
+    if (raw.len() < 4u64) {
+        fail .Truncated
+    }
+    let size = read_u32_be(raw, 0u64).to_u64()
+    if (size > MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (raw.len() < 4u64 + size) {
+        fail .Truncated
+    }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size {
+        out.push(raw[4u64 + i])
+    }
+    (out, 4u64 + size)
+}
+
+pub fn read_exact_fd(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net } fails { TcrpError } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let got_total: u64 = 0u64
+    while (got_total < count) {
+        let want = count - got_total
+        let chunk = std.bytes.Bytes.with_capacity(want)
+        let n = std.sys.Net.recv_upto(fd, mut chunk, want) catch {
+            std.sys.IoError { .. } => fail .IoFailed
+        }
+        if (n == 0u64) {
+            fail .Truncated
+        }
+        out.push_bytes(chunk.view_of())
+        got_total += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_preamble_fd(fd: std.os.Fd, major: u16, min_host_minor: u16, token: str) needs { std.sys.Net } fails { TcrpError } {
+    let wire = encode_preamble(major, min_host_minor, token)?
+    std.sys.Net.send(fd, wire.view_of()) catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+}
+
+pub fn read_preamble_fd(fd: std.os.Fd) -> TcrpPreamble needs { std.sys.Net } fails { TcrpError } {
+    let hdr = read_exact_fd(fd, 12u64)?
+    let hv = hdr.view_of()
+    let magic = read_u32_be(hv, 0u64)
+    if (magic != TCRP_MAGIC) {
+        fail .BadMagic
+    }
+    let major = read_u16_be(hv, 4u64)
+    let min_host_minor = read_u16_be(hv, 6u64)
+    let token_len = read_u32_be(hv, 8u64).to_u64()
+    if (token_len > MAX_TOKEN_BYTES) {
+        fail .TokenTooLong
+    }
+    let token = if (token_len == 0u64) {
+        ""
+    } else {
+        let tb = read_exact_fd(fd, token_len)?
+        std.text.from_utf8(tb) catch {
+            std.Malformed => fail .IoFailed
+        }
+    }
+    TcrpPreamble { major: major, min_host_minor: min_host_minor, token: token }
+}
+
+pub fn write_frame_fd(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { TcrpError } {
+    let wire = encode_frame(payload)?
+    std.sys.Net.send(fd, wire.view_of()) catch {
+        std.sys.IoError { .. } => fail .IoFailed
+    }
+}
+
+pub fn read_frame_fd(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { TcrpError } {
+    let hdr = read_exact_fd(fd, 4u64)?
+    let size = read_u32_be(hdr.view_of(), 0u64).to_u64()
+    if (size > MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (size == 0u64) {
+        return []
+    }
+    read_exact_fd(fd, size)?
+}
+
+priv fn read_exact_nb_fd(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { TcrpError } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let got_total: u64 = 0u64
+    while (got_total < count) {
+        let want = count - got_total
+        let chunk = std.bytes.Bytes.with_capacity(want)
+        let res: Result<u64, std.sys.IoKind> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut chunk, want)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match (res) {
+            .Ok(0u64) => fail .Truncated
+            .Ok(n) => {
+                out.push_bytes(chunk.view_of())
+                got_total += n
+            }
+            .Err(.WouldBlock) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(_) => fail .IoFailed
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads one length-prefixed TCRP frame from a non-blocking socket `fd`.
+/// Only times out BEFORE byte 0 of the 4-byte length header arrives (returning `.None`).
+/// Once any header byte arrives, finishes reading the full frame so alignment is never broken.
+pub fn read_frame_fd_timeout(
+    fd: std.os.Fd,
+    timeout_ms: i32,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { TcrpError } {
+    let budget_ns: u64 = if (timeout_ms <= 0) { 0u64 } else { timeout_ms.to_u64() * 1_000_000u64 }
+    let start_ns = std.sys.Clock.now()
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(4u64)
+        let res: Result<u64, std.sys.IoKind> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut chunk, 4u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match (res) {
+            .Ok(0u64) => fail .Truncated
+            .Ok(n) => {
+                hdr.push_bytes(chunk.view_of()[0u64..n])
+                break
+            }
+            .Err(.WouldBlock) => {
+                let elapsed = std.sys.Clock.now() - start_ns
+                if (elapsed >= budget_ns) {
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            .Err(_) => fail .IoFailed
+        }
+    }
+    if (hdr.len() < 4u64) {
+        let rest = read_exact_nb_fd(fd, 4u64 - hdr.len())?
+        hdr.push_bytes(rest.view_of())
+    }
+    let size = read_u32_be(hdr.view_of(), 0u64).to_u64()
+    if (size > MAX_FRAME_BYTES) {
+        fail .PayloadTooLarge
+    }
+    if (size == 0u64) {
+        return .Some([])
+    }
+    .Some(read_exact_nb_fd(fd, size)?)
+}
+
+/// Writes all bytes of `data` to a non-blocking socket `fd`, retrying on `WouldBlock`.
+pub fn write_all_nb_fd(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Clock } fails { TcrpError } {
+    if (data.is_empty()) { return }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    let total = tx.len()
+    while (sent < total) {
+        let res: Result<u64, std.sys.IoKind> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, sent)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match (res) {
+            .Ok(0u64) => fail .IoFailed
+            .Ok(n) => sent += n
+            .Err(.WouldBlock) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(_) => fail .IoFailed
+        }
+    }
+}
+
+pub fn write_frame_nb_fd(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net, std.sys.Clock } fails { TcrpError } {
+    let wire = encode_frame(payload)?
+    write_all_nb_fd(fd, wire.view_of())?
+}
+
+pub fn parse_ipc_addr(addr: str) -> std.sys.SocketAddr fails { TcrpError } {
+    let trimmed = addr.trim()
+    if (trimmed.is_empty()) {
+        fail .MalformedAddr
+    }
+    std.sys.SocketAddr.parse(trimmed) catch {
+        std.Malformed => fail .MalformedAddr
+    }
+}
+
+pub fn constant_time_token_eq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if (ab.len() != bb.len()) {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..ab.len() {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0u8
+}

@@ -1,0 +1,304 @@
+namespace cdj_platform
+
+// Twitch EventSub WebSocket-over-TLS client (wss://eventsub.wss.twitch.tv/ws via cdj_tls.WsClient).
+// Subscribes to channel.channel_points_custom_reward_redemption.add and routes matching redemptions.
+
+pub const DEFAULT_EVENTSUB_WS_URL: str = "wss://eventsub.wss.twitch.tv/ws"
+pub const HELIX_EVENTSUB_SUBS_URL: str = "https://api.twitch.tv/helix/eventsub/subscriptions"
+pub const EVENTSUB_SUB_REDEMPTION_ADD: str = "channel.channel_points_custom_reward_redemption.add"
+
+@derive(std.Eq, std.Show)
+pub struct ChannelPointsRedemption {
+    pub redemption_id: str = ""
+    pub broadcaster_user_id: str = ""
+    pub broadcaster_user_login: str = ""
+    pub user_id: str = ""
+    pub user_login: str = ""
+    pub user_name: str = ""
+    pub user_input: str = ""
+    pub reward_id: str = ""
+    pub reward_title: str = ""
+    pub reward_cost: i64 = 0
+}
+
+@derive(std.Eq, std.Show)
+pub enum EventSubFrame {
+    Welcome { session_id: str, keepalive_sec: i64 }
+    Keepalive
+    Reconnect(str)
+    Redemption(ChannelPointsRedemption)
+    Revocation(str)
+    Ignored
+}
+
+priv fn es_field_str(cur: std.json.Cursor, name: str) -> Option<str> {
+    try {
+        .Some(cur.field(name)?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn es_field_u64(cur: std.json.Cursor, name: str) -> Option<u64> {
+    try {
+        .Some(cur.field(name)?.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn es_field_obj(cur: std.json.Cursor, name: str) -> Option<std.json.Cursor> {
+    try {
+        .Some(cur.field(name)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn json_escape_es(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b == '"') { out.push_str("\\\"") }
+        else if (b == '\\') { out.push_str("\\\\") }
+        else if (b == '\n') { out.push_str("\\n") }
+        else if (b == '\r') { out.push_str("\\r") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+// Matches a configured reward title against the redeemed reward title (case-insensitive, trimmed).
+// An empty configured title matches any reward.
+pub fn matches_reward_title(configured_title: str, actual_title: str) -> bool {
+    let cfg_t = std.text.ascii_lower_str(configured_title.trim())
+    if (cfg_t.is_empty()) {
+        return true
+    }
+    cfg_t == std.text.ascii_lower_str(actual_title.trim())
+}
+
+// Builds the OriginMeta for a Channel Points redemption event.
+pub fn redemption_to_origin(r: ChannelPointsRedemption) -> OriginMeta {
+    OriginMeta {
+        platform: "twitch"
+        channel: r.broadcaster_user_login.clone()
+        user_id: r.user_id.clone()
+        display_name: if (r.user_name.is_empty()) { r.user_login.clone() } else { r.user_name.clone() }
+        reward_id: r.reward_id.clone()
+        reward_title: r.reward_title.clone()
+        redemption_id: r.redemption_id.clone()
+    }
+}
+
+// Parses a raw Twitch EventSub WebSocket JSON envelope.
+pub fn parse_eventsub_envelope(raw_json: str) -> EventSubFrame {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let .Some(meta) = es_field_obj(cur, "metadata") else {
+        return .Ignored
+    }
+    let .Some(msg_type) = es_field_str(meta, "message_type") else {
+        return .Ignored
+    }
+    if (msg_type == "session_keepalive") {
+        return .Keepalive
+    }
+    let .Some(payload) = es_field_obj(cur, "payload") else {
+        return .Ignored
+    }
+    if (msg_type == "session_welcome") {
+        let .Some(sess) = es_field_obj(payload, "session") else { return .Ignored }
+        let .Some(sid) = es_field_str(sess, "id") else { return .Ignored }
+        let ka = (es_field_u64(sess, "keepalive_timeout_seconds") ?? 10u64).to_i64()
+        return .Welcome {
+            session_id: sid
+            keepalive_sec: if (ka <= 0) { 10 } else { ka }
+        }
+    }
+    if (msg_type == "session_reconnect") {
+        let .Some(sess) = es_field_obj(payload, "session") else { return .Ignored }
+        let .Some(rurl) = es_field_str(sess, "reconnect_url") else { return .Ignored }
+        return .Reconnect(rurl)
+    }
+    if (msg_type == "revocation") {
+        let st = match (es_field_obj(payload, "subscription")) {
+            .Some(sub) => es_field_str(sub, "type") ?? "unknown"
+            .None => "unknown"
+        }
+        return .Revocation(st)
+    }
+    if (msg_type != "notification") {
+        return .Ignored
+    }
+    let sub_type = match (es_field_obj(payload, "subscription")) {
+        .Some(sub) => es_field_str(sub, "type") ?? (es_field_str(meta, "subscription_type") ?? "")
+        .None => es_field_str(meta, "subscription_type") ?? ""
+    }
+    if (sub_type != EVENTSUB_SUB_REDEMPTION_ADD) {
+        return .Ignored
+    }
+    let .Some(ev) = es_field_obj(payload, "event") else {
+        return .Ignored
+    }
+    let msg_id = es_field_str(meta, "message_id") ?? ""
+    let rid = es_field_str(ev, "id") ?? msg_id
+    let bid = es_field_str(ev, "broadcaster_user_id") ?? ""
+    let blogin = es_field_str(ev, "broadcaster_user_login") ?? ""
+    let uid = es_field_str(ev, "user_id") ?? ""
+    let ulogin = es_field_str(ev, "user_login") ?? ""
+    let uname = es_field_str(ev, "user_name") ?? ulogin.clone()
+    let uin = es_field_str(ev, "user_input") ?? ""
+    let reward_id = ""
+    let reward_title = ""
+    let reward_cost: i64 = 0
+    if (es_field_obj(ev, "reward") is .Some(rw)) {
+        reward_id = es_field_str(rw, "id") ?? ""
+        reward_title = es_field_str(rw, "title") ?? ""
+        reward_cost = (es_field_u64(rw, "cost") ?? 0u64).to_i64()
+    }
+    .Redemption(ChannelPointsRedemption {
+        redemption_id: rid
+        broadcaster_user_id: bid
+        broadcaster_user_login: blogin
+        user_id: uid
+        user_login: ulogin
+        user_name: uname
+        user_input: uin
+        reward_id: reward_id
+        reward_title: reward_title
+        reward_cost: reward_cost
+    })
+}
+
+// Builds the Helix JSON body to subscribe to channel.channel_points_custom_reward_redemption.add.
+pub fn build_redemption_sub_body(session_id: str, broadcaster_user_id: str) -> str {
+    let sid = json_escape_es(session_id.trim())
+    let bid = json_escape_es(broadcaster_user_id.trim())
+    "{\"type\":\"${EVENTSUB_SUB_REDEMPTION_ADD}\",\"version\":\"1\",\"condition\":{\"broadcaster_user_id\":\"${bid}\"},\"transport\":{\"method\":\"websocket\",\"session_id\":\"${sid}\"}}"
+}
+
+// Builds Helix headers for EventSub subscription creation.
+pub fn build_redemption_sub_headers(client_id: str, access_token: str) -> Vec<(str, str)> {
+    let cid = effective_client_id(client_id)
+    let clean = strip_oauth_prefix(access_token)
+    [
+        ("Authorization", "Bearer ${clean}")
+        ("Client-Id", cid)
+        ("Content-Type", "application/json")
+    ]
+}
+
+// Creates the EventSub WebSocket subscription on Twitch Helix.
+pub fn create_redemption_subscription(
+    client_id: str,
+    access_token: str,
+    session_id: str,
+    broadcaster_user_id: str,
+) -> Result<(), str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let body = build_redemption_sub_body(session_id, broadcaster_user_id)
+    let hdrs = build_redemption_sub_headers(client_id, access_token)
+    let resp = cdj_tls.http_request_with_timeout("POST", HELIX_EVENTSUB_SUBS_URL, hdrs.view_of(), body, 10000)?
+    if (resp.status >= 200 && resp.status < 300) {
+        return .Ok(())
+    }
+    .Err("EventSub subscribe HTTP ${resp.status}: ${resp.body}")
+}
+
+// Runs a live EventSub WebSocket-over-TLS session using cdj_tls.WsClient.
+pub fn run_eventsub_session(
+    ws_url: str,
+    client_id: str,
+    access_token: str,
+    broadcaster_user_id: str,
+    reward_title_filter: str,
+    stop_flag: std.sync.Atomic<bool>,
+    on_status: (bool, str) -> (),
+    on_redemption: ChannelPointsRedemption -> (),
+) -> bool needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let dial_url = if (ws_url.trim().is_empty()) { DEFAULT_EVENTSUB_WS_URL } else { ws_url.trim() }
+    let connected_once = false
+
+    while (!stop_flag.load(.Acquire)) {
+        let ws = match (cdj_tls.WsClient.connect(dial_url, [], 4000)) {
+            .Ok(c) => c
+            .Err(err) => {
+                on_status(false, "EventSub connect failed: ${err}")
+                return connected_once
+            }
+        }
+        if (stop_flag.load(.Acquire)) {
+            cdj_tls.WsClient.close(move ws)
+            on_status(false, "EventSub stopped")
+            return connected_once
+        }
+        connected_once = true
+        let keepalive_ns: u64 = 25_000_000_000u64
+        let last_frame_ns = std.sys.Clock.now()
+        let subscribed = false
+        let reconnect_url = ""
+
+        while (!stop_flag.load(.Acquire)) {
+            let now_ns = std.sys.Clock.now()
+            if (now_ns > last_frame_ns && (now_ns - last_frame_ns) > keepalive_ns) {
+                cdj_tls.WsClient.close(move ws)
+                on_status(false, "EventSub keepalive timeout")
+                return true
+            }
+            match (ws.recv(250)) {
+                .Timeout => continue
+                .Ping(_) => { last_frame_ns = std.sys.Clock.now() }
+                .Pong(_) => { last_frame_ns = std.sys.Clock.now() }
+                .Binary(_) => { last_frame_ns = std.sys.Clock.now() }
+                .Closed(reason) => {
+                    cdj_tls.WsClient.close(move ws)
+                    on_status(false, "EventSub disconnected: ${reason}")
+                    return true
+                }
+                .Error(err) => {
+                    cdj_tls.WsClient.close(move ws)
+                    on_status(false, "EventSub error: ${err}")
+                    return true
+                }
+                .Text(raw) => {
+                    last_frame_ns = std.sys.Clock.now()
+                    match (parse_eventsub_envelope(raw)) {
+                        .Welcome { session_id, keepalive_sec } => {
+                            keepalive_ns = (keepalive_sec + 15).to_u64() * 1_000_000_000u64
+                            if (!subscribed) {
+                                if (stop_flag.load(.Acquire)) {
+                                    break
+                                }
+                                subscribed = true
+                                match (create_redemption_subscription(client_id, access_token, session_id, broadcaster_user_id)) {
+                                    .Ok(()) => on_status(true, "EventSub listening for Channel Points redemptions")
+                                    .Err(e) => on_status(false, "EventSub subscribe failed: ${e}")
+                                }
+                            }
+                        }
+                        .Keepalive => ()
+                        .Reconnect(rurl) => {
+                            reconnect_url = rurl
+                            break
+                        }
+                        .Revocation(sub_t) => {
+                            on_status(false, "EventSub subscription revoked: ${sub_t}")
+                        }
+                        .Redemption(red) => {
+                            if (matches_reward_title(reward_title_filter, red.reward_title)) {
+                                on_redemption(red)
+                            }
+                        }
+                        .Ignored => ()
+                    }
+                }
+            }
+        }
+        cdj_tls.WsClient.close(move ws)
+        if (!reconnect_url.is_empty()) {
+            dial_url = reconnect_url
+            continue
+        }
+        break
+    }
+    connected_once
+}

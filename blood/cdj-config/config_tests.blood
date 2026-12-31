@@ -1,0 +1,164 @@
+namespace cdj_config
+
+test "track duration formatting and PR13 metadata" {
+    let t = Track {
+        id: "abc123",
+        title: "Test Track",
+        artist: "Test Artist",
+        duration_ms: 215000,
+        origin_platform: "twitch",
+        origin_channel: "mrpoundsign",
+        origin_user_id: "42",
+        origin_display_name: "Alice",
+        origin_message_id: "msg-1",
+        origin_reward_id: "rwd-1",
+        origin_reward_title: "Song Request",
+        origin_redemption_id: "red-1",
+        request_query: "test query",
+    }
+    assert t.duration_string() == "03:35"
+    assert format_time_ms(0) == "00:00"
+    assert format_time_ms(-5000) == "00:00"
+    assert format_time_ms(3661000) == "01:01:01"
+
+    let json = std.json.encode(t)
+    assert json.contains("\"origin_platform\":\"twitch\"")
+    assert json.contains("\"origin_redemption_id\":\"red-1\"")
+    assert json.contains("\"request_query\":\"test query\"")
+
+    let decoded: Track = std.json.decode(json)?
+    assert decoded.id == "abc123"
+    assert decoded.origin_channel == "mrpoundsign"
+    assert decoded.origin_user_id == "42"
+    assert decoded.origin_display_name == "Alice"
+    assert decoded.origin_message_id == "msg-1"
+    assert decoded.origin_reward_id == "rwd-1"
+    assert decoded.origin_reward_title == "Song Request"
+    assert decoded.origin_redemption_id == "red-1"
+    assert decoded.request_query == "test query"
+}
+
+test "default config and JSON round-trip" {
+    let cfg = default_config()
+    assert cfg.accepting_requests
+    assert cfg.request_mode == REQUEST_MODE_FREE
+    assert cfg.queue_limit == 20
+    assert max_free_duration_ms(cfg) == 420000
+    assert cfg.web_server.host == "127.0.0.1"
+    assert cfg.web_server.port == 8766
+    assert cfg.twitch.client_id == DEFAULT_TWITCH_CLIENT_ID
+    assert cfg.update.check_on_startup
+    assert cfg.banned_tags.len() == 2
+
+    cfg.twitch.channel = "mychannel"
+    cfg.max_free_duration_seconds = 30
+    assert max_free_duration_ms(cfg) == 450000
+
+    let encoded = encode_config(cfg)
+    assert encoded.contains("\"accepting_requests\"")
+    assert encoded.contains("\"mychannel\"")
+    let decoded = decode_config(encoded)?
+    assert decoded.twitch.channel == "mychannel"
+    assert decoded.max_free_duration_seconds == 30
+    assert decoded.web_server.port == 8766
+}
+
+test "normalize_defaults repairs zeroed web_server fields" {
+    let raw = "{\"web_server\":{\"port\":0,\"host\":\"\",\"overlay_position\":\"\",\"overlay_scale\":0,\"overlay_display_mode\":\"\",\"overlay_accent_color\":\"\",\"overlay_bg_opacity\":0}}"
+    let cfg = decode_config(raw)?
+    assert cfg.web_server.port == DEFAULT_WS_PORT
+    assert cfg.web_server.host == DEFAULT_WS_HOST
+    assert cfg.web_server.overlay_position == "Bottom-Left"
+    assert cfg.web_server.overlay_scale == 100
+    assert cfg.web_server.overlay_display_mode == "While Playing"
+    assert cfg.web_server.overlay_accent_color == "#6C5CE7"
+    assert cfg.web_server.overlay_bg_opacity == 90
+}
+
+test "ban blacklist tag and role hierarchy checks" {
+    let cfg = default_config()
+    cfg.banned_users.push("@TrollUser")
+    cfg.video_blacklist.push("badVid99")
+    assert is_user_banned(cfg, "trolluser")
+    assert is_user_banned(cfg, "@TROLLUSER")
+    assert !is_user_banned(cfg, "gooduser")
+
+    assert is_video_blacklisted(cfg, "badVid99", "")
+    assert is_video_blacklisted(cfg, "other", "https://youtube.com/watch?v=badVid99")
+    assert !is_video_blacklisted(cfg, "good123", "https://youtube.com/watch?v=good123")
+
+    let (banned, matched) = has_banned_tag(cfg, ["rock", "MEGA TROLL mix"])
+    assert banned
+    assert matched == "troll"
+    let (banned2, _) = has_banned_tag(cfg, ["indie", "chill"])
+    assert !banned2
+
+    assert user_level_rank("broadcaster") == 500
+    assert user_level_rank("mod") == 400
+    assert user_level_rank("moderator") == 400
+    assert user_level_rank("vip") == 300
+    assert user_level_rank("sub") == 200
+    assert user_level_rank("subscriber") == 200
+    assert user_level_rank("regular") == 100
+    assert user_level_rank("everyone") == 0
+
+    assert meets_user_level(["regular"], USER_LEVEL_EVERYONE)
+    assert !meets_user_level(["regular"], USER_LEVEL_SUBSCRIBER)
+    assert meets_user_level(["regular", "sub"], USER_LEVEL_SUBSCRIBER)
+    assert meets_user_level(["mod"], USER_LEVEL_VIP)
+    assert !meets_user_level(["mod"], USER_LEVEL_BROADCASTER)
+}
+
+test "save_to load_from and legacy migration in TempDir" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cdj-cfg-")?
+        defer tmp.close()?
+        let base = tmp.path()
+        let path = std.path.join(base, "sub/config.json")
+
+        let cfg = default_config()
+        cfg.queue_limit = 42
+        cfg.twitch.channel = "testchan"
+        save_to(path, cfg)?
+
+        let loaded = load_from(path)?
+        assert loaded.queue_limit == 42
+        assert loaded.twitch.channel == "testchan"
+
+        // Legacy migration test
+        let legacy_dir = std.path.join(base, "legacy/CrowdDJ")
+        let dest_dir = std.path.join(base, "migrated")
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        std.sys.write_text(std.path.join(legacy_dir, "config.json"), "{\"queue_limit\":77}")?
+        std.sys.write_text(std.path.join(legacy_dir, "backup_playlist.json"), "[]")?
+
+        let migrated = migrate_legacy_config(std.path.join(base, "legacy"), dest_dir)
+        assert migrated is .Some(_)
+        if migrated is .Some(mcfg) {
+            assert mcfg.queue_limit == 77
+        }
+        assert std.sys.Fs.exists(std.path.join(dest_dir, "backup_playlist.json"))?
+    }
+}
+
+test "logger formatting and rotation in TempDir" {
+    let line = format_log_line("info", "player", "started track", 1700000000123)
+    assert line.contains("[INFO]")
+    assert line.contains("[player]")
+    assert line.contains("started track")
+    assert line.contains(".123Z")
+    assert line.ends_with("\n")
+
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cdj-log-")?
+        defer tmp.close()?
+        let log_path = std.path.join(tmp.path(), "logs/crowddj.log")
+        let lcfg = LogConfig { path: log_path.clone(), max_bytes: 80u64, max_backups: 2u64 }
+        append_line(lcfg, "info", "a", "first log line that is fairly long to trigger rotation", 1700000000000)?
+        append_line(lcfg, "warn", "b", "second log line that triggers rotation", 1700000001000)?
+        append_line(lcfg, "error", "c", "third log line after rotation", 1700000002000)?
+        assert std.sys.Fs.exists("$log_path.1")?
+        let content = std.sys.Fs.read_text(log_path)?
+        assert content.contains("third log line")
+    }
+}

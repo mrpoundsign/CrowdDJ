@@ -1,0 +1,1699 @@
+namespace cdj_desktop
+
+// CrowdDJ Native Desktop App (Blood v0.0.28 + pkg/ui).
+// CLI Modes:
+//   (none)              -> Launch native desktop GUI window (1280x860 dark theme)
+//   --towncrier-plugin  -> Run headlessly as a TownCrier Native Subprocess Plugin (TCRP)
+//   --screenshot <dir>  -> Render all 7 deterministic docshots as PNG files (1280x860)
+//   --smoke             -> Headless offline end-to-end verification across core subsystems
+//   --smoke-net         -> Live network end-to-end verification (Twitch OAuth/IRC, YT resolve, audio decode, WebView2)
+
+pub fn draw_desktop(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(cdj_kit.bg()) })
+    v.key(.Escape, ui.Mods {}, .HandleEscape)
+    v.key(.F { n: 12 }, ui.Mods {}, .Tick)
+
+    v.stack("root", ui.Box.fill().with_style(root_st)) { mut v =>
+        // Mount dropdown backdrop FIRST inside root v.stack so overlay:true z-orders
+        // ABOVE main content and BELOW open dropdown menus!
+        cdj_kit.dropdown_backdrop(mut v, "dd_backdrop", any_dropdown_open(s), .CloseDropdowns)
+
+        v.col("shell", ui.Box.fill()) { mut v =>
+            draw_header_and_nav(s, mut v)
+            v.col("body", ui.Box.fill()) { mut v =>
+                match (s.active_tab) {
+                    .Player => draw_player_view(s, mut v)
+                    .Settings => draw_settings_view(s, mut v)
+                    .Connections => draw_connections_view(s, mut v)
+                    .Simulator => draw_simulator_view(s, mut v)
+                    .Overlays => draw_overlays_view(s, mut v)
+                }
+            }
+            draw_bottom_player_bar(s, mut v)
+        }
+
+        // Modals
+        cdj_kit.confirm_modal(
+            mut v,
+            "clear_bak_modal",
+            s.confirm_clear_backup,
+            "Clear Backup Playlist?",
+            "This removes all tracks from your local backup playlist database. This action cannot be undone.",
+            "Clear All Tracks",
+            .CancelClearBackupModal,
+            .ConfirmClearBackup,
+        )
+
+        cdj_kit.modal(
+            mut v,
+            "help_modal",
+            s.help_modal_open,
+            "CrowdDJ Approval & Queue Guide",
+            460.0,
+            .ToggleHelpModal,
+        ) { mut v =>
+            let body_st = cdj_kit.st_body(mut v)
+            let muted_st = cdj_kit.st_muted(mut v)
+            v.text("h1", "When 'Approve requests first' is enabled, free viewer song requests enter PENDING APPROVAL so you or a moderator can Approve, Reject, or Ban before they join Up Next.", body_st)
+            v.text("h2", "Paid / Channel Points requests and streamer quick-adds go directly into Up Next.", muted_st)
+            v.row("h_btns", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.space()
+                cdj_kit.btn(mut v, "h_ok", "Got it", .Primary, .None, false, .ToggleHelpModal)
+            }
+        }
+
+        // Toast
+        if (!s.toast_msg.is_empty()) {
+            cdj_kit.toast(mut v, "toast", s.toast_msg, s.toast_is_err, .DismissToast)
+        }
+    }
+}
+
+pub fn on_desktop(mut s: AppState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    apply_msg(mut s, move msg)
+    move cmds
+}
+
+fn out_line(msg: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${msg}\n").view_of())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn save_shot_png(
+    mut sh: ui.Window,
+    s: AppState,
+    out_dir: str,
+    name: str,
+    width: u64,
+    height: u64,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let w = ui.Scene.open<DesktopMsg>(2048, width.to_f32(), height.to_f32())
+    defer w.close()
+    let _ = w.step_host_with(s, mut sh, draw_desktop)
+    let us = sh.flush_sync(w.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+    let nbytes = width * height * 4u64
+    let px: buf<u8> = std.buf.filled<u8>(nbytes, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+        sh.read_pixels(mut dst)
+    }
+    if (got != nbytes) {
+        out_line("SCREENSHOT_READ_FAIL: ${name} got=${got} expected=${nbytes}")
+        return false
+    }
+    // Convert BGRA framebuffer to RGBA for image.png_encode
+    let rgba: Vec<u8> = Vec.with_capacity(nbytes)
+    let total_px = width * height
+    for i: u64 in 0..total_px {
+        let off = i * 4u64
+        rgba.push(px[off + 2u64])
+        rgba.push(px[off + 1u64])
+        rgba.push(px[off + 0u64])
+        rgba.push(255u8)
+    }
+    let img = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: rgba }
+    let png_res: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.png_encode(img)?)
+    } catch { err => .Err(err) }
+    match (move png_res) {
+        .Ok(png_bytes) => {
+            let path = "${out_dir}/${name}.png"
+            let wr: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.write(path, png_bytes)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            match (wr) {
+                .Ok(()) => {
+                    out_line("SCREENSHOT_OK: ${path} (${width}x${height}, us=${us})")
+                    true
+                }
+                .Err(_) => {
+                    out_line("SCREENSHOT_WRITE_FAIL: ${path}")
+                    false
+                }
+            }
+        }
+        .Err(_) => {
+            out_line("SCREENSHOT_PNG_ENCODE_FAIL: ${name}")
+            false
+        }
+    }
+}
+
+pub fn run_screenshots(out_dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let width: u64 = 1280u64
+    let height: u64 = 860u64
+    let sh = ui.Window.open(width.to_f32(), height.to_f32(), "CrowdDJ-shot", .Dark, .Headless { scale: .Scale1x })
+    if (!sh.is_open()) {
+        out_line("SCREENSHOT_FAIL: headless window failed to open")
+        return 2u8
+    }
+    defer sh.close()
+
+    let s = docshots_fixture()
+    let ok = true
+
+    s.active_tab = .Player
+    s.player_sub = .Queue
+    ok = save_shot_png(mut sh, s, out_dir, "player-queue", width, height) && ok
+
+    s.player_sub = .History
+    ok = save_shot_png(mut sh, s, out_dir, "player-history", width, height) && ok
+
+    s.player_sub = .Unplayable
+    ok = save_shot_png(mut sh, s, out_dir, "player-unplayable", width, height) && ok
+
+    s.active_tab = .Settings
+    ok = save_shot_png(mut sh, s, out_dir, "settings", width, height) && ok
+
+    s.active_tab = .Connections
+    ok = save_shot_png(mut sh, s, out_dir, "connections", width, height) && ok
+
+    s.active_tab = .Simulator
+    ok = save_shot_png(mut sh, s, out_dir, "simulator", width, height) && ok
+
+    s.active_tab = .Overlays
+    ok = save_shot_png(mut sh, s, out_dir, "overlays-integrations", width, height) && ok
+
+    if (ok) { 0u8 } else { 1u8 }
+}
+
+pub fn run_smoke() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
+} {
+    out_line("SMOKE_START: CrowdDJ Blood v${cdj_config.version()}")
+
+    // 1. Config round-trip in TempDir
+    let tmp_res: Result<std.r#test.TempDir, std.sys.IoError> = try {
+        .Ok(std.r#test.TempDir.with_prefix("cdj-smoke-")?)
+    } catch { err => .Err(err) }
+    let .Ok(tmp) = tmp_res else {
+        out_line("SMOKE_FAIL: TempDir")
+        return 1u8
+    }
+    let tmp_dir = tmp.path()
+    let cfg_path = std.path.join(tmp_dir, "config.json")
+    let cfg = cdj_config.default_config()
+    cfg.queue_limit = 42
+    cfg.volume = 0.65
+    let cfg_ok = try {
+        cdj_config.save_to(cfg_path, cfg)?
+        let loaded = cdj_config.load_from(cfg_path)?
+        loaded.queue_limit == 42 && loaded.volume == 0.65
+    } catch {
+        std.sys.IoError { .. } => false
+        std.json.Bad { .. } => false
+        std.Malformed { .. } => false
+    }
+    if (!cfg_ok) {
+        let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        out_line("SMOKE_FAIL: config round-trip")
+        return 1u8
+    }
+    out_line("SMOKE_OK: config round-trip")
+
+    // 2. Queue + filter + SQLite PlaylistDB round-trip
+    let db_path = std.path.join(tmp_dir, "crowddj.db")
+    let db_res: Result<cdj_media.PlaylistDB, cdj_media.PlaylistDbError> = try {
+        .Ok(cdj_media.PlaylistDB.open_at(db_path)?)
+    } catch { err => .Err(err) }
+    let .Ok(db) = db_res else {
+        let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        out_line("SMOKE_FAIL: PlaylistDB open")
+        return 1u8
+    }
+    let sample_tr = cdj_config.Track {
+        id: "smoke-1"
+        title: "Smoke Track"
+        artist: "CrowdDJ"
+        duration_ms: 180000
+        webpage_url: "https://www.youtube.com/watch?v=smoke-1"
+        category: "Music"
+    }
+    let filt = cdj_platform.evaluate_track(sample_tr, cfg)
+    let db_ok = try {
+        db.upsert_track(sample_tr, now_unix_ms())?
+        let rows = db.list_active()?
+        filt.allowed && rows.len() == 1u64
+    } catch {
+        cdj_media.PlaylistDbError.OpenFailed(_) => false
+        cdj_media.PlaylistDbError.QueryFailed(_) => false
+        cdj_media.PlaylistDbError.InvalidTrack(_) => false
+        cdj_media.PlaylistDbError.IoFailed(_) => false
+    }
+    db.close()
+    if (!db_ok) {
+        let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        out_line("SMOKE_FAIL: PlaylistDB + filter")
+        return 1u8
+    }
+    out_line("SMOKE_OK: queue + filter + PlaylistDB")
+
+    // 3. CommandProcessor
+    let s = live_init(cdj_config.clone_config(cfg))
+    apply_msg(mut s, .RunQuickSim("!sr Queen"))
+    if (s.sim_log.len() < 2u64) {
+        let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        out_line("SMOKE_FAIL: CommandProcessor")
+        return 1u8
+    }
+    out_line("SMOKE_OK: CommandProcessor")
+
+    // 4. Audio chime synthesis & volume 0% silence
+    let chime = cdj_audio.synthesize_test_chime()
+    let out_buf: Vec<f32> = Vec.filled(16u64, 1.0f32)
+    let ring: Vec<f32> = Vec.filled(8u64, 1.0f32)
+    let ring_pos: u64 = 0u64
+    let _ = {
+        let out_sl: [f32] = out_buf.items.slice_mut(0u64, 16u64)
+        let ring_sl: [f32] = ring.items.slice_mut(0u64, 8u64)
+        cdj_audio.apply_gain_and_record(chime.view_of()[0u64..16u64], 0.0f32, false, 1.0f32, mut ring_sl, mut ring_pos, mut out_sl)
+    }
+    let all_zero = true
+    for i in 0..out_buf.len() {
+        if (out_buf[i] != 0.0f32) { all_zero = false }
+    }
+    if (chime.len() == 0u64 || !all_zero) {
+        let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        out_line("SMOKE_FAIL: audio chime / volume 0% silence")
+        return 1u8
+    }
+    out_line("SMOKE_OK: audio chime & volume 0% silence")
+
+    // 5. cdj_ws loopback /api/state handler check
+    let ws_st = cdj_ws.WsServerState.new(cdj_config.clone_config(cfg))
+    let resp = cdj_ws.handle_http_request(mut ws_st, cdj_ws.HttpRequest { method: "GET", path: "/api/state" })
+    if (resp.status_code != 200) {
+        let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        out_line("SMOKE_FAIL: cdj_ws /api/state status=${resp.status_code}")
+        return 1u8
+    }
+    out_line("SMOKE_OK: cdj_ws /api/state")
+
+    // 6. cdj_plugin TCRP preamble encode/decode & manifest check
+    let pre = cdj_plugin.encode_preamble(cdj_plugin.ABI_MAJOR, cdj_plugin.MIN_HOST_MINOR, "smoke-tok") catch {
+        cdj_plugin.TcrpError.Truncated => []
+        cdj_plugin.TcrpError.BadMagic => []
+        cdj_plugin.TcrpError.PayloadTooLarge => []
+        cdj_plugin.TcrpError.TokenTooLong => []
+        cdj_plugin.TcrpError.MalformedAddr => []
+        cdj_plugin.TcrpError.IoFailed => []
+    }
+    let dec_ok = try {
+        let (p, _n) = cdj_plugin.decode_preamble(pre.view_of())?
+        p.token == "smoke-tok"
+    } catch {
+        cdj_plugin.TcrpError.Truncated => false
+        cdj_plugin.TcrpError.BadMagic => false
+        cdj_plugin.TcrpError.PayloadTooLarge => false
+        cdj_plugin.TcrpError.TokenTooLong => false
+        cdj_plugin.TcrpError.MalformedAddr => false
+        cdj_plugin.TcrpError.IoFailed => false
+    }
+    let plug = cdj_plugin.CrowdDJPlugin.with_default_config()
+    let man = plug.manifest()
+    if (!dec_ok || man.triggers.len() != 16u64 || man.subscribed_events.len() != 2u64) {
+        let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        out_line("SMOKE_FAIL: cdj_plugin TCRP/manifest")
+        return 1u8
+    }
+    out_line("SMOKE_OK: cdj_plugin TCRP & manifest (${man.triggers.len()} triggers)")
+
+    let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+    out_line("SMOKE_PASS")
+    0u8
+}
+
+fn open_winmm_probe(name: str) -> bool needs { cdj_audio.WinAudioSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(name) catch {
+            std.Malformed { .. } => return false
+        }
+        cdj_audio.WinAudioSys.open(cs, cdj_audio.SAMPLE_RATE) != 0
+    }
+}
+
+pub fn run_smoke_net() -> u8 needs {
+    cdj_tls.TlsSys, cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys, cdj_ytauth.WebViewSys,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock,
+} {
+    out_line("SMOKE_NET_START: CrowdDJ Blood v${cdj_config.version()}")
+    let all_ok = true
+
+    // 1. Twitch OAuth Device Code flow
+    match (cdj_platform.request_device_code("", "")) {
+        .Ok(dc) => {
+            if (!dc.user_code.is_empty()) {
+                out_line("SMOKE_NET_TWITCH_OAUTH: PASS (code_len=${dc.user_code.len()})")
+            } else {
+                out_line("SMOKE_NET_TWITCH_OAUTH: FAIL (empty user_code)")
+                all_ok = false
+            }
+        }
+        .Err(err) => {
+            out_line("SMOKE_NET_TWITCH_OAUTH: FAIL (${err})")
+            all_ok = false
+        }
+    }
+
+    // 2. Twitch TLS IRC anonymous handshake
+    match (cdj_tls.TlsLineClient.connect("irc.chat.twitch.tv", 6697u16, 10000)) {
+        .Err(err) => {
+            out_line("SMOKE_NET_TWITCH_IRC: FAIL (connect: ${err})")
+            all_ok = false
+        }
+        .Ok(irc) => {
+            let sent = irc.send_line("PASS SCHMOOPIIE") && irc.send_line("NICK justinfan58291")
+            if (!sent) {
+                irc.close()
+                out_line("SMOKE_NET_TWITCH_IRC: FAIL (send_line)")
+                all_ok = false
+            } else {
+                let got_welcome = false
+                let irc_err = ""
+                for _ in 0..24 {
+                    match (irc.read_line(5000)) {
+                        .Line(ln) => {
+                            if (ln.contains(" 001 ")) {
+                                got_welcome = true
+                                break
+                            }
+                            if (ln.starts_with("PING ")) {
+                                let _ = irc.send_line("PONG :tmi.twitch.tv")
+                            }
+                        }
+                        .Timeout => { continue }
+                        .Closed(e) => {
+                            irc_err = if (e.is_empty()) { "connection closed before 001" } else { e }
+                            break
+                        }
+                    }
+                }
+                irc.close()
+                if (got_welcome) {
+                    out_line("SMOKE_NET_TWITCH_IRC: PASS (001 Welcome)")
+                } else {
+                    out_line("SMOKE_NET_TWITCH_IRC: FAIL (${irc_err})")
+                    all_ok = false
+                }
+            }
+        }
+    }
+
+    // 3. YouTube resolve + stream URL + 4. Audio decode probe
+    let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+    let yt_ok = false
+    let stream_opt: Option<cdj_ytauth.AudioStreamResult> = .None
+    match (cdj_media.resolve_playable_track("dQw4w9WgXcQ", false, [], prefer_aac, now_unix_sec(), now_unix_ms())) {
+        .Err(err) => {
+            out_line("SMOKE_NET_YOUTUBE_RESOLVE: FAIL (resolve: ${err})")
+            all_ok = false
+        }
+        .Ok((tr, _fmt)) => {
+            if (tr.title.is_empty()) {
+                out_line("SMOKE_NET_YOUTUBE_RESOLVE: FAIL (empty title)")
+                all_ok = false
+            } else {
+                let cfg_dir_opt: Option<str> = try { .Some(cdj_config.config_dir()?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let wv_dir = match (cfg_dir_opt) {
+                    .Some(d) => std.path.join(d, "webview2-smoke")
+                    .None => ""
+                }
+                match (cdj_media.resolve_audio_stream_for_video("dQw4w9WgXcQ", [], prefer_aac, wv_dir, now_unix_sec(), now_unix_ms())) {
+                    .Ok(sr) => {
+                        yt_ok = true
+                        out_line("SMOKE_NET_YOUTUBE_RESOLVE: PASS (title=\"${tr.title}\", prefer_aac=${prefer_aac})")
+                        stream_opt = .Some(sr)
+                    }
+                    .Err(err) => {
+                        out_line("SMOKE_NET_YOUTUBE_RESOLVE: FAIL (stream: ${err})")
+                        all_ok = false
+                    }
+                }
+            }
+        }
+    }
+
+    if (yt_ok) {
+        if (stream_opt is .Some(sr)) {
+            match (cdj_media.fetch_audio_bytes(sr, 4_194_304u64)) {
+                .Err(err) => {
+                    out_line("SMOKE_NET_AUDIO_DECODE: FAIL (fetch: ${err})")
+                    all_ok = false
+                }
+                .Ok(bytes) => {
+                    let tmp_res: Result<std.r#test.TempDir, std.sys.IoError> = try {
+                        .Ok(std.r#test.TempDir.with_prefix("cdj-smokenet-")?)
+                    } catch { err => .Err(err) }
+                    let probe_res = match (move tmp_res) {
+                        .Ok(td) => {
+                            let p = std.path.join(td.path(), "probe.bin")
+                            let r = cdj_audio.decode_audio_probe(bytes.view_of(), p)
+                            let _ = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
+                            r
+                        }
+                        .Err(_) => cdj_audio.decode_audio_probe(bytes.view_of(), "")
+                    }
+                    match (probe_res) {
+                        .Ok(nf) => {
+                            if (nf >= 1024u64) {
+                                out_line("SMOKE_NET_AUDIO_DECODE: PASS (bytes=${bytes.len()}, pcm_floats=${nf})")
+                            } else {
+                                out_line("SMOKE_NET_AUDIO_DECODE: FAIL (only ${nf} pcm floats)")
+                                all_ok = false
+                            }
+                        }
+                        .Err(err) => {
+                            out_line("SMOKE_NET_AUDIO_DECODE: FAIL (decode: ${err}, bytes=${bytes.len()})")
+                            all_ok = false
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        out_line("SMOKE_NET_AUDIO_DECODE: FAIL (skipped — YouTube resolve failed)")
+        all_ok = false
+    }
+
+    // 4b. WinMM audio device open/silence probe (Windows only)
+    if (cdj_audio.WinAudioSys.available() != 0) {
+        let winmm_ok = true
+        let default_ok = open_winmm_probe("Default Audio Device")
+        if (!default_ok) {
+            out_line("SMOKE_NET_WINMM: FAIL (default: ${cdj_audio.winaudio_last_error_str()})")
+            winmm_ok = false
+        } else {
+            let info = cdj_audio.winaudio_active_info_str()
+            let silence: Vec<f32> = Vec.filled(4800u64, 0.0f32)
+            let _ = cdj_audio.WinAudioSys.clear_abort()
+            let wrote = cdj_audio.WinAudioSys.write_f32(silence.view_of(), 4800) != 0
+            let _ = cdj_audio.WinAudioSys.drain()
+            let _ = cdj_audio.WinAudioSys.close()
+            if (!wrote) {
+                out_line("SMOKE_NET_WINMM: FAIL (write default: ${cdj_audio.winaudio_last_error_str()})")
+                winmm_ok = false
+            } else {
+                let (cfg, _cfg_path) = load_or_default_config()
+                let cfg_dev = cfg.audio_device_name.trim()
+                if (!cfg_dev.is_empty() && cfg_dev != "Default Audio Device") {
+                    let cfg_ok = open_winmm_probe(cfg_dev)
+                    if (!cfg_ok) {
+                        out_line("SMOKE_NET_WINMM: FAIL (cfg dev \"${cfg_dev}\": ${cdj_audio.winaudio_last_error_str()})")
+                        winmm_ok = false
+                    } else {
+                        let cfg_info = cdj_audio.winaudio_active_info_str()
+                        let _ = cdj_audio.WinAudioSys.clear_abort()
+                        let cw = cdj_audio.WinAudioSys.write_f32(silence.view_of(), 4800) != 0
+                        // Concurrent isolated one-shot chime while g_hwo is actively open!
+                        let chime_res = cdj_audio.winaudio_play_chime_oneshot(cfg_dev, silence.view_of())
+                        let _ = cdj_audio.WinAudioSys.drain()
+                        let _ = cdj_audio.WinAudioSys.close()
+                        if (!cw) {
+                            out_line("SMOKE_NET_WINMM: FAIL (write cfg dev: ${cdj_audio.winaudio_last_error_str()})")
+                            winmm_ok = false
+                        } else {
+                            match (chime_res) {
+                                .Ok(ch_info) => out_line("SMOKE_NET_WINMM: PASS (default=[${info}], cfg=[${cfg_info}], concurrent_chime=[${ch_info}])")
+                                .Err(ch_err) => {
+                                    out_line("SMOKE_NET_WINMM: FAIL (concurrent chime: ${ch_err})")
+                                    winmm_ok = false
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    out_line("SMOKE_NET_WINMM: PASS (${info})")
+                }
+            }
+        }
+        if (!winmm_ok) { all_ok = false }
+    } else {
+        out_line("SMOKE_NET_WINMM: PASS (skipped — non-Windows)")
+    }
+
+    // 5. WebView2 availability
+    let wv_avail = cdj_ytauth.webview_available()
+    if (wv_avail) {
+        out_line("SMOKE_NET_WEBVIEW2: PASS (available=true)")
+    } else {
+        let wv_err = cdj_ytauth.webview_last_error()
+        out_line("SMOKE_NET_WEBVIEW2: FAIL (available=false, err=\"${wv_err}\")")
+        all_ok = false
+    }
+
+    // 6. Thumbnail fetch & decode probe (mqdefault.jpg + webp native decode report)
+    let webp_note = match (cdj_tls.http_request_bytes_with_timeout("GET", "https://i.ytimg.com/vi_webp/dQw4w9WgXcQ/sddefault.webp", [], "", 6000)) {
+        .Ok(wr) => if (wr.status >= 200 && wr.status < 300 && decode_thumb_to_rgba(wr.body.view_of(), THUMB_UI_SIZE) is .Some(_)) {
+            "webp=native"
+        } else {
+            "webp=fallback"
+        }
+        .Err(_) => "webp=err"
+    }
+    match (cdj_tls.http_request_bytes_with_timeout("GET", "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg", [], "", 6000)) {
+        .Err(err) => {
+            out_line("SMOKE_NET_THUMB: FAIL (fetch: ${err}, ${webp_note})")
+            all_ok = false
+        }
+        .Ok(resp) => {
+            if (resp.status < 200 || resp.status >= 300) {
+                out_line("SMOKE_NET_THUMB: FAIL (HTTP ${resp.status}, ${webp_note})")
+                all_ok = false
+            } else {
+                match (decode_thumb_to_rgba(resp.body.view_of(), THUMB_UI_SIZE)) {
+                    .Some(rgba) => {
+                        let expected = (THUMB_UI_SIZE * THUMB_UI_SIZE * 4u32).to_u64()
+                        if (rgba.len() == expected) {
+                            out_line("SMOKE_NET_THUMB: PASS (bytes=${resp.body.len()}, rgba=${rgba.len()}, ${webp_note})")
+                        } else {
+                            out_line("SMOKE_NET_THUMB: FAIL (rgba=${rgba.len()} expected=${expected}, ${webp_note})")
+                            all_ok = false
+                        }
+                    }
+                    .None => {
+                        out_line("SMOKE_NET_THUMB: FAIL (decode failed, bytes=${resp.body.len()}, ${webp_note})")
+                        all_ok = false
+                    }
+                }
+            }
+        }
+    }
+
+    // 6b. Read-only Go secrets.json probe (never mutates CredMan/keyring)
+    let smoke_cfg_dir_opt: Option<str> = try { .Some(cdj_config.config_dir()?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let smoke_cfg_dir = smoke_cfg_dir_opt ?? ""
+    let smoke_secrets_path = if (!smoke_cfg_dir.is_empty()) {
+        std.path.join(smoke_cfg_dir, "secrets.json")
+    } else {
+        ""
+    }
+    let (sabr_cookies, has_secrets_file, secrets_signed_in) = read_go_secrets_yt_cookies(smoke_secrets_path)
+    if (has_secrets_file) {
+        out_line("SMOKE_NET_SECRETS: PASS (yt_cookies=${sabr_cookies.len()}, signed_in=${secrets_signed_in})")
+    } else {
+        out_line("SMOKE_NET_SECRETS: SKIP (no secrets.json)")
+    }
+
+    // 7. Live streaming SABR compressed AAC + forward/backward seek probe (Windows w/ WebView2 only)
+    if (cdj_audio.WinAudioSys.available() != 0 && wv_avail) {
+        let sabr_wv_dir = if (!smoke_cfg_dir.is_empty()) {
+            std.path.join(smoke_cfg_dir, "webview2")
+        } else {
+            ""
+        }
+        let sabr_stop = std.sync.Atomic.new(false)
+        let t_sabr0 = now_unix_ms()
+        let sabr_demux = cdj_audio.StreamingMp4AacDemuxer.new()
+        let sabr_aus: Vec<Vec<u8>> = []
+        let sabr_comp_bytes: u64 = 0u64
+        let sabr_ttfa_ms: i64 = -1
+        let sabr_res = cdj_media.resolve_and_stream_audio_abortable(
+            "VEQQYC_bfk4",
+            sabr_cookies.view_of(),
+            prefer_aac,
+            sabr_wv_dir,
+            sabr_stop,
+            now_unix_sec(),
+            now_unix_ms(),
+        ) { chunk =>
+            let aus = sabr_demux.feed(chunk)
+            if (!aus.is_empty()) {
+                if (sabr_ttfa_ms < 0) {
+                    sabr_ttfa_ms = now_unix_ms() - t_sabr0
+                }
+                for au in aus {
+                    sabr_comp_bytes += au.len()
+                    sabr_aus.push(copy_u8_slice(au.view_of()))
+                }
+            }
+            sabr_aus.len() < 150u64
+        }
+        match (sabr_res) {
+            .Err(err) => {
+                out_line("SMOKE_NET_SABR: FAIL (${err}, ms=${now_unix_ms() - t_sabr0})")
+                all_ok = false
+            }
+            .Ok(sabr_summary) => {
+                if (!sabr_demux.has_moov() || sabr_aus.len() < 120u64) {
+                    out_line("SMOKE_NET_SABR: FAIL (only ${sabr_aus.len()} aus, moov=${sabr_demux.has_moov()}, ${sabr_summary})")
+                    all_ok = false
+                } else {
+                    let s_sr = if (sabr_demux.sample_rate() > 0) { sabr_demux.sample_rate() } else { 44100 }
+                    let s_ch = if (sabr_demux.channels() > 0) { sabr_demux.channels() } else { 2 }
+                    let s_asc = sabr_demux.audio_specific_cfg()
+                    if (cdj_audio.AudioCodecSys.mf_aac_open(s_sr, s_ch, s_asc.view_of(), s_asc.len().to_i32()) == 0) {
+                        out_line("SMOKE_NET_SABR: FAIL (mf_aac_open failed)")
+                        all_ok = false
+                    } else {
+                        let s_scratch: Vec<f32> = Vec.filled(65536u64, 0.0f32)
+                        let s_out_sr = s_sr
+                        let s_out_ch = s_ch
+                        let init_floats: u64 = 0u64
+                        for i in 0u64..10u64 {
+                            init_floats += cdj_audio.decode_single_aac_au_to_48k_stereo(sabr_aus[i].view_of(), mut s_scratch, mut s_out_sr, mut s_out_ch).len()
+                        }
+                        let _ = cdj_audio.AudioCodecSys.mf_aac_flush()
+                        for i in 98u64..100u64 {
+                            let _ = cdj_audio.decode_single_aac_au_to_48k_stereo(sabr_aus[i].view_of(), mut s_scratch, mut s_out_sr, mut s_out_ch)
+                        }
+                        let fwd_floats: u64 = 0u64
+                        for i in 100u64..106u64 {
+                            fwd_floats += cdj_audio.decode_single_aac_au_to_48k_stereo(sabr_aus[i].view_of(), mut s_scratch, mut s_out_sr, mut s_out_ch).len()
+                        }
+                        let _ = cdj_audio.AudioCodecSys.mf_aac_flush()
+                        for i in 18u64..20u64 {
+                            let _ = cdj_audio.decode_single_aac_au_to_48k_stereo(sabr_aus[i].view_of(), mut s_scratch, mut s_out_sr, mut s_out_ch)
+                        }
+                        let back_floats: u64 = 0u64
+                        for i in 20u64..26u64 {
+                            back_floats += cdj_audio.decode_single_aac_au_to_48k_stereo(sabr_aus[i].view_of(), mut s_scratch, mut s_out_sr, mut s_out_ch).len()
+                        }
+                        cdj_audio.AudioCodecSys.mf_aac_close()
+                        if (init_floats > 0u64 && fwd_floats > 0u64 && back_floats > 0u64 && sabr_ttfa_ms >= 0) {
+                            out_line("SMOKE_NET_SABR: PASS (${sabr_summary}, ttfa_ms=${sabr_ttfa_ms}, aus=${sabr_aus.len()}, compressed_bytes=${sabr_comp_bytes}, seek_fwd_floats=${fwd_floats}, seek_back_floats=${back_floats})")
+                        } else {
+                            out_line("SMOKE_NET_SABR: FAIL (init=${init_floats} fwd=${fwd_floats} back=${back_floats} ttfa_ms=${sabr_ttfa_ms})")
+                            all_ok = false
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        out_line("SMOKE_NET_SABR: SKIP (non-Windows or WebView2 unavailable)")
+    }
+
+    // 8. Live YouTube text-search + Music category probe
+    match (cdj_media.resolve_playable_track("bos stop boxer eels with strings", true, sabr_cookies.view_of(), prefer_aac, now_unix_sec(), now_unix_ms())) {
+        .Ok((tr, _fmt)) => {
+            if (cdj_media.is_valid_video_id(tr.id) && !tr.title.is_empty() && cdj_media.is_music_category(tr.category)) {
+                out_line("SMOKE_NET_YOUTUBE_SEARCH: PASS (id=${tr.id}, title=\"${tr.title}\", cat=\"${tr.category}\")")
+            } else {
+                out_line("SMOKE_NET_YOUTUBE_SEARCH: FAIL (id=${tr.id}, title=\"${tr.title}\", cat=\"${tr.category}\")")
+                all_ok = false
+            }
+        }
+        .Err(err) => {
+            out_line("SMOKE_NET_YOUTUBE_SEARCH: FAIL (${err})")
+            all_ok = false
+        }
+    }
+
+    if (all_ok) {
+        out_line("SMOKE_NET_PASS")
+        0u8
+    } else {
+        out_line("SMOKE_NET_FAIL")
+        1u8
+    }
+}
+
+struct RuntimeHandles {
+    pub cfg_path: str
+    pub db_path: str
+    pub unp_path: str
+    pub webview_dir: str
+    pub play_tx: std.sync.Sink<PlayCmd>
+    pub bg_tx: std.sync.Sink<BgCmd>
+    pub thumb_tx: std.sync.Sink<ThumbCmd>
+    pub auth_tx: std.sync.Sink<AuthCmd>
+    pub tw_ctrl_tx: std.sync.Sink<Option<cdj_platform.TwitchIrcConfig>>
+    pub tw_out_tx: std.sync.Sink<str>
+    pub es_ctrl_tx: std.sync.Sink<Option<EventSubCfg>>
+    pub tw_stop: std.sync.Atomic<bool>
+    pub es_stop: std.sync.Atomic<bool>
+    pub vol_bits: std.sync.Atomic<u32>
+    pub muted_flag: std.sync.Atomic<bool>
+    pub paused_flag: std.sync.Atomic<bool>
+    pub stop_flag: std.sync.Atomic<bool>
+    pub play_abort: std.sync.Atomic<bool>
+    pub play_gen: std.sync.Atomic<u64>
+    pub seek_target_ms: std.sync.Atomic<i64>
+    pub ws_shared: std.sync.Shared<std.sync.Mutex<cdj_ws.WsServerState>>
+    pub ws_cfg_shared: std.sync.Shared<std.sync.Mutex<(bool, str, u16)>>
+    pub ws_stop_cur: std.sync.Atomic<bool>
+    pub ws_restart: std.sync.Atomic<bool>
+    pub logger: DebugLogger
+}
+
+fn start_twitch_workers(s: AppState, h: RuntimeHandles) needs { cdj_secrets.SecretsSys } {
+    let ch = cdj_platform.normalize_twitch_channel(s.cfg.twitch.channel)
+    if (ch.is_empty()) { return }
+    let tok_opt = cdj_secrets.get_secret(cdj_platform.SECRET_TWITCH_ACCESS_TOKEN)
+    let (uid, ulogin, _dname) = cdj_platform.keyring_stored_user()
+    let has_tok = tok_opt is .Some(_)
+    let tok = tok_opt ?? ""
+    let irc_cfg = cdj_platform.TwitchIrcConfig {
+        channel: ch.clone()
+        username: if (has_tok && !ulogin.is_empty()) { ulogin.clone() } else { "" }
+        oauth_token: if (has_tok) { tok.clone() } else { "" }
+    }
+    h.tw_stop.store(true, .Release)
+    let _ = h.tw_ctrl_tx.try_send(.Some(irc_cfg))
+    if (has_tok && !uid.is_empty()) {
+        h.es_stop.store(true, .Release)
+        let _ = h.es_ctrl_tx.try_send(.Some(EventSubCfg {
+            client_id: cdj_platform.effective_client_id(s.cfg.twitch.client_id)
+            access_token: tok
+            broadcaster_id: uid
+            reward_title: s.cfg.twitch.reward_title.clone()
+        }))
+    }
+}
+
+fn stop_twitch_workers(h: RuntimeHandles) {
+    h.tw_stop.store(true, .Release)
+    h.es_stop.store(true, .Release)
+    let _ = h.tw_ctrl_tx.try_send(.None)
+    let _ = h.es_ctrl_tx.try_send(.None)
+}
+
+fn send_chat_reply_if_enabled(s: AppState, h: RuntimeHandles, reply: str) {
+    if (reply.trim().is_empty()) { return }
+    if (!s.cfg.twitch.reply_in_chat || !s.twitch_oauth_linked) { return }
+    let _ = h.tw_out_tx.try_send(reply.trim())
+}
+
+fn dispatch_play_current(mut s: AppState, h: RuntimeHandles, force_restart: bool) needs { cdj_audio.WinAudioSys, cdj_ytauth.WebViewSys } {
+    if (s.queue_mgr.current_track() is .Some(tr)) {
+        if (!force_restart && s.active_playing_id == tr.id && !s.active_playing_id.is_empty()) {
+            h.paused_flag.store(false, .Release)
+            return
+        }
+        h.play_abort.store(true, .Release)
+        h.seek_target_ms.store(-1i64, .Release)
+        cdj_ytauth.cancel_webview()
+        let _ = cdj_audio.WinAudioSys.flush()
+        let next_gen = h.play_gen.fetch_add(1u64, .AcqRel) + 1u64
+        h.paused_flag.store(false, .Release)
+        s.active_playing_id = tr.id.clone()
+        let _ = h.play_tx.try_send(.Play {
+            track: cdj_config.clone_track(tr)
+            my_gen: next_gen
+            device_name: s.cfg.audio_device_name.clone()
+        })
+    }
+}
+
+fn enqueue_thumb_if_needed(mut s: AppState, thumb_tx: std.sync.Sink<ThumbCmd>, tr: cdj_config.Track) {
+    if (tr.id.is_empty() || s.thumb_requested.contains(tr.id)) { return }
+    let _ = s.thumb_requested.insert(tr.id.clone())
+    let _ = thumb_tx.try_send(.Fetch {
+        track_id: tr.id.clone()
+        url: tr.thumbnail_url.clone()
+    })
+}
+
+fn enqueue_visible_thumbs(mut s: AppState, thumb_tx: std.sync.Sink<ThumbCmd>) {
+    if (s.is_fixture) { return }
+    let snap = s.queue_mgr.snapshot()
+    if (snap.current_track is .Some(cur)) {
+        enqueue_thumb_if_needed(mut s, thumb_tx, cur)
+    }
+    for tr in snap.approval_queue {
+        enqueue_thumb_if_needed(mut s, thumb_tx, tr)
+    }
+    for tr in snap.request_queue {
+        enqueue_thumb_if_needed(mut s, thumb_tx, tr)
+    }
+    let q = std.text.ascii_lower_str(s.backup_filter.trim())
+    let limit: u64 = if (s.show_all_backup) { 500u64 } else { 40u64 }
+    let shown: u64 = 0u64
+    for tr in snap.backup_queue {
+        let ok = if (q.is_empty()) {
+            true
+        } else {
+            let hay = std.text.ascii_lower_str("${tr.title} ${tr.artist} ${tr.discovered_by}")
+            hay.contains(q)
+        }
+        if (!ok) { continue }
+        if (shown >= limit) { break }
+        shown += 1u64
+        enqueue_thumb_if_needed(mut s, thumb_tx, tr)
+    }
+    for tr in snap.history {
+        enqueue_thumb_if_needed(mut s, thumb_tx, tr)
+    }
+    for u in s.unplayable {
+        if (u.id.is_empty() || s.thumb_requested.contains(u.id)) { continue }
+        let _ = s.thumb_requested.insert(u.id.clone())
+        let _ = thumb_tx.try_send(.Fetch {
+            track_id: u.id.clone()
+            url: u.thumbnail_url.clone()
+        })
+    }
+}
+
+fn upload_pending_thumbs(mut s: AppState, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if (s.pending_thumb_uploads.is_empty()) { return false }
+    let batch = std.mem.take(mut s.pending_thumb_uploads)
+    for item in batch {
+        let tid = item.0.clone()
+        let rgba = item.1
+        let w = item.2.to_u64()
+        let h = item.3.to_u64()
+        let img_id = match (s.thumb_textures.lookup(tid)) {
+            .Some(prev_id) => ui.Window.replace_image(mut sh, prev_id, rgba.view_of(), w, h)
+            .None => ui.Window.upload_image(mut sh, rgba.view_of(), w, h)
+        }
+        let already = s.thumb_textures.contains(tid)
+        s.thumb_textures.insert(tid.clone(), img_id)
+        if (!already) {
+            s.thumb_texture_order.push(tid)
+        }
+    }
+    // Cap GPU texture cache at 512 entries (pkg/ui 0.0.27+ supports 1024 uploaded image slots), releasing oldest first.
+    while (s.thumb_texture_order.len() > 512u64) {
+        let oldest = s.thumb_texture_order[0u64].clone()
+        let next_order: Vec<str> = Vec.with_capacity(s.thumb_texture_order.len() - 1u64)
+        for i in 1u64..s.thumb_texture_order.len() {
+            next_order.push(s.thumb_texture_order[i].clone())
+        }
+        s.thumb_texture_order = next_order
+        if (s.thumb_textures.remove(oldest) is .Some(old_id)) {
+            ui.Window.release_image(mut sh, old_id)
+        }
+    }
+    true
+}
+
+fn process_pending_cmds(mut s: AppState, h: RuntimeHandles) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net,
+    cdj_audio.WinAudioSys, cdj_audio.AudioCodecSys, cdj_audio.WinShellSys,
+    cdj_secrets.SecretsSys, cdj_ytauth.WebViewSys,
+} {
+    if (s.pending_cmds.is_empty()) { return }
+    let taken = std.mem.take(mut s.pending_cmds)
+    for act in taken {
+        match (act.clone()) {
+            .SaveConfig => {
+                save_config_quiet(h.cfg_path, s.cfg)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .PlayTestChime => {
+                if (cdj_audio.WinAudioSys.available() != 0) {
+                    let _ = h.bg_tx.try_send(.PlayTestChime {
+                        vol: s.cfg.volume.to_f32()
+                        muted: s.muted
+                        device_name: s.cfg.audio_device_name.clone()
+                    })
+                } else {
+                    match (play_test_chime_now(s.cfg.volume.to_f32(), s.muted, s.cfg.audio_device_name)) {
+                        .Ok(info) => { log_info(h.logger, "audio", "Test chime OK: ${info}") }
+                        .Err(err) => {
+                            log_err(h.logger, "audio", "Test chime FAIL: ${err}")
+                            s.toast_msg = err
+                            s.toast_is_err = true
+                        }
+                    }
+                }
+            }
+            .RefreshAudioDevices => {
+                refresh_audio_devices_list(mut s)
+            }
+            .StartOrResumePlayback => {
+                dispatch_play_current(mut s, h, false)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .PausePlayback => {
+                h.paused_flag.store(true, .Release)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .StopPlayback => {
+                h.play_abort.store(true, .Release)
+                h.seek_target_ms.store(-1i64, .Release)
+                cdj_ytauth.cancel_webview()
+                let _ = cdj_audio.WinAudioSys.flush()
+                let _ = h.play_gen.fetch_add(1u64, .AcqRel)
+                h.paused_flag.store(false, .Release)
+                s.active_playing_id = ""
+                let _ = h.play_tx.try_send(.Stop)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .SkipTrack => {
+                h.seek_target_ms.store(-1i64, .Release)
+                dispatch_play_current(mut s, h, true)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .SeekRatio(r) => {
+                let target_ms: i64 = if (s.duration_ms > 0) {
+                    (s.duration_ms.to_f64() * ui.clamp01(r).to_f64()).to_i64()
+                } else {
+                    0
+                }
+                h.seek_target_ms.store(target_ms, .Release)
+                log_info(h.logger, "playback", "Seek requested target_ms=${target_ms} ratio=${r}")
+                sync_ws_state(h.ws_shared, s)
+            }
+            .SetVolume(vol) => {
+                let clamped = std.num.clamp<f32>(vol, 0.0f32, 1.0f32)
+                h.vol_bits.store(std.f32.to_bits(clamped), .Release)
+                save_config_quiet(h.cfg_path, s.cfg)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .SetMuted(m) => {
+                h.muted_flag.store(m, .Release)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .QuickAddMedia(q) => {
+                let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+                let _ = h.bg_tx.try_send(.QuickAdd {
+                    query: q
+                    limit_to_music: s.cfg.limit_to_music
+                    prefer_aac: prefer_aac
+                })
+            }
+            .SimResolveRequest { username, role, query } => {
+                let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+                let _ = h.bg_tx.try_send(.ResolveChatRequest {
+                    username: username.clone()
+                    roles: [role]
+                    query: query
+                    is_paid: false
+                    origin: cdj_platform.OriginMeta {
+                        platform: "simulator"
+                        channel: ""
+                        user_id: ""
+                        display_name: username
+                        message_id: ""
+                        reward_id: ""
+                    }
+                    limit_to_music: s.cfg.limit_to_music
+                    prefer_aac: prefer_aac
+                })
+            }
+            .PickLocalFile => {
+                if (pick_local_audio_file() is .Some(path)) {
+                    let tr_res: Result<cdj_config.Track, cdj_media.PlaylistDbError> = try {
+                        .Ok(cdj_media.local_file_track(path, now_unix_ms())?)
+                    } catch { err => .Err(err) }
+                    match (tr_res) {
+                        .Ok(tr) => {
+                            let cp = cdj_config.clone_track(tr)
+                            s.queue_mgr.add_backup_track(move cp)
+                            upsert_backup_track_db(h.db_path, tr, now_unix_ms())
+                            s.toast_msg = "Added local file \"${tr.title}\""
+                            s.toast_is_err = false
+                            sync_ws_state(h.ws_shared, s)
+                        }
+                        .Err(_) => {
+                            s.toast_msg = "Could not load selected audio file"
+                            s.toast_is_err = true
+                        }
+                    }
+                }
+            }
+            .ImportBackupPlaylist(url) => {
+                let _ = h.bg_tx.try_send(.ImportPlaylist { url: url })
+            }
+            .SaveTrackToBackup(tr) => {
+                upsert_backup_track_db(h.db_path, tr, now_unix_ms())
+                sync_ws_state(h.ws_shared, s)
+            }
+            .RemoveBackupTrack(id) => {
+                remove_backup_track_db(h.db_path, id)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .ClearBackupPlaylist => {
+                clear_backup_db(h.db_path)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .CopyText(txt) => copy_to_clipboard_os(txt)
+            .OpenUrl(url) => open_url_os(url)
+            .YtSignIn => {
+                s.yt_status_text = "Opening YouTube Music sign-in window..."
+                let _ = h.auth_tx.try_send(.YtSignIn { data_dir: h.webview_dir.clone() })
+            }
+            .YtRefresh => {
+                s.yt_status_text = "Refreshing YouTube Music session..."
+                let _ = h.auth_tx.try_send(.YtRefresh { data_dir: h.webview_dir.clone() })
+            }
+            .YtSignOut => {
+                let _ = cdj_ytauth.clear_cookie_bundle()
+            }
+            .TwitchConnectToggle => {
+                if (s.twitch_connected || s.twitch_want_connected) {
+                    s.twitch_want_connected = false
+                    s.cfg.twitch.enabled = false
+                    save_config_quiet(h.cfg_path, s.cfg)
+                    stop_twitch_workers(h)
+                    s.twitch_connected = false
+                    s.twitch_status_text = "Disconnected"
+                } else if (s.cfg.twitch.channel.trim().is_empty()) {
+                    s.toast_msg = "Enter a Twitch channel name first"
+                    s.toast_is_err = true
+                } else {
+                    s.twitch_want_connected = true
+                    s.cfg.twitch.enabled = true
+                    save_config_quiet(h.cfg_path, s.cfg)
+                    s.twitch_status_text = "Connecting to #${cdj_platform.normalize_twitch_channel(s.cfg.twitch.channel)}..."
+                    start_twitch_workers(s, h)
+                }
+            }
+            .TwitchOAuthStart => {
+                let _ = h.auth_tx.try_send(.TwitchOAuthStart { client_id: s.cfg.twitch.client_id.clone() })
+            }
+            .TwitchOAuthDisconnect => {
+                cdj_platform.keyring_clear_tokens()
+                h.es_stop.store(true, .Release)
+                let _ = h.es_ctrl_tx.try_send(.None)
+                s.toast_msg = "Disconnected Twitch OAuth"
+                s.toast_is_err = false
+            }
+            .InstallStreamDeck => {
+                let res: Result<str, std.sys.IoError> = try {
+                    .Ok(cdj_integrations.install_plugin(s.sd_plugins_dir)?)
+                } catch { err => .Err(err) }
+                match (res) {
+                    .Ok(_) => {
+                        refresh_integrations_status(mut s)
+                        s.toast_msg = "Installed Stream Deck plugin v${s.sd_version}"
+                        s.toast_is_err = false
+                    }
+                    .Err(_) => {
+                        s.toast_msg = "Failed to install Stream Deck plugin"
+                        s.toast_is_err = true
+                    }
+                }
+            }
+            .InstallTownCrierLink => {
+                let res: Result<str, std.sys.IoError> = try {
+                    .Ok(cdj_integrations.install_link(s.tc_plugin_dir, s.tc_native_dir)?)
+                } catch { err => .Err(err) }
+                match (res) {
+                    .Ok(_) => {
+                        refresh_integrations_status(mut s)
+                        s.toast_msg = "Linked CrowdDJ into TownCrier"
+                        s.toast_is_err = false
+                    }
+                    .Err(_) => {
+                        s.toast_msg = "Failed to link TownCrier"
+                        s.toast_is_err = true
+                    }
+                }
+            }
+            .RemoveTownCrierLink => {
+                let _ = try { cdj_integrations.remove_link(s.tc_native_dir)?; true } catch {
+                    std.sys.IoError { .. } => false
+                }
+                refresh_integrations_status(mut s)
+                s.toast_msg = "Removed TownCrier link"
+                s.toast_is_err = false
+            }
+            .RestartWsServer => {
+                std.sync.Shared.with_mutex(h.ws_cfg_shared) { mut c =>
+                    c = (s.cfg.web_server.enabled, s.cfg.web_server.host.clone(), s.cfg.web_server.port.to_u16())
+                }
+                h.ws_restart.store(true, .Release)
+                h.ws_stop_cur.store(true, .Release)
+                sync_ws_state(h.ws_shared, s)
+            }
+            .TriggerOverlayTestAlert => {
+                std.sync.Shared.with_mutex(h.ws_shared) { mut st =>
+                    st.test_alert_rev += 1u64
+                    st.last_test_alert_json = cdj_ws.build_test_alert_ws_message()
+                }
+            }
+            .QuitApp => {
+                h.play_abort.store(true, .Release)
+                h.seek_target_ms.store(-1i64, .Release)
+                cdj_ytauth.cancel_webview()
+                let _ = cdj_audio.WinAudioSys.flush()
+                h.stop_flag.store(true, .Release)
+            }
+        }
+    }
+}
+
+fn handle_cmd_result_side_effects(mut s: AppState, h: RuntimeHandles, res: cdj_platform.CommandResult, send_to_twitch: bool) {
+    if (!res.reply.is_empty()) {
+        push_sim_log(mut s, "[Bot Reply]: ${res.reply}")
+        if (send_to_twitch) {
+            send_chat_reply_if_enabled(s, h, res.reply)
+        }
+    }
+    if (res.action == cdj_platform.ACTION_SKIP) {
+        apply_msg(mut s, .SkipTrack)
+    } else if (res.action == cdj_platform.ACTION_STOP) {
+        apply_msg(mut s, .StopPlayback)
+    } else if (res.action == cdj_platform.ACTION_PAUSE) {
+        if (s.is_playing && !s.is_paused) { apply_msg(mut s, .PlayPause) }
+    } else if (res.action == cdj_platform.ACTION_PLAY) {
+        if (!s.is_paused && (!s.stop_after_current || s.queue_mgr.current_track() is .None)) {
+            if (s.is_playing) {
+                apply_msg(mut s, .SkipTrack)
+            } else {
+                apply_msg(mut s, .PlayPause)
+            }
+        }
+    } else if (res.action == cdj_platform.ACTION_RESUME) {
+        if (!s.is_playing || s.is_paused) { apply_msg(mut s, .PlayPause) }
+    } else if (res.action == cdj_platform.ACTION_STOP_AFTER_CURRENT) {
+        if (res.stop_after_current is .Some(flag)) {
+            s.stop_after_current = flag
+        } else {
+            s.stop_after_current = !s.stop_after_current
+        }
+    } else if (res.action == cdj_platform.ACTION_VOLUME) {
+        if (res.volume_target is .Some(vt)) {
+            apply_msg(mut s, .SetVolume(vt))
+        }
+    }
+}
+
+fn handle_backend_event_ui(mut s: AppState, h: RuntimeHandles, move ev: BackendEvent) needs {
+    cdj_audio.AudioCodecSys, cdj_secrets.SecretsSys, std.sys.Clock,
+} {
+    match (ev) {
+        .TwitchIncomingMsg(msg) => {
+            let user = if (!msg.display_name.is_empty()) { msg.display_name.clone() } else { msg.username.clone() }
+            let origin = cdj_platform.OriginMeta {
+                platform: "twitch"
+                channel: msg.channel.clone()
+                user_id: msg.user_id.clone()
+                display_name: user.clone()
+                message_id: msg.message_id.clone()
+                reward_id: msg.reward_id.clone()
+            }
+            if (extract_sr_query(msg.text) is .Some(q)) {
+                let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+                let _ = h.bg_tx.try_send(.ResolveChatRequest {
+                    username: user
+                    roles: msg.roles.clone()
+                    query: q
+                    is_paid: msg.is_redemption
+                    origin: origin
+                    limit_to_music: s.cfg.limit_to_music
+                    prefer_aac: prefer_aac
+                })
+                return
+            }
+            let cfg_cp = cdj_config.clone_config(s.cfg)
+            let res = cdj_platform.process_message_with_origin(
+                mut cfg_cp, mut s.queue_mgr, mut s.vote_skip, user, msg.roles.view_of(), msg.text, msg.is_redemption, origin, now_unix_ms(),
+            ) { q => .Err("use async resolver for ${q}") }
+            s.cfg = cfg_cp
+            s.queue_mgr.set_config(cdj_config.clone_config(s.cfg))
+            handle_cmd_result_side_effects(mut s, h, res, true)
+        }
+        .TwitchRedemption(red) => {
+            let q = red.user_input.trim()
+            if (q.is_empty()) { return }
+            let user = if (!red.user_name.is_empty()) { red.user_name.clone() } else { red.user_login.clone() }
+            let origin = cdj_platform.redemption_to_origin(red)
+            let prefer_aac = cdj_audio.AudioCodecSys.opus_available() == 0
+            let _ = h.bg_tx.try_send(.ResolveChatRequest {
+                username: user
+                roles: [cdj_config.USER_LEVEL_EVERYONE]
+                query: q
+                is_paid: true
+                origin: origin
+                limit_to_music: s.cfg.limit_to_music
+                prefer_aac: prefer_aac
+            })
+        }
+        .ChatTrackResolved { username, roles, query, is_paid, origin, track } => {
+            let is_sim = origin.platform == "simulator"
+            let cfg_cp = cdj_config.clone_config(s.cfg)
+            let res = cdj_platform.request_song_with_origin(
+                mut cfg_cp, mut s.queue_mgr, username, roles.view_of(), query, is_paid, origin, now_unix_ms(),
+            ) { _q => .Ok(cdj_config.clone_track(track)) }
+            s.cfg = cfg_cp
+            s.queue_mgr.set_config(cdj_config.clone_config(s.cfg))
+            handle_cmd_result_side_effects(mut s, h, res, !is_sim)
+        }
+        .ChatTrackResolveFailed { username, query, is_paid: _, origin, reason } => {
+            let reply = "@${username} Could not find \"${query}\": ${reason}"
+            if (origin.platform == "simulator") {
+                push_sim_log(mut s, "[Bot Reply]: ${reply}")
+                s.toast_msg = "Search failed for \"${query}\": ${reason}"
+                s.toast_is_err = true
+            } else {
+                send_chat_reply_if_enabled(s, h, reply)
+            }
+        }
+        other => {
+            let save_unp = other is .PlaybackFailed || other is .PlaylistImported
+            let restart_tw = other is .TwitchOAuthLinked
+            apply_backend_event(mut s, move other)
+            if (save_unp) {
+                let _ = h.bg_tx.try_send(.SaveUnplayable(s.unplayable.clone()))
+            }
+            if (restart_tw && (s.twitch_connected || s.twitch_want_connected)) {
+                start_twitch_workers(s, h)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        cdj_audio.WinAudioSys,
+        cdj_audio.AudioCodecSys,
+        cdj_audio.WinShellSys,
+        cdj_secrets.SecretsSys,
+        cdj_tls.TlsSys,
+        cdj_ytauth.WebViewSys,
+    } {
+        let args = std.os.args()
+        let i: u64 = 0u64
+        while (i < args.len()) {
+            let arg = args[i]
+            if (arg == "--towncrier-plugin") {
+                let plug = cdj_plugin.CrowdDJPlugin.with_default_config()
+                return match (plug.run_plugin_from_env()) {
+                    .Ok(()) => 0u8
+                    .Err(err) => {
+                        out_line("TOWNCRIER_PLUGIN_ERROR: ${err}")
+                        1u8
+                    }
+                }
+            }
+            if (arg == "--screenshot") {
+                let out_dir = if (i + 1u64 < args.len()) { args[i + 1u64].clone() } else { "screenshots" }
+                return run_screenshots(out_dir)
+            }
+            if (arg == "--smoke") {
+                return run_smoke()
+            }
+            if (arg == "--smoke-net") {
+                return run_smoke_net()
+            }
+            i += 1u64
+        }
+
+        // Single-instance guard on Windows (no-op on Linux)
+        let acquired = provide { std.mem.Arena } {
+            let mutex_name = std.ffi.CStr.from_str("Global\\CrowdDJ_Blood_SingleInstance") catch {
+                std.Malformed { .. } => return 1u8
+            }
+            cdj_audio.WinShellSys.win_single_instance_acquire(mutex_name)
+        }
+        if (acquired == 0) {
+            out_line("CrowdDJ is already running.")
+            return 0u8
+        }
+
+        let (cfg, cfg_path) = load_or_default_config()
+        let cfg_dir_opt: Option<str> = try { .Some(cdj_config.config_dir()?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let cfg_dir = cfg_dir_opt ?? ""
+        let db_path = if (!cfg_dir.is_empty()) { std.path.join(cfg_dir, "crowddj.db") } else { "" }
+        let unp_path = if (!cfg_dir.is_empty()) { std.path.join(cfg_dir, "unplayable_tracks.json") } else { "" }
+        let webview_dir = if (!cfg_dir.is_empty()) { std.path.join(cfg_dir, "webview2") } else { "" }
+        let temp_dir = if (!cfg_dir.is_empty()) { std.path.join(cfg_dir, "tmp") } else { "" }
+        let thumbs_dir = if (!cfg_dir.is_empty()) { std.path.join(cfg_dir, "thumbs") } else { "" }
+        let log_path = if (!cfg_dir.is_empty()) {
+            std.path.join(std.path.join(cfg_dir, "logs"), "crowddj-blood.log")
+        } else {
+            ""
+        }
+        let logger = DebugLogger.open(log_path)
+        log_info(logger, "startup", "CrowdDJ Blood v${cdj_config.version()} starting")
+        log_info(logger, "startup", "paths cfg=\"${cfg_path}\" db=\"${db_path}\" thumbs=\"${thumbs_dir}\" log=\"${log_path}\"")
+
+        let s = live_init(cdj_config.clone_config(cfg))
+        s.sim_use_live_resolver = true
+        log_info(logger, "startup", "config audio_device=\"${s.cfg.audio_device_name}\" vol=${s.cfg.volume} autoplay=${s.cfg.autoplay} twitch_enabled=${s.cfg.twitch.enabled} twitch_channel=\"${s.cfg.twitch.channel}\"")
+        match (load_backup_tracks_from_db_diag(db_path)) {
+            .Ok(backup) => {
+                log_info(logger, "startup", "backup playlist loaded count=${backup.len()}")
+                if (!backup.is_empty()) {
+                    s.queue_mgr.set_backup_playlist(backup.view_of(), s.cfg.shuffle_backup)
+                }
+            }
+            .Err(err) => {
+                log_err(logger, "startup", "backup DB load error: ${err}")
+            }
+        }
+        s.unplayable = load_unplayable_quiet(unp_path)
+        refresh_integrations_status(mut s)
+        refresh_audio_devices_list(mut s)
+        let winaudio_avail = cdj_audio.WinAudioSys.available()
+        let opus_avail = cdj_audio.AudioCodecSys.opus_available()
+        let mf_aac_avail = cdj_audio.AudioCodecSys.mf_aac_available()
+        let wv_ok = cdj_ytauth.webview_available()
+        log_info(logger, "startup", "backends winaudio=${winaudio_avail} opus=${opus_avail} mf_aac=${mf_aac_avail} webview2=${wv_ok} devices=[${std.text.join(s.audio_devices, ", ")}]")
+
+        // Import any missing Go CrowdDJ secrets.json keys into keyring (never logs values!)
+        if (!cfg_dir.is_empty()) {
+            let secrets_path = std.path.join(cfg_dir, "secrets.json")
+            sync_go_secrets_json(secrets_path, logger)
+        }
+
+        // Load real Twitch OAuth keyring status
+        if (cdj_platform.keyring_has_token()) {
+            let (_uid, ulogin, dname) = cdj_platform.keyring_stored_user()
+            s.twitch_oauth_linked = true
+            s.twitch_oauth_user = if (!dname.is_empty()) { dname } else if (!ulogin.is_empty()) { ulogin } else { "Linked" }
+        }
+
+        // Load real YouTube cookie bundle & report honest WebView2 availability
+        let yt_bundle = cdj_ytauth.load_cookie_bundle()
+        let yt_cookie_count = match (yt_bundle) {
+            .Some(b) => b.cookies.len()
+            .None => 0u64
+        }
+        let yt_stat = cdj_ytauth.session_status_from_bundle(yt_bundle, wv_ok, "")
+        s.yt_signed_in = yt_stat.signed_in
+        log_info(logger, "startup", "auth yt_signed_in=${s.yt_signed_in} yt_cookies=${yt_cookie_count} twitch_oauth_linked=${s.twitch_oauth_linked} twitch_user=\"${s.twitch_oauth_user}\"")
+        s.yt_status_text = if (yt_stat.signed_in) {
+            "YouTube Music: Signed in"
+        } else if (wv_ok) {
+            "Not signed in (using zero-auth resolver)"
+        } else {
+            "WebView2 unavailable (zero-auth resolver active)"
+        }
+
+        let sh = ui.Window.open(1280.0, 860.0, "CrowdDJ (Blood)", .Dark, .Standard {})
+        if (!sh.is_open()) {
+            log_err(logger, "startup", "failed to open desktop window")
+            out_line("ERROR: failed to open desktop window")
+            DebugLogger.release(move logger)
+            let _ = cdj_audio.WinShellSys.win_single_instance_release()
+            return 2u8
+        }
+
+        let ev_ch = std.sync.Channel.new<BackendEvent>(256)
+        let ev_tx = ev_ch.sink()
+        let play_ch = std.sync.Channel.new<PlayCmd>(32)
+        let play_tx = play_ch.sink()
+        let pulse_ch = std.sync.Channel.new<cdj_audio.PulsePlayer>(4)
+        let pulse_tx = pulse_ch.sink()
+        if (winaudio_avail == 0) {
+            let sink = if (s.cfg.audio_device_name == "Default Audio Device") { "" } else { s.cfg.audio_device_name }
+            let p_res: Result<cdj_audio.PulsePlayer, cdj_audio.PulseError> = try {
+                .Ok(cdj_audio.PulsePlayer.open("CrowdDJ-Blood", sink)?)
+            } catch { err => .Err(err) }
+            match (move p_res) {
+                .Ok(pp) => match (pulse_tx.try_send(move pp)) {
+                    .Ok(()) => ()
+                    .Err(.Full { item }) => cdj_audio.PulsePlayer.close(move item)
+                    .Err(.Closed { item }) => cdj_audio.PulsePlayer.close(move item)
+                }
+                .Err(e) => log_err(logger, "startup", "PulseAudio open failed: ${e.message}")
+            }
+        }
+        let bg_ch = std.sync.Channel.new<BgCmd>(64)
+        let bg_tx = bg_ch.sink()
+        let thumb_ch = std.sync.Channel.new<ThumbCmd>(512)
+        let thumb_tx = thumb_ch.sink()
+        let auth_ch = std.sync.Channel.new<AuthCmd>(16)
+        let auth_tx = auth_ch.sink()
+        let tw_ctrl_ch = std.sync.Channel.new<Option<cdj_platform.TwitchIrcConfig>>(8)
+        let tw_ctrl_tx = tw_ctrl_ch.sink()
+        let tw_out_ch = std.sync.Channel.new<str>(64)
+        let tw_out_tx = tw_out_ch.sink()
+        let es_ctrl_ch = std.sync.Channel.new<Option<EventSubCfg>>(8)
+        let es_ctrl_tx = es_ctrl_ch.sink()
+
+        let app_stop = std.sync.Atomic.new(false)
+        let tw_stop = std.sync.Atomic.new(false)
+        let es_stop = std.sync.Atomic.new(false)
+        let vol_bits = std.sync.Atomic.new(std.f32.to_bits(std.num.clamp<f32>(s.cfg.volume.to_f32(), 0.0f32, 1.0f32)))
+        let muted_flag = std.sync.Atomic.new(s.muted)
+        let paused_flag = std.sync.Atomic.new(false)
+        let play_abort = std.sync.Atomic.new(false)
+        let play_gen = std.sync.Atomic.new(0u64)
+        let seek_target_ms = std.sync.Atomic.new(-1i64)
+
+        let ws_shared = std.sync.Shared.new_mutex(cdj_ws.WsServerState.new(cdj_config.clone_config(s.cfg)))
+        let ws_cfg_shared = std.sync.Shared.new_mutex((s.cfg.web_server.enabled, s.cfg.web_server.host.clone(), s.cfg.web_server.port.to_u16()))
+        let ws_stop_cur = std.sync.Atomic.new(false)
+        let ws_restart = std.sync.Atomic.new(false)
+        sync_ws_state(ws_shared, s)
+
+        let handles = RuntimeHandles {
+            cfg_path: cfg_path
+            db_path: db_path.clone()
+            unp_path: unp_path.clone()
+            webview_dir: webview_dir.clone()
+            play_tx: std.sync.Sink.share(play_tx)
+            bg_tx: std.sync.Sink.share(bg_tx)
+            thumb_tx: std.sync.Sink.share(thumb_tx)
+            auth_tx: std.sync.Sink.share(auth_tx)
+            tw_ctrl_tx: std.sync.Sink.share(tw_ctrl_tx)
+            tw_out_tx: std.sync.Sink.share(tw_out_tx)
+            es_ctrl_tx: std.sync.Sink.share(es_ctrl_tx)
+            tw_stop: tw_stop
+            es_stop: es_stop
+            vol_bits: vol_bits
+            muted_flag: muted_flag
+            paused_flag: paused_flag
+            stop_flag: app_stop
+            play_abort: play_abort
+            play_gen: play_gen
+            seek_target_ms: seek_target_ms
+            ws_shared: std.sync.Shared.share(ws_shared)
+            ws_cfg_shared: std.sync.Shared.share(ws_cfg_shared)
+            ws_stop_cur: ws_stop_cur
+            ws_restart: ws_restart
+            logger: DebugLogger.share(logger)
+        }
+
+        // Enqueue initial album art fetches for visible tracks
+        enqueue_visible_thumbs(mut s, handles.thumb_tx)
+
+        // Auto-connect Twitch if configured & enabled
+        if (s.cfg.twitch.enabled && !s.cfg.twitch.channel.trim().is_empty()) {
+            s.twitch_want_connected = true
+            start_twitch_workers(s, handles)
+        }
+
+        scope {
+            let play_task = fork {
+                let p_ev = std.sync.Sink.share(ev_tx)
+                let p_log = DebugLogger.share(logger)
+                run_playback_worker(play_ch, pulse_ch, p_ev, handles.vol_bits, handles.muted_flag, handles.paused_flag, handles.stop_flag, handles.play_abort, handles.play_gen, handles.seek_target_ms, webview_dir, temp_dir, p_log)
+                DebugLogger.release(move p_log)
+                std.sync.Sink.release(move p_ev)
+            }
+            let bg_task = fork {
+                let b_ev = std.sync.Sink.share(ev_tx)
+                let b_log = DebugLogger.share(logger)
+                run_bg_cmd_worker(bg_ch, b_ev, db_path, unp_path, b_log)
+                DebugLogger.release(move b_log)
+                std.sync.Sink.release(move b_ev)
+            }
+            let thumb_task = fork {
+                let th_ev = std.sync.Sink.share(ev_tx)
+                let th_log = DebugLogger.share(logger)
+                run_thumb_worker(thumb_ch, th_ev, thumbs_dir, handles.stop_flag, th_log)
+                DebugLogger.release(move th_log)
+                std.sync.Sink.release(move th_ev)
+            }
+            let auth_task = fork {
+                let a_ev = std.sync.Sink.share(ev_tx)
+                run_auth_cmd_worker(auth_ch, a_ev, handles.stop_flag)
+                std.sync.Sink.release(move a_ev)
+            }
+            let tw_task = fork {
+                let t_ev = std.sync.Sink.share(ev_tx)
+                run_twitch_irc_supervisor(tw_ctrl_ch, tw_out_ch, handles.tw_stop, handles.stop_flag, t_ev)
+                std.sync.Sink.release(move t_ev)
+            }
+            let es_task = fork {
+                let e_ev = std.sync.Sink.share(ev_tx)
+                run_twitch_eventsub_supervisor(es_ctrl_ch, handles.es_stop, handles.stop_flag, e_ev)
+                std.sync.Sink.release(move e_ev)
+            }
+            let ws_task = fork {
+                let w_ev = std.sync.Sink.share(ev_tx)
+                run_ws_supervisor(ws_shared, ws_cfg_shared, handles.ws_stop_cur, handles.ws_restart, handles.stop_flag, w_ev)
+                std.sync.Sink.release(move w_ev)
+            }
+
+            let scene = ui.Scene.open<DesktopMsg>(2048, 1280.0, 860.0)
+            defer scene.close()
+            let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+            let host_evs: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+            let outline_text = ui.OutlineText {}
+            let loop_alive = true
+            let last_sync_ms = now_unix_ms()
+
+            while (loop_alive && sh.is_open() && !handles.stop_flag.load(.Acquire)) {
+                let dirty = false
+
+                // Drain all pending backend events non-blocking
+                for _ in 0..64 {
+                    match (ev_ch.try_recv()) {
+                        .Ok(ev) => {
+                            if (ev is .TwitchStatus(_ok, detail)) {
+                                log_info(logger, "twitch", detail)
+                            } else if (ev is .WsStatus(_ok, _c, detail)) {
+                                log_info(logger, "ws", detail)
+                            }
+                            handle_backend_event_ui(mut s, handles, ev.clone())
+                            dirty = true
+                        }
+                        .Err(.Empty) => break
+                        .Err(.Closed) => break
+                    }
+                }
+
+                // Upload any ready album art textures to the GPU on the UI thread
+                if (upload_pending_thumbs(mut s, mut sh)) {
+                    dirty = true
+                }
+
+                // Drain inbound /ws & /api/control actions into AppState
+                let inbound = std.sync.Shared.with_mutex(ws_shared) { mut st =>
+                    std.mem.take(mut st.pending_actions)
+                }
+                if (!inbound.is_empty()) {
+                    for wact in inbound {
+                        apply_ws_control_action(mut s, wact)
+                    }
+                    dirty = true
+                }
+
+                if (!s.pending_cmds.is_empty()) {
+                    process_pending_cmds(mut s, handles)
+                    dirty = true
+                }
+
+                if (dirty) {
+                    enqueue_visible_thumbs(mut s, handles.thumb_tx)
+                }
+
+                let now_ms = now_unix_ms()
+                if (dirty || now_ms - last_sync_ms >= 100) {
+                    sync_ws_state(ws_shared, s)
+                    last_sync_ms = now_ms
+                    if (dirty) {
+                        scene.invalidate()
+                    }
+                }
+
+                ui.engine.sync_field_clipboard_out(mut scene, sh.host_handle())
+                let fk = scene.step_host_with(s, mut sh, draw_desktop)
+                let active = scene.wants_frame()
+                if (!(fk is .Idle) || sh.has_pending_submit() || active) {
+                    let _ = sh.present(mut scene, fk, active)
+                }
+                let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut host_evs, 0u64, 32u64)
+                loop_alive = ui.Window.poll_inputs_with(mut sh, 16u64, mut ev_slice, mut scene, mut s, outline_text, draw_desktop) { mut state, move msg, move cmds =>
+                    let is_tick = msg is .Tick
+                    let is_quit = msg is .QuitApp
+                    apply_msg(mut state, move msg)
+                    process_pending_cmds(mut state, handles)
+                    if (is_quit) {
+                        handles.play_abort.store(true, .Release)
+                        cdj_ytauth.cancel_webview()
+                        let _ = cdj_audio.WinAudioSys.flush()
+                        handles.stop_flag.store(true, .Release)
+                        cmds.quit()
+                    } else if (is_tick) {
+                        sync_ws_state(ws_shared, state)
+                        cmds.after(std.time.millis(100), .Tick)
+                    }
+                    move cmds
+                }
+            }
+
+            // Explicit ordered shutdown sequence
+            // 1. Log UI loop exit
+            log_info(logger, "shutdown", "UI loop exited (loop_alive=${loop_alive}, win_open=${sh.is_open()})")
+            // 2. Save config
+            save_config_quiet(handles.cfg_path, s.cfg)
+            log_info(logger, "shutdown", "Config saved")
+            // 3. Release GPU thumbnail textures
+            s.thumb_textures.for_each { _k, img_id =>
+                ui.Window.release_image(mut sh, img_id)
+            }
+            s.thumb_textures.clear()
+            s.thumb_texture_order.clear()
+            // 4. Close native window immediately so it vanishes without waiting for network threads
+            sh.close()
+            log_info(logger, "shutdown", "Window closed")
+            // 5. Cancel active WebView2 session & flush/close Windows audio immediately
+            cdj_ytauth.cancel_webview()
+            let _ = cdj_audio.WinAudioSys.flush()
+            let _ = cdj_audio.WinAudioSys.close()
+            log_info(logger, "shutdown", "WebView2 cancelled, audio flushed and closed")
+            // 6. Set all stop atomics and bump playback generation
+            handles.stop_flag.store(true, .Release)
+            handles.play_abort.store(true, .Release)
+            handles.tw_stop.store(true, .Release)
+            handles.es_stop.store(true, .Release)
+            handles.ws_stop_cur.store(true, .Release)
+            let _ = handles.play_gen.fetch_add(1u64, .AcqRel)
+            // 7. Send shutdown sentinels to all workers
+            let _ = play_tx.try_send(.Shutdown)
+            let _ = bg_tx.try_send(.Shutdown)
+            let _ = thumb_tx.try_send(.Shutdown)
+            let _ = auth_tx.try_send(.Shutdown)
+            let _ = tw_ctrl_tx.try_send(.None)
+            let _ = es_ctrl_tx.try_send(.None)
+            // 8. Release single-instance mutex
+            let _ = cdj_audio.WinShellSys.win_single_instance_release()
+            log_info(logger, "shutdown", "Single-instance mutex released")
+            // 9. Arm Windows exit watchdog (2000ms)
+            let _ = cdj_audio.WinShellSys.win_arm_exit_watchdog(2000)
+            log_info(logger, "shutdown", "Exit watchdog armed (2000ms)")
+            // 10. Join all 7 background tasks
+            let _ = std.tasks.Task.join_ok(move play_task)
+            log_info(logger, "shutdown", "Joined play_task")
+            let _ = std.tasks.Task.join_ok(move bg_task)
+            log_info(logger, "shutdown", "Joined bg_task")
+            let _ = std.tasks.Task.join_ok(move thumb_task)
+            log_info(logger, "shutdown", "Joined thumb_task")
+            let _ = std.tasks.Task.join_ok(move auth_task)
+            log_info(logger, "shutdown", "Joined auth_task")
+            let _ = std.tasks.Task.join_ok(move tw_task)
+            log_info(logger, "shutdown", "Joined tw_task")
+            let _ = std.tasks.Task.join_ok(move es_task)
+            log_info(logger, "shutdown", "Joined es_task")
+            let _ = std.tasks.Task.join_ok(move ws_task)
+            log_info(logger, "shutdown", "Joined ws_task")
+        }
+
+        // 11. Release channels, mutexes, and logger
+        log_info(logger, "shutdown", "Shutdown complete")
+        std.sync.Sink.release(move handles.play_tx)
+        std.sync.Sink.release(move handles.bg_tx)
+        std.sync.Sink.release(move handles.thumb_tx)
+        std.sync.Sink.release(move handles.auth_tx)
+        std.sync.Sink.release(move handles.tw_ctrl_tx)
+        std.sync.Sink.release(move handles.tw_out_tx)
+        std.sync.Sink.release(move handles.es_ctrl_tx)
+        std.sync.Shared.release_mutex(move handles.ws_shared)
+        std.sync.Shared.release_mutex(move handles.ws_cfg_shared)
+        DebugLogger.release(move handles.logger)
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Sink.release(move play_tx)
+        std.sync.Sink.release(move pulse_tx)
+        std.sync.Sink.release(move bg_tx)
+        std.sync.Sink.release(move thumb_tx)
+        std.sync.Sink.release(move auth_tx)
+        std.sync.Sink.release(move tw_ctrl_tx)
+        std.sync.Sink.release(move tw_out_tx)
+        std.sync.Sink.release(move es_ctrl_tx)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.release(move play_ch)
+        std.sync.Channel.close_drain(move pulse_ch) { move p => cdj_audio.PulsePlayer.close(move p) }
+        std.sync.Channel.release(move bg_ch)
+        std.sync.Channel.release(move thumb_ch)
+        std.sync.Channel.release(move auth_ch)
+        std.sync.Channel.release(move tw_ctrl_ch)
+        std.sync.Channel.release(move tw_out_ch)
+        std.sync.Channel.release(move es_ctrl_ch)
+        std.sync.Shared.release_mutex(move ws_shared)
+        std.sync.Shared.release_mutex(move ws_cfg_shared)
+        DebugLogger.release(move logger)
+        0u8
+    }
+}

@@ -1,0 +1,18 @@
+Workspace {
+    members: [
+        "cdj-config"
+        "cdj-secrets"
+        "cdj-tls"
+        "cdj-queue"
+        "cdj-media"
+        "cdj-ytauth"
+        "cdj-audio"
+        "cdj-platform"
+        "cdj-ws"
+        "cdj-integrations"
+        "cdj-plugin"
+        "cdj-kit"
+        "cdj-desktop"
+    ]
+    toolchain: "0.0.28"
+}

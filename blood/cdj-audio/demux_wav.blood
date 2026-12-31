@@ -1,0 +1,246 @@
+namespace cdj_audio
+
+// Pure-Blood WAV decoder: RIFF/WAVE header + PCM16, PCM24, PCM32, and IEEE Float32
+// (mono or stereo+) -> interleaved 48 kHz stereo float32 PCM with linear resampling.
+
+@derive(Eq, Show)
+pub struct WavError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct WavHeader {
+    pub audio_format: u16 // 1 = PCM, 3 = IEEE float
+    pub channels: u16
+    pub sample_rate: u32
+    pub bits_per_sample: u16
+    pub data_offset: u64
+    pub data_size: u64
+}
+
+fn wav_u16_le(buf: [u8], off: u64) -> u16 {
+    if (off + 2 > buf.len()) { return 0u16 }
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+fn wav_u32_le(buf: [u8], off: u64) -> u32 {
+    if (off + 4 > buf.len()) { return 0u32 }
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+fn wav_i16_le(buf: [u8], off: u64) -> i32 {
+    let u = wav_u16_le(buf, off).to_i32()
+    if (u >= 32768) { u - 65536 } else { u }
+}
+
+fn wav_i24_le(buf: [u8], off: u64) -> i32 {
+    if (off + 3 > buf.len()) { return 0 }
+    let u = buf[off].to_i32() |
+        (buf[off + 1].to_i32() << 8) |
+        (buf[off + 2].to_i32() << 16)
+    if (u >= 8388608) { u - 16777216 } else { u }
+}
+
+fn wav_i32_le(buf: [u8], off: u64) -> i32 {
+    wav_u32_le(buf, off).to_i32()
+}
+
+fn wav_tag_eq(buf: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off + 4 <= buf.len() &&
+        buf[off] == a &&
+        buf[off + 1] == b &&
+        buf[off + 2] == c &&
+        buf[off + 3] == d
+}
+
+pub fn parse_wav_header(data: [u8]) -> WavHeader fails { WavError } {
+    if (data.len() < 12) {
+        fail WavError { message: "wav buffer too short" }
+    }
+    if (!wav_tag_eq(data, 0, 'R', 'I', 'F', 'F') || !wav_tag_eq(data, 8, 'W', 'A', 'V', 'E')) {
+        fail WavError { message: "invalid RIFF/WAVE header" }
+    }
+
+    let got_fmt = false
+    let audio_format: u16 = 1u16
+    let channels: u16 = 2u16
+    let sample_rate: u32 = 48000u32
+    let bits_per_sample: u16 = 16u16
+    let pos: u64 = 12
+
+    while (pos + 8 <= data.len()) {
+        let chunk_size = wav_u32_le(data, pos + 4).to_u64()
+        let payload_start = pos + 8
+        if (wav_tag_eq(data, pos, 'f', 'm', 't', ' ')) {
+            if (payload_start + 16 > data.len() || chunk_size < 16) {
+                fail WavError { message: "truncated wav fmt chunk" }
+            }
+            audio_format = wav_u16_le(data, payload_start)
+            channels = wav_u16_le(data, payload_start + 2)
+            sample_rate = wav_u32_le(data, payload_start + 4)
+            bits_per_sample = wav_u16_le(data, payload_start + 14)
+            // WAVE_FORMAT_EXTENSIBLE (0xFFFE): read SubFormat GUID first u16 if present
+            if (audio_format == 0xFFFEu16 && chunk_size >= 40 && payload_start + 26 <= data.len()) {
+                audio_format = wav_u16_le(data, payload_start + 24)
+            }
+            got_fmt = true
+        } else if (wav_tag_eq(data, pos, 'd', 'a', 't', 'a')) {
+            if (!got_fmt) {
+                fail WavError { message: "wav data chunk before fmt chunk" }
+            }
+            let avail = data.len() - payload_start
+            let dsz = if (chunk_size > avail) { avail } else { chunk_size }
+            return WavHeader {
+                audio_format: audio_format
+                channels: channels
+                sample_rate: sample_rate
+                bits_per_sample: bits_per_sample
+                data_offset: payload_start
+                data_size: dsz
+            }
+        }
+        // Chunks are padded to even byte boundaries in RIFF.
+        let step = chunk_size + (chunk_size & 1)
+        if (payload_start + step <= pos) {
+            break
+        }
+        pos = payload_start + step
+    }
+    fail WavError { message: "missing wav data chunk" }
+}
+
+fn decode_wav_sample_at(data: [u8], off: u64, audio_format: u16, bits: u16) -> f32 {
+    if (audio_format == 3u16 && bits == 32u16) {
+        return std.f32.from_bits(wav_u32_le(data, off))
+    }
+    if (bits == 16u16) {
+        return wav_i16_le(data, off).to_f32() / 32768.0f32
+    }
+    if (bits == 24u16) {
+        return wav_i24_le(data, off).to_f32() / 8388608.0f32
+    }
+    if (bits == 32u16) {
+        return (wav_i32_le(data, off).to_f64() / 2147483648.0).to_f32()
+    }
+    0.0f32
+}
+
+// Decodes a complete WAV buffer (PCM16, PCM24, PCM32, or IEEE Float32; mono/stereo+)
+// into interleaved 48 kHz stereo float32 PCM samples.
+pub fn decode_wav_to_48k_stereo(data: [u8]) -> Vec<f32> fails { WavError } {
+    let hdr = parse_wav_header(data)?
+    let ch = hdr.channels.to_u64()
+    if (ch == 0) {
+        fail WavError { message: "wav has 0 channels" }
+    }
+    let sr = hdr.sample_rate.to_i32()
+    if (sr <= 0) {
+        fail WavError { message: "wav has invalid sample rate" }
+    }
+    let bytes_per_sample = (hdr.bits_per_sample / 8u16).to_u64()
+    let supported = (hdr.audio_format == 1u16 && (hdr.bits_per_sample == 16u16 || hdr.bits_per_sample == 24u16 || hdr.bits_per_sample == 32u16)) ||
+        (hdr.audio_format == 3u16 && hdr.bits_per_sample == 32u16)
+    if (!supported || bytes_per_sample == 0) {
+        fail WavError { message: "unsupported wav format=${hdr.audio_format} bits=${hdr.bits_per_sample}" }
+    }
+
+    let frame_bytes = ch * bytes_per_sample
+    let frames = hdr.data_size / frame_bytes
+    let stereo: Vec<f32> = Vec.with_capacity(frames * 2)
+    for f in 0..frames {
+        let base = hdr.data_offset + f * frame_bytes
+        let l = decode_wav_sample_at(data, base, hdr.audio_format, hdr.bits_per_sample)
+        let r = if (ch >= 2) {
+            decode_wav_sample_at(data, base + bytes_per_sample, hdr.audio_format, hdr.bits_per_sample)
+        } else {
+            l
+        }
+        stereo.push(l)
+        stereo.push(r)
+    }
+
+    if (sr != SAMPLE_RATE) {
+        return resample_stereo_linear(stereo.view_of(), sr, SAMPLE_RATE)
+    }
+    stereo
+}
+
+fn make_test_wav(audio_format: u16, channels: u16, sample_rate: u32, bits: u16, payload: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(44 + payload.len())
+    let byte_rate = sample_rate * channels.to_u32() * (bits / 8u16).to_u32()
+    let block_align = channels * (bits / 8u16)
+    b.push_str("RIFF")
+    b.push_u32_le((36 + payload.len()).to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(audio_format)
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+    b.push_str("data")
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    b
+}
+
+test "wav decode pcm16 stereo 48k" {
+    let p = std.bytes.Bytes.with_capacity(8)
+    // Frame 0: L=16384 (0.5), R=-16384 (-0.5)
+    p.push_u16_le(16384u16)
+    p.push_u16_le(0xC000u16)
+    // Frame 1: L=0, R=32767
+    p.push_u16_le(0u16)
+    p.push_u16_le(32767u16)
+    let wav = make_test_wav(1u16, 2u16, 48000u32, 16u16, p.view_of())
+    let out = decode_wav_to_48k_stereo(wav.view_of())?
+    assert out.len() == 4
+    assert out[0] == 0.5f32 && out[1] == -0.5f32
+    assert out[2] == 0.0f32 && out[3] > 0.999f32
+}
+
+test "wav decode float32 mono 24k resamples to 48k stereo" {
+    let p = std.bytes.Bytes.with_capacity(16)
+    p.push_u32_le(std.f32.to_bits(0.0f32))
+    p.push_u32_le(std.f32.to_bits(0.5f32))
+    p.push_u32_le(std.f32.to_bits(1.0f32))
+    p.push_u32_le(std.f32.to_bits(0.5f32))
+    let wav = make_test_wav(3u16, 1u16, 24000u32, 32u16, p.view_of())
+    let out = decode_wav_to_48k_stereo(wav.view_of())?
+    // 4 frames @ 24k -> 8 frames @ 48k -> 16 stereo floats
+    assert out.len() == 16
+    assert out[0] == 0.0f32 && out[1] == 0.0f32
+    // Frame 1 (pos 0.5) should linearly interpolate between 0.0 and 0.5 -> 0.25
+    assert out[2] > 0.24f32 && out[2] < 0.26f32
+    assert out[2] == out[3]
+    // Frame 4 (pos 2.0) -> 1.0
+    assert out[8] == 1.0f32 && out[9] == 1.0f32
+}
+
+test "wav decode pcm24 and pcm32" {
+    // PCM24 mono: 0x400000 (+0.5), 0xC00000 (-0.5)
+    let p24 = std.bytes.Bytes.with_capacity(6)
+    p24.push_byte(0x00u8)
+    p24.push_byte(0x00u8)
+    p24.push_byte(0x40u8)
+    p24.push_byte(0x00u8)
+    p24.push_byte(0x00u8)
+    p24.push_byte(0xC0u8)
+    let w24 = make_test_wav(1u16, 1u16, 48000u32, 24u16, p24.view_of())
+    let o24 = decode_wav_to_48k_stereo(w24.view_of())?
+    assert o24.len() == 4
+    assert o24[0] == 0.5f32 && o24[2] == -0.5f32
+
+    // PCM32 mono: 0x40000000 (+0.5)
+    let p32 = std.bytes.Bytes.with_capacity(4)
+    p32.push_u32_le(0x40000000u32)
+    let w32 = make_test_wav(1u16, 1u16, 48000u32, 32u16, p32.view_of())
+    let o32 = decode_wav_to_48k_stereo(w32.view_of())?
+    assert o32.len() == 2
+    assert o32[0] == 0.5f32 && o32[1] == 0.5f32
+}

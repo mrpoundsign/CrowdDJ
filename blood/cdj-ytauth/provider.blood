@@ -1,0 +1,762 @@
+namespace cdj_ytauth
+
+// CrowdDJ YouTube Music authenticated session provider, cookie bundle persistence,
+// SAPISIDHASH InnerTube header builder, SABR capture parsing, and dynamic WebView2 bridge.
+
+pub const SECRET_KEY_COOKIES: str = "youtube_music_cookies"
+
+// Startup hidden refresh threshold: 6 hours.
+pub const DEFAULT_STALE_AFTER_MS: i64 = 21600000
+
+// Periodic hidden refresh interval: 12 hours.
+pub const DEFAULT_REFRESH_INTERVAL_MS: i64 = 43200000
+
+pub shareable extern service WebViewSys {
+    fn available() -> i32 = "cdj_ytauth_available"
+    fn signin(@ptr data_dir: [u8], dir_len: i32, @ptr mut out_json: [u8], out_cap: i32) -> i32 = "cdj_ytauth_signin"
+    fn refresh(@ptr data_dir: [u8], dir_len: i32, @ptr mut out_json: [u8], out_cap: i32) -> i32 = "cdj_ytauth_refresh"
+    fn extract_sabr(
+        @ptr data_dir: [u8],
+        dir_len: i32,
+        @ptr video_id: [u8],
+        video_id_len: i32,
+        @ptr mut out_json: [u8],
+        out_cap: i32,
+    ) -> i32 = "cdj_ytauth_extract_sabr"
+    fn cancel() -> i32 = "cdj_ytauth_cancel"
+    fn last_error(@ptr mut out: [u8], cap: i32) -> i32 = "cdj_ytauth_last_error"
+}
+
+@derive(std.Json, std.Eq, Show)
+pub struct StoredCookie {
+    pub name: str = ""
+    pub value: str = ""
+    pub domain: str = ""
+    pub path: str = "/"
+    pub expires_ms: i64 = 0
+    pub secure: bool = false
+    pub http_only: bool = false
+}
+
+@derive(std.Json, std.Eq, Show)
+pub struct CookieBundle {
+    pub cookies: Vec<StoredCookie> = []
+    pub refreshed_at_ms: i64 = 0
+}
+
+@derive(std.Eq, Show)
+pub struct SessionStatus {
+    pub signed_in: bool = false
+    pub last_refreshed_ms: i64 = 0
+    pub supported: bool = false
+    pub platform_note: str = ""
+}
+
+@derive(std.Json, std.Eq, Show)
+pub struct SABRFormat {
+    pub itag: i32 = 0
+    pub last_modified: u64 = 0u64
+    @std.Json(omit_empty) pub xtags: str = ""
+    pub mime_type: str = ""
+    pub bitrate: i64 = 0
+    pub content_length: i64 = 0
+    pub approx_duration_ms: i64 = 0
+    @std.Json(omit_empty) pub audio_track_id: str = ""
+    pub is_drc: bool = false
+    pub is_vb: bool = false
+}
+
+@derive(std.Eq, Show)
+pub struct SABRSession {
+    pub video_id: str = ""
+    pub server_url: str = ""
+    pub ustreamer_config: Vec<u8> = []
+    pub initial_abr_request: Vec<u8> = []
+    pub user_agent: str = ""
+    pub audio_formats: Vec<SABRFormat> = []
+}
+
+@derive(std.Eq, Show)
+pub struct AudioStreamResult {
+    pub direct_url: str = ""
+    pub user_agent: str = ""
+    pub sabr: Option<SABRSession> = .None
+}
+
+pub fn clone_cookie(c: StoredCookie) -> StoredCookie {
+    StoredCookie {
+        name: c.name.clone(),
+        value: c.value.clone(),
+        domain: c.domain.clone(),
+        path: c.path.clone(),
+        expires_ms: c.expires_ms,
+        secure: c.secure,
+        http_only: c.http_only,
+    }
+}
+
+pub fn clone_sabr_format(f: SABRFormat) -> SABRFormat {
+    SABRFormat {
+        itag: f.itag,
+        last_modified: f.last_modified,
+        xtags: f.xtags.clone(),
+        mime_type: f.mime_type.clone(),
+        bitrate: f.bitrate,
+        content_length: f.content_length,
+        approx_duration_ms: f.approx_duration_ms,
+        audio_track_id: f.audio_track_id.clone(),
+        is_drc: f.is_drc,
+        is_vb: f.is_vb,
+    }
+}
+
+pub fn webview_last_error() -> str needs { WebViewSys } {
+    let out: Vec<u8> = Vec.filled(512u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 512u64)
+    let n = WebViewSys.last_error(mut dst, 512)
+    if (n <= 0) {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        b.push_byte(out[i])
+    }
+    b.to_str() ?? ""
+}
+
+pub fn webview_available() -> bool needs { WebViewSys } {
+    WebViewSys.available() != 0
+}
+
+pub fn cancel_webview() needs { WebViewSys } {
+    let _ = WebViewSys.cancel()
+}
+
+// Parses WebView2 `cdj_ytauth_extract_sabr` JSON output (`{"direct_url":...}` or `{"sabr":{...}}`).
+pub fn parse_audio_stream_result_json(raw: str, expected_id: str) -> Option<AudioStreamResult> {
+    let pb = std.bytes.of_str(raw.trim())
+    if (pb.len() == 0u64) {
+        return .None
+    }
+    let cur = std.json.Cursor.new(pb.view_of())
+    let direct_raw = cur.str_or("direct_url", "") ?? ""
+    if (!direct_raw.is_empty()) {
+        let ua = cur.str_or("user_agent", "") ?? ""
+        let clean = clean_googlevideo_audio_url(direct_raw) ?? direct_raw
+        return .Some(AudioStreamResult {
+            direct_url: clean,
+            user_agent: ua,
+            sabr: .None,
+        })
+    }
+    let sabr_opt = try { cur.opt_field("sabr")? } catch { std.json.Bad { .. } => .None }
+    if (sabr_opt is .Some(sc)) {
+        let sraw = try { sc.raw()? } catch { std.json.Bad { .. } => return .None }
+        let sb = std.bytes.Bytes.with_capacity(sraw.len())
+        for b in sraw { sb.push_byte(b) }
+        let sstr = sb.to_str() ?? ""
+        if (parse_sabr_capture_message(sstr, expected_id) is .Some(sess)) {
+            let ua = sess.user_agent.clone()
+            return .Some(AudioStreamResult {
+                direct_url: "",
+                user_agent: ua,
+                sabr: .Some(sess),
+            })
+        }
+    }
+    .None
+}
+
+// Runs interactive Edge WebView2 sign-in and returns the captured CookieBundle.
+pub fn sign_in(data_dir: str) -> Result<CookieBundle, str> needs { WebViewSys } {
+    let db = std.bytes.of_str(data_dir)
+    let out: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 65536u64)
+    let n = WebViewSys.signin(db.view_of(), db.len().to_i32(), mut dst, 65536)
+    if (n <= 0) {
+        let e = webview_last_error()
+        return .Err(if (!e.is_empty()) { e } else { "WebView2 sign-in failed" })
+    }
+    let b = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() { b.push_byte(out[i]) }
+    let json = b.to_str() ?? ""
+    match (decode_cookie_bundle(json)) {
+        .Some(bundle) => .Ok(bundle)
+        .None => .Err("failed decoding WebView2 cookie bundle JSON")
+    }
+}
+
+// Runs hidden Edge WebView2 session refresh and returns the refreshed CookieBundle.
+pub fn refresh_session(data_dir: str) -> Result<CookieBundle, str> needs { WebViewSys } {
+    let db = std.bytes.of_str(data_dir)
+    let out: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 65536u64)
+    let n = WebViewSys.refresh(db.view_of(), db.len().to_i32(), mut dst, 65536)
+    if (n <= 0) {
+        let e = webview_last_error()
+        return .Err(if (!e.is_empty()) { e } else { "WebView2 refresh failed" })
+    }
+    let b = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() { b.push_byte(out[i]) }
+    let json = b.to_str() ?? ""
+    match (decode_cookie_bundle(json)) {
+        .Some(bundle) => .Ok(bundle)
+        .None => .Err("failed decoding WebView2 cookie bundle JSON")
+    }
+}
+
+// Runs hidden Edge WebView2 audio extraction for a YouTube video ID.
+pub fn extract_audio_stream(data_dir: str, video_id: str) -> Result<AudioStreamResult, str> needs { WebViewSys } {
+    let db = std.bytes.of_str(data_dir)
+    let vb = std.bytes.of_str(video_id)
+    let out: Vec<u8> = Vec.filled(131072u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 131072u64)
+    let n = WebViewSys.extract_sabr(db.view_of(), db.len().to_i32(), vb.view_of(), vb.len().to_i32(), mut dst, 131072)
+    if (n <= 0) {
+        let e = webview_last_error()
+        return .Err(if (!e.is_empty()) { e } else { "WebView2 stream extraction failed" })
+    }
+    let b = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() { b.push_byte(out[i]) }
+    let json = b.to_str() ?? ""
+    match (parse_audio_stream_result_json(json, video_id)) {
+        .Some(res) => .Ok(res)
+        .None => .Err("failed parsing WebView2 stream extraction payload")
+    }
+}
+
+// Reports whether cookies contain the required Google/YouTube auth tokens.
+pub fn has_authenticated_cookies(cookies: [StoredCookie]) -> bool {
+    let has_sapisid = false
+    let has_sid = false
+    for c in cookies {
+        if (c.value.is_empty()) {
+            continue
+        }
+        if (c.name == "SAPISID" || c.name == "__Secure-3PAPISID" || c.name == "__Secure-1PAPISID") {
+            has_sapisid = true
+        } else if (c.name == "SID" || c.name == "__Secure-1PSID" || c.name == "__Secure-3PSID") {
+            has_sid = true
+        }
+    }
+    has_sapisid && has_sid
+}
+
+pub fn session_status_from_bundle(bundle: Option<CookieBundle>, supported: bool, note: str) -> SessionStatus {
+    match (bundle) {
+        .Some(b) => SessionStatus {
+            signed_in: has_authenticated_cookies(b.cookies.view_of()),
+            last_refreshed_ms: b.refreshed_at_ms,
+            supported: supported,
+            platform_note: note.clone(),
+        }
+        .None => SessionStatus {
+            signed_in: false,
+            last_refreshed_ms: 0,
+            supported: supported,
+            platform_note: note.clone(),
+        }
+    }
+}
+
+fn hex_lower_nibble(v: u8) -> u8 {
+    if (v < 10u8) { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+pub fn bytes_to_hex_lower(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push_byte(hex_lower_nibble((b >> 4) & 0x0Fu8))
+        out.push_byte(hex_lower_nibble(b & 0x0Fu8))
+    }
+    out.to_str() ?? ""
+}
+
+// Computes a YouTube InnerTube authorization hash token (SAPISIDHASH, SAPISID1PHASH, SAPISID3PHASH).
+pub fn compute_sid_hash(scheme: str, sapisid: str, origin: str, now_sec: i64) -> str {
+    let input = "$now_sec $sapisid $origin"
+    let digest = cdj_tls.sha1(std.bytes.of_str(input).view_of())
+    let hex = bytes_to_hex_lower(digest[0..20])
+    "$scheme ${now_sec}_$hex"
+}
+
+// Computes YouTube InnerTube's SAPISIDHASH authorization header value.
+pub fn sapisidhash_header(sapisid: str, origin: str, now_sec: i64) -> str {
+    compute_sid_hash("SAPISIDHASH", sapisid, origin, now_sec)
+}
+
+// Builds YouTube InnerTube authentication headers (Authorization, X-Origin, Origin, X-Goog-AuthUser).
+// Returns an empty Vec if no SAPISID-family cookie is present.
+pub fn auth_headers(cookies: [StoredCookie], origin: str, now_sec: i64) -> Vec<(str, str)> {
+    let sapisid = ""
+    let sapisid1p = ""
+    let sapisid3p = ""
+    for c in cookies {
+        if (c.value.is_empty()) {
+            continue
+        }
+        if (c.name == "SAPISID" && sapisid.is_empty()) {
+            sapisid = c.value.clone()
+        } else if (c.name == "__Secure-1PAPISID" && sapisid1p.is_empty()) {
+            sapisid1p = c.value.clone()
+        } else if (c.name == "__Secure-3PAPISID" && sapisid3p.is_empty()) {
+            sapisid3p = c.value.clone()
+        }
+    }
+    let primary = if (!sapisid.is_empty()) {
+        sapisid
+    } else if (!sapisid3p.is_empty()) {
+        sapisid3p.clone()
+    } else {
+        sapisid1p.clone()
+    }
+    if (primary.is_empty()) {
+        return []
+    }
+    let parts: Vec<str> = [sapisidhash_header(primary, origin, now_sec)]
+    if (!sapisid1p.is_empty()) {
+        parts.push(compute_sid_hash("SAPISID1PHASH", sapisid1p, origin, now_sec))
+    }
+    if (!sapisid3p.is_empty()) {
+        parts.push(compute_sid_hash("SAPISID3PHASH", sapisid3p, origin, now_sec))
+    }
+    let auth_val = std.text.join(parts, " ")
+    [
+        ("Authorization", auth_val),
+        ("X-Origin", origin.clone()),
+        ("Origin", origin.clone()),
+        ("X-Goog-AuthUser", "0"),
+    ]
+}
+
+// Serializes cookies into an HTTP Cookie request header value, deduplicating by name.
+pub fn format_cookie_header(cookies: [StoredCookie]) -> str {
+    if (cookies.len() == 0u64) {
+        return ""
+    }
+    let seen: Set<str> = Set.new()
+    let parts: Vec<str> = []
+    for c in cookies {
+        if (c.name.is_empty() || seen.contains(c.name)) {
+            continue
+        }
+        let _ = seen.insert(c.name.clone())
+        parts.push("${c.name}=${c.value}")
+    }
+    std.text.join(parts, "; ")
+}
+
+// Serializes cookies matching host into an HTTP Cookie header value.
+// Exact-host cookies take precedence over empty-domain and parent-domain suffix cookies.
+pub fn format_cookie_header_for_host(cookies: [StoredCookie], host: str) -> str {
+    let norm_host = std.text.ascii_lower_str(host.trim())
+    if (norm_host.is_empty()) {
+        return format_cookie_header(cookies)
+    }
+    if (cookies.len() == 0u64) {
+        return ""
+    }
+    let seen: Set<str> = Set.new()
+    let parts: Vec<str> = []
+
+    // Pass 1: exact-host cookies take precedence.
+    for c in cookies {
+        if (c.name.is_empty() || seen.contains(c.name)) {
+            continue
+        }
+        let dom = std.text.ascii_lower_str(c.domain.trim())
+        if (dom == norm_host) {
+            let _ = seen.insert(c.name.clone())
+            parts.push("${c.name}=${c.value}")
+        }
+    }
+
+    // Pass 2: empty-domain or parent-domain suffix cookies.
+    for c in cookies {
+        if (c.name.is_empty() || seen.contains(c.name)) {
+            continue
+        }
+        let dom = std.text.ascii_lower_str(c.domain.trim())
+        if (dom.is_empty()) {
+            let _ = seen.insert(c.name.clone())
+            parts.push("${c.name}=${c.value}")
+            continue
+        }
+        let trimmed_dom = if (dom.starts_with(".")) { dom[1..dom.len()].clone() } else { dom }
+        if (trimmed_dom.is_empty()) {
+            continue
+        }
+        let suffix = ".$trimmed_dom"
+        if (trimmed_dom == norm_host || norm_host.ends_with(suffix)) {
+            let _ = seen.insert(c.name.clone())
+            parts.push("${c.name}=${c.value}")
+        }
+    }
+    std.text.join(parts, "; ")
+}
+
+pub fn encode_cookie_bundle(bundle: CookieBundle) -> str {
+    std.json.encode(bundle)
+}
+
+fn parse_time_field_ms(obj: view std.json.Value, ms_key: str, rfc_key: str) -> i64 {
+    if (obj.get_view(ms_key) is .Some(mv)) {
+        if (mv.as_i64() is .Some(n)) {
+            return n
+        }
+    }
+    if (obj.get_view(rfc_key) is .Some(sv)) {
+        if (sv.as_str() is .Some(s)) {
+            let trimmed = s.trim()
+            if (trimmed.is_empty() || trimmed.starts_with("0001-")) {
+                return 0
+            }
+            let ts_opt: Option<std.time.Timestamp> = try {
+                .Some(std.time.parse_rfc3339(trimmed)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if (ts_opt is .Some(ts)) {
+                let ms = ts.ns / 1000000i64
+                return if (ms > 0i64) { ms } else { 0i64 }
+            }
+        }
+    }
+    0
+}
+
+// Decodes a CookieBundle from either Blood format (`expires_ms`/`refreshed_at_ms`)
+// or Go CrowdDJ `secrets.json` format (`expires`/`refreshed_at` RFC3339 strings).
+pub fn decode_cookie_bundle(raw: str) -> Option<CookieBundle> {
+    let t = raw.trim()
+    if (t.is_empty()) {
+        return .None
+    }
+    let root = try { std.json.Value.parse(t)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if (!root.is_object()) {
+        return .None
+    }
+    let refreshed_ms = parse_time_field_ms(root, "refreshed_at_ms", "refreshed_at")
+    let cookies: Vec<StoredCookie> = []
+    if (root.get_view("cookies") is .Some(arr)) {
+        if (!arr.is_array() && !arr.is_null()) {
+            return .None
+        }
+        if (arr.is_array()) {
+            for i in 0..arr.len() {
+                if (arr.at_view(i) is .Some(cv) && cv.is_object()) {
+                    let name = if (cv.get_view("name") is .Some(v)) { v.as_str() ?? "" } else { "" }
+                    let val = if (cv.get_view("value") is .Some(v)) { v.as_str() ?? "" } else { "" }
+                    let dom = if (cv.get_view("domain") is .Some(v)) { v.as_str() ?? "" } else { "" }
+                    let path = if (cv.get_view("path") is .Some(v)) { v.as_str() ?? "/" } else { "/" }
+                    let exp_ms = parse_time_field_ms(cv, "expires_ms", "expires")
+                    let secure = if (cv.get_view("secure") is .Some(v)) { v.as_bool() ?? false } else { false }
+                    let http_only = if (cv.get_view("http_only") is .Some(v)) { v.as_bool() ?? false } else { false }
+                    if (!name.is_empty()) {
+                        cookies.push(StoredCookie {
+                            name: name,
+                            value: val,
+                            domain: dom,
+                            path: if (path.is_empty()) { "/" } else { path },
+                            expires_ms: exp_ms,
+                            secure: secure,
+                            http_only: http_only,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .Some(CookieBundle {
+        cookies: cookies,
+        refreshed_at_ms: refreshed_ms,
+    })
+}
+
+pub fn load_cookie_bundle_mem(store: cdj_secrets.MemoryStore) -> Option<CookieBundle> {
+    let raw = store.get(SECRET_KEY_COOKIES)?
+    decode_cookie_bundle(raw)
+}
+
+pub fn save_cookie_bundle_mem(mut store: cdj_secrets.MemoryStore, bundle: CookieBundle) -> bool {
+    let raw = encode_cookie_bundle(bundle)
+    store.set(SECRET_KEY_COOKIES, raw)
+}
+
+pub fn clear_cookie_bundle_mem(mut store: cdj_secrets.MemoryStore) -> bool {
+    store.delete(SECRET_KEY_COOKIES)
+}
+
+pub fn load_cookie_bundle() -> Option<CookieBundle> needs { cdj_secrets.SecretsSys } {
+    let raw = cdj_secrets.get_secret(SECRET_KEY_COOKIES)?
+    decode_cookie_bundle(raw)
+}
+
+pub fn save_cookie_bundle(bundle: CookieBundle) -> bool needs { cdj_secrets.SecretsSys } {
+    let raw = encode_cookie_bundle(bundle)
+    cdj_secrets.set_secret(SECRET_KEY_COOKIES, raw)
+}
+
+pub fn clear_cookie_bundle() -> bool needs { cdj_secrets.SecretsSys } {
+    cdj_secrets.delete_secret(SECRET_KEY_COOKIES)
+}
+
+fn hex_val(b: u8) -> i32 {
+    if (b >= '0' && b <= '9') { return (b - '0').to_i32() }
+    if (b >= 'a' && b <= 'f') { return (b - 'a').to_i32() + 10 }
+    if (b >= 'A' && b <= 'F') { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+fn url_query_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while (i < n) {
+        let b = s.byte(i)
+        if (b == '+') {
+            out.push_byte(' ')
+            i += 1u64
+        } else if (b == '%' && i + 2u64 < n) {
+            let hi = hex_val(s.byte(i + 1u64))
+            let lo = hex_val(s.byte(i + 2u64))
+            if (hi >= 0 && lo >= 0) {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// Removes query parameters matching drop_keys (case-insensitive) without reordering
+// or re-encoding the remaining signed parameters.
+pub fn strip_query_params(raw_query: str, drop_keys: [str]) -> str {
+    if (raw_query.is_empty() || drop_keys.len() == 0u64) {
+        return raw_query.clone()
+    }
+    let drop: Set<str> = Set.new()
+    for dk in drop_keys {
+        let _ = drop.insert(std.text.ascii_lower_str(dk))
+    }
+    let parts = raw_query.split("&")
+    let kept: Vec<str> = []
+    for part in parts {
+        if (part.is_empty()) {
+            continue
+        }
+        let eq = part.find("=") catch { NotFound => part.len() }
+        let raw_k = part[0..eq].clone()
+        let key = std.text.ascii_lower_str(url_query_unescape(raw_k))
+        if (drop.contains(key)) {
+            continue
+        }
+        kept.push(part.clone())
+    }
+    std.text.join(kept, "&")
+}
+
+fn find_query_param(raw_query: str, want_key: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(want_key)
+    let parts = raw_query.split("&")
+    for part in parts {
+        if (part.is_empty()) {
+            continue
+        }
+        let eq = part.find("=") catch { NotFound => part.len() }
+        let key = std.text.ascii_lower_str(url_query_unescape(part[0..eq].clone()))
+        if (key == want) {
+            if (eq < part.len()) {
+                return .Some(url_query_unescape(part[(eq + 1u64)..part.len()].clone()))
+            }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+fn split_url_query(raw_url: str) -> (str, str) {
+    let qi = raw_url.find("?") catch { NotFound => return (raw_url.clone(), "") }
+    (raw_url[0..qi].clone(), raw_url[(qi + 1u64)..raw_url.len()].clone())
+}
+
+// Validates a googlevideo.com direct audio playback URL and strips MSE/redirect params.
+pub fn clean_googlevideo_audio_url(raw_url: str) -> Option<str> {
+    let u = cdj_tls.parse_url(raw_url)?
+    let host_low = std.text.ascii_lower_str(u.host)
+    if (!host_low.contains("googlevideo.com")) {
+        return .None
+    }
+    let (base, q) = split_url_query(raw_url.trim())
+    let mime = std.text.ascii_lower_str(find_query_param(q, "mime") ?? "")
+    if (!mime.starts_with("audio/")) {
+        return .None
+    }
+    if ((find_query_param(q, "sabr") ?? "") == "1") {
+        return .None
+    }
+    let drop: Vec<str> = ["range", "rn", "rbuf", "ump", "srfvp", "alr"]
+    let cleaned_q = strip_query_params(q, drop.view_of())
+    if (cleaned_q.is_empty()) {
+        .Some(base)
+    } else {
+        .Some("$base?$cleaned_q")
+    }
+}
+
+fn b64_char_val(c: u8) -> i32 {
+    if (c >= 'A' && c <= 'Z') { return (c - 'A').to_i32() }
+    if (c >= 'a' && c <= 'z') { return (c - 'a').to_i32() + 26 }
+    if (c >= '0' && c <= '9') { return (c - '0').to_i32() + 52 }
+    if (c == '+' || c == '-') { return 62 }
+    if (c == '/' || c == '_') { return 63 }
+    -1
+}
+
+// Flexible Base64 decoder accepting standard, URL-safe, padded, and unpadded payloads.
+pub fn decode_base64_flexible(s: str) -> Option<Vec<u8>> {
+    let t = s.trim()
+    if (t.is_empty()) {
+        return .Some([])
+    }
+    let clean: Vec<u8> = []
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b == '=' || b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            continue
+        }
+        let v = b64_char_val(b)
+        if (v < 0) {
+            return .None
+        }
+        clean.push(v.to_u8())
+    }
+    let n = clean.len()
+    if (n % 4u64 == 1u64) {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity((n * 3u64) / 4u64)
+    let i: u64 = 0u64
+    while (i + 1u64 < n) {
+        let a = clean[i].to_u32()
+        let b = clean[i + 1u64].to_u32()
+        out.push(((a << 2) | (b >> 4)).to_u8())
+        if (i + 2u64 < n) {
+            let c = clean[i + 2u64].to_u32()
+            out.push((((b & 0x0Fu32) << 4) | (c >> 2)).to_u8())
+            if (i + 3u64 < n) {
+                let d = clean[i + 3u64].to_u32()
+                out.push((((c & 0x03u32) << 6) | d).to_u8())
+            }
+        }
+        i += 4u64
+    }
+    .Some(out)
+}
+
+fn parse_cursor_u64_flex(c: std.json.Cursor) -> u64 {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => return 0u64 }
+    if (k == .Str) {
+        let s = try { c.as_str()? } catch { std.json.Bad { .. } => return 0u64 }
+        return std.num.parse_u64(s.trim()) ?? 0u64
+    }
+    if (k == .Number) {
+        return try { c.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    }
+    0u64
+}
+
+fn parse_sabr_format_cursor(c: std.json.Cursor) -> Option<SABRFormat> {
+    let itag = (try { c.i64_or("itag", 0)? } catch { std.json.Bad { .. } => return .None }).to_i32()
+    let mime = try { c.str_or("mime_type", "")? } catch { std.json.Bad { .. } => return .None }
+    let mime_low = std.text.ascii_lower_str(mime.trim())
+    if (itag <= 0 || !mime_low.starts_with("audio/")) {
+        return .None
+    }
+    let last_mod: u64 = match (try { c.opt_field("last_modified")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(fc) => parse_cursor_u64_flex(fc)
+        .None => 0u64
+    }
+    let xtags = c.str_or("xtags", "") ?? ""
+    let bitrate = c.i64_or("bitrate", 0) ?? 0
+    let clen = c.i64_or("content_length", 0) ?? 0
+    let dur = c.i64_or("approx_duration_ms", 0) ?? 0
+    let track_id = c.str_or("audio_track_id", "") ?? ""
+    let is_drc = c.bool_or("is_drc", false) ?? false
+    let is_vb = c.bool_or("is_vb", false) ?? false
+    .Some(SABRFormat {
+        itag: itag,
+        last_modified: last_mod,
+        xtags: xtags,
+        mime_type: mime,
+        bitrate: bitrate,
+        content_length: clen,
+        approx_duration_ms: dur,
+        audio_track_id: track_id,
+        is_drc: is_drc,
+        is_vb: is_vb,
+    })
+}
+
+// Parses a WebView2 `sabr:` JSON capture payload into a validated SABRSession.
+pub fn parse_sabr_capture_message(payload: str, expected_id: str) -> Option<SABRSession> {
+    let pb = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(pb.view_of())
+    let server_url = (try { cur.str_or("server_url", "")? } catch { std.json.Bad { .. } => return .None }).trim()
+    let u = cdj_tls.parse_url(server_url)?
+    let host_low = std.text.ascii_lower_str(u.host)
+    if (!host_low.contains("googlevideo.com") || !u.path.contains("/videoplayback")) {
+        return .None
+    }
+    let (base, q) = split_url_query(server_url)
+    if ((find_query_param(q, "sabr") ?? "") != "1") {
+        return .None
+    }
+    let drop: Vec<str> = ["rn"]
+    let cleaned_q = strip_query_params(q, drop.view_of())
+    let final_url = if (cleaned_q.is_empty()) { base } else { "$base?$cleaned_q" }
+
+    let vid = (cur.str_or("video_id", "") ?? "").trim()
+    let exp = expected_id.trim()
+    if (!exp.is_empty() && !vid.is_empty() && vid != exp) {
+        return .None
+    }
+    let final_vid = if (vid.is_empty()) { exp } else { vid }
+
+    let init_b64 = cur.str_or("initial_abr_request_b64", "") ?? ""
+    let ucfg_b64 = cur.str_or("ustreamer_config_b64", "") ?? ""
+    let init_req = decode_base64_flexible(init_b64)?
+    let ucfg = decode_base64_flexible(ucfg_b64)?
+    if (init_req.len() == 0u64 && ucfg.len() == 0u64) {
+        return .None
+    }
+    let ua = (cur.str_or("user_agent", "") ?? "").trim()
+    let formats: Vec<SABRFormat> = []
+    if (try { cur.opt_field("audio_formats")? } catch { std.json.Bad { .. } => .None } is .Some(arr)) {
+        let iter = arr
+        loop {
+            let next_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(el) = next_opt else { break }
+            if (parse_sabr_format_cursor(el) is .Some(fmt)) {
+                formats.push(fmt)
+            }
+        }
+    }
+    .Some(SABRSession {
+        video_id: final_vid,
+        server_url: final_url,
+        ustreamer_config: ucfg,
+        initial_abr_request: init_req,
+        user_agent: ua,
+        audio_formats: formats,
+    })
+}

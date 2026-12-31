@@ -1,0 +1,1372 @@
+namespace cdj_media
+
+// YouTube InnerTube track resolver, video ID extractor, format selector,
+// search/player JSON parsers, and streaming opener (direct Range/ALR or SABR).
+// Direct port of internal/media/resolver.go.
+
+pub const DESKTOP_CHROME_UA: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+pub const MAX_SEARCH_CANDIDATES: u64 = 8u64
+pub const DEFAULT_MAX_AUDIO_BYTES: u64 = 67108864u64
+pub const AUDIO_RANGE_CHUNK_BYTES: u64 = 2097152u64
+
+@derive(std.Eq, Show)
+pub struct InnerTubeClient {
+    pub name: str
+    pub version: str
+    pub client_id_header: str
+    pub origin: str
+    pub user_agent: str
+    pub is_mobile: bool
+}
+
+pub fn client_web() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "WEB",
+        version: "2.20250101.00.00",
+        client_id_header: "1",
+        origin: "https://www.youtube.com",
+        user_agent: DESKTOP_CHROME_UA,
+        is_mobile: false,
+    }
+}
+
+pub fn client_android() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "ANDROID",
+        version: "20.10.38",
+        client_id_header: "3",
+        origin: "https://www.youtube.com",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+        is_mobile: true,
+    }
+}
+
+pub fn client_tv_html5() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "TVHTML5",
+        version: "7.20250923.13.00",
+        client_id_header: "7",
+        origin: "https://www.youtube.com",
+        user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        is_mobile: false,
+    }
+}
+
+pub fn client_web_remix() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "WEB_REMIX",
+        version: "1.20261101.01.00",
+        client_id_header: "67",
+        origin: "https://music.youtube.com",
+        user_agent: DESKTOP_CHROME_UA,
+        is_mobile: false,
+    }
+}
+
+pub fn client_embedded() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "WEB_EMBEDDED_PLAYER",
+        version: "1.19700101.00.00",
+        client_id_header: "56",
+        origin: "https://www.youtube.com",
+        user_agent: DESKTOP_CHROME_UA,
+        is_mobile: false,
+    }
+}
+
+pub fn client_ios() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "IOS",
+        version: "21.02.3",
+        client_id_header: "5",
+        origin: "https://www.youtube.com",
+        user_agent: "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+        is_mobile: true,
+    }
+}
+
+pub fn client_android_vr() -> InnerTubeClient {
+    InnerTubeClient {
+        name: "ANDROID_VR",
+        version: "1.60.19",
+        client_id_header: "28",
+        origin: "https://www.youtube.com",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        is_mobile: true,
+    }
+}
+
+pub fn default_player_clients(has_auth: bool) -> Vec<InnerTubeClient> {
+    if (has_auth) {
+        [
+            client_android_vr(),
+            client_ios(),
+            client_tv_html5(),
+            client_web(),
+            client_embedded(),
+            client_android(),
+        ]
+    } else {
+        [
+            client_android_vr(),
+            client_ios(),
+            client_tv_html5(),
+            client_embedded(),
+            client_web(),
+            client_android(),
+        ]
+    }
+}
+
+// Aligns X-Youtube-Client-Name with non-mobile clients so InnerTube never rejects
+// a desktop/TV/embedded client that accidentally carries ANDROID's ID ("3").
+pub fn align_client_name_header(user_agent: str, client_version: str, current_header: str) -> str {
+    let ua = std.text.ascii_lower_str(user_agent)
+    let is_mobile = ua.contains("com.google.android.youtube")
+        || ua.contains("com.google.android.apps.youtube.vr.oculus")
+        || ua.contains("com.google.ios.youtube")
+        || ua.contains("android")
+    if (is_mobile || current_header.trim() != "3") {
+        return current_header.clone()
+    }
+    let cver = client_version.trim()
+    if (ua.contains("cobalt") || cver.starts_with("7.")) {
+        return "7"
+    }
+    if (cver.starts_with("1.1970")) {
+        return "56"
+    }
+    "1"
+}
+
+// Builds InnerTube HTTP headers, injecting Cookie + SAPISIDHASH auth headers
+// on non-mobile clients when authenticated cookies are provided.
+pub fn build_innertube_headers(
+    spec: InnerTubeClient,
+    host: str,
+    cookies: [cdj_ytauth.StoredCookie],
+    now_sec: i64,
+) -> Vec<(str, str)> {
+    let client_id = align_client_name_header(spec.user_agent, spec.version, spec.client_id_header)
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("User-Agent", spec.user_agent.clone()),
+        ("Origin", spec.origin.clone()),
+        ("Referer", "${spec.origin}/"),
+        ("X-Origin", spec.origin.clone()),
+        ("X-Youtube-Client-Name", client_id),
+        ("X-Youtube-Client-Version", spec.version.clone()),
+    ]
+    if (!spec.is_mobile && cookies.len() > 0u64) {
+        let cookie_hdr = cdj_ytauth.format_cookie_header_for_host(cookies, host)
+        if (!cookie_hdr.is_empty()) {
+            hdrs.push(("Cookie", cookie_hdr))
+        }
+        let origin = if (std.text.ascii_lower_str(host) == "music.youtube.com") {
+            "https://music.youtube.com"
+        } else {
+            spec.origin
+        }
+        let auth = cdj_ytauth.auth_headers(cookies, origin, now_sec)
+        for (k, v) in auth {
+            if (k != "Origin" && k != "X-Origin") {
+                hdrs.push((k.clone(), v.clone()))
+            }
+        }
+    }
+    hdrs
+}
+
+fn is_video_id_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '-'
+}
+
+pub fn is_valid_video_id(s: str) -> bool {
+    if (s.len() != 11u64) {
+        return false
+    }
+    for i in 0..11u64 {
+        if (!is_video_id_char(s.byte(i))) {
+            return false
+        }
+    }
+    true
+}
+
+fn take_path_segment(path: str, prefix: str) -> Option<str> {
+    if (!path.starts_with(prefix)) {
+        return .None
+    }
+    let rest = path[prefix.len()..path.len()].clone()
+    let end = rest.len()
+    let si = rest.find("/") catch { NotFound => rest.len() }
+    if (si < end) { end = si }
+    let qi = rest.find("?") catch { NotFound => rest.len() }
+    if (qi < end) { end = qi }
+    let hi = rest.find("#") catch { NotFound => rest.len() }
+    if (hi < end) { end = hi }
+    let seg = rest[0..end].trim()
+    if (is_valid_video_id(seg)) { .Some(seg) } else { .None }
+}
+
+fn extract_query_param(raw_url: str, want_key: str) -> Option<str> {
+    let qi = raw_url.find("?") catch { NotFound => return .None }
+    let q_and_frag = raw_url[(qi + 1u64)..raw_url.len()].clone()
+    let fi = q_and_frag.find("#") catch { NotFound => q_and_frag.len() }
+    let q = q_and_frag[0..fi].clone()
+    let want = std.text.ascii_lower_str(want_key)
+    for part in q.split("&") {
+        let eq = part.find("=") catch { NotFound => continue }
+        let k = std.text.ascii_lower_str(part[0..eq].trim())
+        if (k == want) {
+            return .Some(part[(eq + 1u64)..part.len()].trim())
+        }
+    }
+    .None
+}
+
+// Extracts an 11-character YouTube video ID from bare IDs or watch/youtu.be/shorts/embed/live URLs.
+pub fn extract_video_id(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if (t.is_empty()) {
+        return .None
+    }
+    if (is_valid_video_id(t)) {
+        return .Some(t)
+    }
+    let low = std.text.ascii_lower_str(t)
+    let normalized = if (low.starts_with("http://") || low.starts_with("https://")) {
+        t.clone()
+    } else if (low.contains("youtube.com/") || low.contains("youtu.be/")) {
+        "https://$t"
+    } else {
+        return .None
+    }
+    let u = cdj_tls.parse_url(normalized)?
+    let host = std.text.ascii_lower_str(u.host)
+    if (host == "youtu.be" || host.ends_with(".youtu.be")) {
+        return take_path_segment(u.path, "/")
+    }
+    if (host == "youtube.com" || host.ends_with(".youtube.com")) {
+        if (extract_query_param(normalized, "v") is .Some(v)) {
+            if (is_valid_video_id(v)) {
+                return .Some(v)
+            }
+        }
+        if (take_path_segment(u.path, "/shorts/") is .Some(id)) { return .Some(id) }
+        if (take_path_segment(u.path, "/embed/") is .Some(id)) { return .Some(id) }
+        if (take_path_segment(u.path, "/live/") is .Some(id)) { return .Some(id) }
+        if (take_path_segment(u.path, "/v/") is .Some(id)) { return .Some(id) }
+    }
+    .None
+}
+
+pub fn is_direct_video_target(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    if (low.starts_with("http://") || low.starts_with("https://")
+        || low.contains("youtube.com/") || low.contains("youtu.be/")) {
+        return true
+    }
+    is_valid_video_id(s.trim())
+}
+
+pub fn strip_stream_query_params(raw_url: str) -> str {
+    let qi = raw_url.find("?") catch { NotFound => return raw_url.clone() }
+    let base = raw_url[0..qi].clone()
+    let q = raw_url[(qi + 1u64)..raw_url.len()].clone()
+    let drop: Vec<str> = ["range", "rn", "rbuf", "ump", "srfvp", "alr"]
+    let cleaned = cdj_ytauth.strip_query_params(q, drop.view_of())
+    if (cleaned.is_empty()) { base } else { "$base?$cleaned" }
+}
+
+pub fn is_compatible_stream_url(old_url: str, new_url: str) -> bool {
+    let old_itag = extract_query_param(old_url, "itag") ?? ""
+    let new_itag = extract_query_param(new_url, "itag") ?? ""
+    if (!old_itag.is_empty() && !new_itag.is_empty() && old_itag != new_itag) {
+        return false
+    }
+    let old_clen = std.num.parse_i64(extract_query_param(old_url, "clen") ?? "") ?? 0
+    let new_clen = std.num.parse_i64(extract_query_param(new_url, "clen") ?? "") ?? 0
+    if (old_clen > 0 && new_clen > 0 && old_clen != new_clen) {
+        return false
+    }
+    true
+}
+
+// Parses HTTP `Content-Range: bytes start-end/total` (total == -1 when `*`).
+pub fn parse_content_range(header: str) -> Option<(i64, i64, i64)> {
+    let trimmed = header.trim()
+    if (trimmed.len() < 6u64) {
+        return .None
+    }
+    let prefix = std.text.ascii_lower_str(trimmed[0..6].clone())
+    if (prefix != "bytes ") {
+        return .None
+    }
+    let rest = trimmed[6..trimmed.len()].trim()
+    let slash = rest.find("/") catch { NotFound => return .None }
+    if (slash == 0u64) { return .None }
+    let range_part = rest[0..slash].trim()
+    let total_part = rest[(slash + 1u64)..rest.len()].trim()
+    let dash = range_part.find("-") catch { NotFound => return .None }
+    if (dash == 0u64) { return .None }
+    let s_val = std.num.parse_i64(range_part[0..dash].trim()) ?? -1
+    let e_val = std.num.parse_i64(range_part[(dash + 1u64)..range_part.len()].trim()) ?? -1
+    if (s_val < 0 || e_val < s_val) {
+        return .None
+    }
+    if (total_part == "*") {
+        return .Some((s_val, e_val, -1))
+    }
+    let t_val = std.num.parse_i64(total_part) ?? -1
+    if (t_val <= 0) {
+        return .None
+    }
+    .Some((s_val, e_val, t_val))
+}
+
+@derive(std.Eq, Show)
+pub struct AudioFormatCandidate {
+    pub itag: i32 = 0
+    pub url: str = ""
+    pub mime_type: str = ""
+    pub bitrate: i64 = 0
+    pub content_length: i64 = 0
+    pub audio_channels: i64 = 0
+    pub width: i64 = 0
+}
+
+pub fn clone_format_candidate(f: AudioFormatCandidate) -> AudioFormatCandidate {
+    AudioFormatCandidate {
+        itag: f.itag,
+        url: f.url.clone(),
+        mime_type: f.mime_type.clone(),
+        bitrate: f.bitrate,
+        content_length: f.content_length,
+        audio_channels: f.audio_channels,
+        width: f.width,
+    }
+}
+
+fn pick_highest_bitrate(list: [AudioFormatCandidate]) -> AudioFormatCandidate {
+    let best = clone_format_candidate(list[0])
+    for i in 1..list.len() {
+        if (list[i].bitrate > best.bitrate) {
+            best = clone_format_candidate(list[i])
+        }
+    }
+    best
+}
+
+// Selects best audio format.
+// When `prefer_aac` is true (e.g. stock Windows without opus.dll), prioritizes
+// audio/mp4 AAC (itag 141 > 140 > any audio/mp4) before WebM Opus.
+pub fn select_best_audio_format_with_pref(
+    formats: [AudioFormatCandidate],
+    prefer_aac: bool,
+) -> Result<AudioFormatCandidate, str> {
+    let premium_opus: Vec<AudioFormatCandidate> = []
+    let premium_aac: Vec<AudioFormatCandidate> = []
+    let aac_140: Vec<AudioFormatCandidate> = []
+    let aac_mp4: Vec<AudioFormatCandidate> = []
+    let opus_webm: Vec<AudioFormatCandidate> = []
+    let fallback: Vec<AudioFormatCandidate> = []
+    for f in formats {
+        if (f.url.trim().is_empty()) {
+            continue
+        }
+        let mime = std.text.ascii_lower_str(f.mime_type)
+        let is_opus_webm = mime.starts_with("audio/webm") && mime.contains("opus")
+        let is_aac_mp4 = mime.starts_with("audio/mp4") && (mime.contains("mp4a") || f.itag == 140 || f.itag == 141)
+        if (is_opus_webm && (f.itag == 774 || f.bitrate >= 200000)) {
+            premium_opus.push(clone_format_candidate(f))
+        } else if (is_aac_mp4 && (f.itag == 141 || f.bitrate >= 200000)) {
+            premium_aac.push(clone_format_candidate(f))
+        } else if (is_aac_mp4 && f.itag == 140) {
+            aac_140.push(clone_format_candidate(f))
+        } else if (is_aac_mp4) {
+            aac_mp4.push(clone_format_candidate(f))
+        } else if (is_opus_webm) {
+            opus_webm.push(clone_format_candidate(f))
+        } else if (mime.starts_with("audio/") || (f.width == 0 && f.audio_channels > 0)) {
+            fallback.push(clone_format_candidate(f))
+        }
+    }
+    if (prefer_aac) {
+        if (premium_aac.len() > 0u64) { return .Ok(pick_highest_bitrate(premium_aac.view_of())) }
+        if (aac_140.len() > 0u64) { return .Ok(pick_highest_bitrate(aac_140.view_of())) }
+        if (aac_mp4.len() > 0u64) { return .Ok(pick_highest_bitrate(aac_mp4.view_of())) }
+        if (premium_opus.len() > 0u64) { return .Ok(pick_highest_bitrate(premium_opus.view_of())) }
+        if (opus_webm.len() > 0u64) { return .Ok(pick_highest_bitrate(opus_webm.view_of())) }
+        if (fallback.len() > 0u64) { return .Ok(pick_highest_bitrate(fallback.view_of())) }
+        return .Err("no compatible audio stream format found")
+    }
+    if (premium_opus.len() > 0u64) { return .Ok(pick_highest_bitrate(premium_opus.view_of())) }
+    if (premium_aac.len() > 0u64) { return .Ok(pick_highest_bitrate(premium_aac.view_of())) }
+    if (opus_webm.len() > 0u64) { return .Ok(pick_highest_bitrate(opus_webm.view_of())) }
+    if (aac_140.len() > 0u64) { return .Ok(pick_highest_bitrate(aac_140.view_of())) }
+    if (aac_mp4.len() > 0u64) { return .Ok(pick_highest_bitrate(aac_mp4.view_of())) }
+    if (fallback.len() > 0u64) { return .Ok(pick_highest_bitrate(fallback.view_of())) }
+    .Err("no compatible audio stream format found")
+}
+
+// Selects best audio format: Premium Opus (774 / >=200k) > Premium AAC (141 / >=200k) > WebM Opus > fallback.
+pub fn select_best_audio_format(formats: [AudioFormatCandidate]) -> Result<AudioFormatCandidate, str> {
+    select_best_audio_format_with_pref(formats, false)
+}
+
+pub fn build_player_request_json(video_id: str, spec: InnerTubeClient) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("videoId", video_id)
+    w.field_bool("contentCheckOk", true)
+    w.field_bool("racyCheckOk", true)
+    w.field_object("context") { mw =>
+        mw.field_object("client") { cw =>
+            cw.field_str("hl", "en")
+            cw.field_str("gl", "US")
+            cw.field_str("clientName", spec.name)
+            cw.field_str("clientVersion", spec.version)
+            if (spec.name == "ANDROID_VR") {
+                cw.field_str("deviceMake", "Oculus")
+                cw.field_str("deviceModel", "Quest 3")
+                cw.field_str("osName", "Android")
+                cw.field_str("osVersion", "12L")
+                cw.field_i64("androidSdkVersion", 32)
+            } else if (spec.name == "IOS") {
+                cw.field_str("deviceModel", "iPhone16,2")
+                cw.field_str("osName", "iPhone")
+                cw.field_str("osVersion", "18.3.2.22D82")
+            } else if (spec.name == "ANDROID") {
+                cw.field_str("osName", "Android")
+                cw.field_str("osVersion", "11")
+                cw.field_i64("androidSdkVersion", 30)
+            }
+        }
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+pub fn build_search_request_json(query: str, spec: InnerTubeClient) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_object("context") { mw =>
+        mw.field_object("client") { cw =>
+            cw.field_str("hl", "en")
+            cw.field_str("gl", "US")
+            cw.field_str("clientName", spec.name)
+            cw.field_str("clientVersion", spec.version)
+        }
+    }
+    w.field_str("query", query)
+    w.field_str("params", "EgIQAQ==")
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+fn json_str_or_empty(v: view std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+fn json_i64_flex(v: view std.json.Value) -> i64 {
+    if (v.as_i64() is .Some(n)) {
+        return n
+    }
+    if (v.as_str() is .Some(s)) {
+        return std.num.parse_i64(s.trim()) ?? 0
+    }
+    0
+}
+
+fn best_thumb_from_value(vd: view std.json.Value, video_id: str) -> str {
+    let best_url = ""
+    let best_w: i64 = 0
+    if (vd.get_view("thumbnail") is .Some(th)) {
+        if (th.get_view("thumbnails") is .Some(arr) && arr.is_array()) {
+            for i in 0..arr.len() {
+                if (arr.at_view(i) is .Some(item)) {
+                    let u = if (item.get_view("url") is .Some(uv)) { json_str_or_empty(uv) } else { "" }
+                    let w = if (item.get_view("width") is .Some(wv)) { json_i64_flex(wv) } else { 0 }
+                    if (!u.is_empty() && w >= best_w) {
+                        best_w = w
+                        best_url = u
+                    }
+                }
+            }
+        }
+    }
+    if (best_url.is_empty() && !video_id.is_empty()) {
+        return "https://i.ytimg.com/vi/$video_id/hqdefault.jpg"
+    }
+    best_url
+}
+
+// Parses an InnerTube `/youtubei/v1/player` JSON body into `(track, audio_formats, is_live)`.
+pub fn parse_player_response(
+    json_str: str,
+    now_ms: i64,
+) -> Result<(cdj_config.Track, Vec<AudioFormatCandidate>, bool), str> {
+    let root = try { std.json.Value.parse(json_str)? } catch {
+        e => return .Err("decode player JSON: ${e.format()}")
+    }
+    let play_status = ""
+    let play_reason = ""
+    if (root.get_view("playabilityStatus") is .Some(ps)) {
+        if (ps.get_view("status") is .Some(sv)) { play_status = json_str_or_empty(sv) }
+        if (ps.get_view("reason") is .Some(rv)) { play_reason = json_str_or_empty(rv) }
+    }
+    if (!play_status.is_empty() && std.text.ascii_upper_str(play_status) != "OK") {
+        let msg = if (!play_reason.is_empty()) { play_reason } else { play_status }
+        return .Err("video unavailable: $msg")
+    }
+
+    let vid = ""
+    let title = ""
+    let author = ""
+    let len_sec: i64 = 0
+    let view_count: i64 = 0
+    let is_live = false
+    let tags: Vec<str> = []
+    let thumb_url = ""
+    if (root.get_view("videoDetails") is .Some(vd)) {
+        if (vd.get_view("videoId") is .Some(v)) { vid = json_str_or_empty(v) }
+        if (vd.get_view("title") is .Some(v)) { title = json_str_or_empty(v) }
+        if (vd.get_view("author") is .Some(v)) { author = json_str_or_empty(v) }
+        if (vd.get_view("lengthSeconds") is .Some(v)) { len_sec = json_i64_flex(v) }
+        if (vd.get_view("viewCount") is .Some(v)) { view_count = json_i64_flex(v) }
+        if (vd.get_view("isLiveContent") is .Some(v)) { is_live = v.as_bool() ?? false }
+        if (vd.get_view("keywords") is .Some(kw) && kw.is_array()) {
+            for i in 0..kw.len() {
+                if (kw.at_view(i) is .Some(kv)) {
+                    let s = json_str_or_empty(kv)
+                    if (!s.is_empty()) { tags.push(s) }
+                }
+            }
+        }
+        thumb_url = best_thumb_from_value(vd, vid)
+    }
+
+    let category = ""
+    if (root.get_view("microformat") is .Some(mf)) {
+        if (mf.get_view("playerMicroformatRenderer") is .Some(pmr)) {
+            if (pmr.get_view("category") is .Some(cv)) { category = json_str_or_empty(cv) }
+            if (view_count == 0) {
+                if (pmr.get_view("viewCount") is .Some(vv)) { view_count = json_i64_flex(vv) }
+            }
+        }
+    }
+
+    let formats: Vec<AudioFormatCandidate> = []
+    if (root.get_view("streamingData") is .Some(sd)) {
+        if (sd.get_view("adaptiveFormats") is .Some(arr) && arr.is_array()) {
+            for i in 0..arr.len() {
+                if (arr.at_view(i) is .Some(fv)) {
+                    let url = if (fv.get_view("url") is .Some(u)) { json_str_or_empty(u) } else { "" }
+                    let mime = if (fv.get_view("mimeType") is .Some(m)) { json_str_or_empty(m) } else { "" }
+                    let itag = if (fv.get_view("itag") is .Some(it)) { json_i64_flex(it).to_i32() } else { 0 }
+                    let bitrate = if (fv.get_view("bitrate") is .Some(br)) { json_i64_flex(br) } else { 0 }
+                    let clen = if (fv.get_view("contentLength") is .Some(cl)) { json_i64_flex(cl) } else { 0 }
+                    let chans = if (fv.get_view("audioChannels") is .Some(ac)) { json_i64_flex(ac) } else { 0 }
+                    let width = if (fv.get_view("width") is .Some(w)) { json_i64_flex(w) } else { 0 }
+                    if (!url.is_empty()) {
+                        formats.push(AudioFormatCandidate {
+                            itag: itag,
+                            url: url,
+                            mime_type: mime,
+                            bitrate: bitrate,
+                            content_length: clen,
+                            audio_channels: chans,
+                            width: width,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if (vid.is_empty()) {
+        return .Err("missing videoId in player response")
+    }
+    let track = cdj_config.Track {
+        id: vid.clone(),
+        title: title,
+        artist: author,
+        duration_ms: len_sec * 1000,
+        thumbnail_url: thumb_url,
+        webpage_url: "https://www.youtube.com/watch?v=$vid",
+        category: category,
+        view_count: view_count,
+        tags: tags,
+        added_at_ms: now_ms,
+    }
+    .Ok((track, formats, is_live || len_sec == 0))
+}
+
+fn collect_video_ids_from_value(v: view std.json.Value, limit: u64, mut seen: Set<str>, mut out: Vec<str>) {
+    if (out.len() >= limit) {
+        return
+    }
+    if (v.is_array()) {
+        for i in 0..v.len() {
+            if (v.at_view(i) is .Some(item)) {
+                collect_video_ids_from_value(item, limit, mut seen, mut out)
+                if (out.len() >= limit) { return }
+            }
+        }
+        return
+    }
+    if (!v.is_object()) {
+        return
+    }
+    if (v.get_view("videoRenderer") is .Some(vr)) {
+        let id = if (vr.get_view("videoId") is .Some(iv)) { json_str_or_empty(iv) } else { "" }
+        let has_length = vr.get_view("lengthText") is .Some(_)
+        if (has_length && is_valid_video_id(id) && !seen.contains(id)) {
+            let _ = seen.insert(id.clone())
+            out.push(id)
+            if (out.len() >= limit) { return }
+        }
+    }
+    // Descend known search containers in deterministic order.
+    let keys: Vec<str> = [
+        "contents",
+        "twoColumnSearchResultsRenderer",
+        "primaryContents",
+        "sectionListRenderer",
+        "itemSectionRenderer",
+        "shelfRenderer",
+        "content",
+        "verticalListRenderer",
+        "items",
+    ]
+    for k in keys {
+        if (v.get_view(k) is .Some(child)) {
+            collect_video_ids_from_value(child, limit, mut seen, mut out)
+            if (out.len() >= limit) { return }
+        }
+    }
+}
+
+// Extracts up to `limit` unique non-live video IDs from an InnerTube `/search` JSON response.
+pub fn parse_search_video_ids(json_str: str, limit: u64) -> Vec<str> {
+    if (limit == 0u64) {
+        return []
+    }
+    let root = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => return []
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    collect_video_ids_from_value(root, limit, mut seen, mut out)
+    out
+}
+
+pub fn fetch_player_response(
+    video_id: str,
+    spec: InnerTubeClient,
+    cookies: [cdj_ytauth.StoredCookie],
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<(cdj_config.Track, Vec<AudioFormatCandidate>, bool), str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let url = "${spec.origin}/youtubei/v1/player?prettyPrint=false"
+    let host = if (spec.origin.contains("music.youtube.com")) { "music.youtube.com" } else { "www.youtube.com" }
+    let hdrs = build_innertube_headers(spec, host, cookies, now_sec)
+    let body = build_player_request_json(video_id, spec)
+    let resp = cdj_tls.http_request("POST", url, hdrs.view_of(), body)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("innertube player ${spec.name} HTTP ${resp.status}")
+    }
+    parse_player_response(resp.body, now_ms)
+}
+
+pub fn search_video_ids(
+    query: str,
+    limit: u64,
+    cookies: [cdj_ytauth.StoredCookie],
+    now_sec: i64,
+) -> Result<Vec<str>, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let spec = client_web()
+    let url = "${spec.origin}/youtubei/v1/search?prettyPrint=false"
+    let hdrs = build_innertube_headers(spec, "www.youtube.com", cookies, now_sec)
+    let body = build_search_request_json(query, spec)
+    let resp = cdj_tls.http_request("POST", url, hdrs.view_of(), body)?
+    if (resp.status < 200 || resp.status >= 300) {
+        return .Err("innertube search HTTP ${resp.status}")
+    }
+    let ids = parse_search_video_ids(resp.body, limit)
+    if (ids.len() == 0u64) {
+        return .Err("no matching video found for query")
+    }
+    .Ok(ids)
+}
+
+// Parses only the video category from an InnerTube `/youtubei/v1/player` response,
+// ignoring `playabilityStatus` (so `UNPLAYABLE: "The page needs to be reloaded."` still
+// yields the category) while requiring a non-empty `videoDetails.videoId`.
+pub fn parse_player_category_only(json_str: str) -> Option<str> {
+    let root = try { std.json.Value.parse(json_str)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let vid = ""
+    if (root.get_view("videoDetails") is .Some(vd)) {
+        if (vd.get_view("videoId") is .Some(v)) {
+            vid = json_str_or_empty(v).trim()
+        }
+    }
+    if (vid.is_empty()) {
+        return .None
+    }
+    if (root.get_view("microformat") is .Some(mf)) {
+        if (mf.get_view("playerMicroformatRenderer") is .Some(pmr)) {
+            if (pmr.get_view("category") is .Some(cv)) {
+                let cat = json_str_or_empty(cv).trim()
+                if (!cat.is_empty()) {
+                    return .Some(cat)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn fetch_video_category_web(
+    video_id: str,
+    cookies: [cdj_ytauth.StoredCookie],
+    now_sec: i64,
+) -> str needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let spec = client_web()
+    let url = "${spec.origin}/youtubei/v1/player?prettyPrint=false"
+    let hdrs = build_innertube_headers(spec, "www.youtube.com", cookies, now_sec)
+    let body = build_player_request_json(video_id, spec)
+    let resp = match (cdj_tls.http_request("POST", url, hdrs.view_of(), body)) {
+        .Ok(r) => r
+        .Err(_) => return ""
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+        return ""
+    }
+    parse_player_category_only(resp.body) ?? ""
+}
+
+// Resolves a YouTube URL, video ID, or search query into Track metadata plus optional
+// direct playable audio format selected with `prefer_aac`.
+pub fn resolve_playable_track(
+    query: str,
+    limit_to_music: bool,
+    cookies: [cdj_ytauth.StoredCookie],
+    prefer_aac: bool,
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<(cdj_config.Track, Option<AudioFormatCandidate>), str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let trimmed = query.trim()
+    if (trimmed.is_empty()) {
+        return .Err("empty query")
+    }
+    let clients = default_player_clients(cdj_ytauth.has_authenticated_cookies(cookies))
+    if (extract_video_id(trimmed) is .Some(vid)) {
+        let last_err = "no playable formats found"
+        let first_meta: Option<cdj_config.Track> = .None
+        let fetched_web_cat = false
+        let cached_web_cat = ""
+        for spec in clients {
+            match (fetch_player_response(vid, spec, cookies, now_sec, now_ms)) {
+                .Ok((track, fmts, is_live)) => {
+                    if (is_live) {
+                        return .Err("live streams cannot be requested")
+                    }
+                    if (track.category.trim().is_empty()) {
+                        if (!fetched_web_cat) {
+                            fetched_web_cat = true
+                            cached_web_cat = fetch_video_category_web(vid, cookies, now_sec)
+                        }
+                        if (!cached_web_cat.is_empty()) {
+                            track.category = cached_web_cat.clone()
+                        }
+                    }
+                    if (select_best_audio_format_with_pref(fmts.view_of(), prefer_aac) is .Ok(best)) {
+                        return .Ok((track, .Some(best)))
+                    }
+                    if (first_meta is .None) {
+                        first_meta = .Some(track)
+                    }
+                }
+                .Err(e) => { last_err = e }
+            }
+        }
+        if (first_meta is .Some(t)) {
+            return .Ok((t, .None))
+        }
+        return .Err("resolve failed: $last_err")
+    }
+    let ids = search_video_ids(trimmed, MAX_SEARCH_CANDIDATES, cookies, now_sec)?
+    let first_ok: Option<(cdj_config.Track, Option<AudioFormatCandidate>)> = .None
+    let saw_category = false
+    let meta_clients: Vec<InnerTubeClient> = [client_ios(), client_android(), client_android_vr()]
+    for id in ids {
+        let picked: Option<(cdj_config.Track, Vec<AudioFormatCandidate>, bool)> = .None
+        for spec in meta_clients {
+            match (fetch_player_response(id, spec, cookies, now_sec, now_ms)) {
+                .Ok((t, f, live)) => {
+                    picked = .Some((t, f, live))
+                    break
+                }
+                .Err(_) => continue
+            }
+        }
+        let .Some((track, fmts, is_live)) = picked else {
+            continue
+        }
+        if (is_live) { continue }
+        if (track.category.trim().is_empty()) {
+            track.category = fetch_video_category_web(id, cookies, now_sec)
+        }
+        let best_opt: Option<AudioFormatCandidate> = match (select_best_audio_format_with_pref(fmts.view_of(), prefer_aac)) {
+            .Ok(b) => .Some(b)
+            .Err(_) => .None
+        }
+        if (!limit_to_music) {
+            return .Ok((track, best_opt))
+        }
+        if (!track.category.trim().is_empty()) {
+            saw_category = true
+            if (is_music_category(track.category)) {
+                return .Ok((track, best_opt))
+            }
+        }
+        if (first_ok is .None) {
+            first_ok = .Some((track, best_opt))
+        }
+    }
+    if (saw_category) {
+        return .Err("no matching video found in YouTube's Music category")
+    }
+    if (first_ok is .Some(pair)) {
+        return .Ok(pair)
+    }
+    .Err("no matching video found for query")
+}
+
+// Resolves a YouTube URL, video ID, or search query into Track metadata.
+pub fn resolve_track(
+    query: str,
+    limit_to_music: bool,
+    cookies: [cdj_ytauth.StoredCookie],
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<cdj_config.Track, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let (track, _) = resolve_playable_track(query, limit_to_music, cookies, false, now_sec, now_ms)?
+    .Ok(track)
+}
+
+// Resolves a playable audio stream (direct URL or SABR) for `video_id`:
+// tries InnerTube clients first (ANDROID_VR, IOS, TVHTML5, EMBEDDED, WEB, ANDROID)
+// and falls back to Edge WebView2 (`cdj_ytauth.extract_audio_stream`) if available.
+pub fn resolve_audio_stream_for_video(
+    video_id: str,
+    cookies: [cdj_ytauth.StoredCookie],
+    prefer_aac: bool,
+    webview_data_dir: str,
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<cdj_ytauth.AudioStreamResult, str> needs { cdj_tls.TlsSys, cdj_ytauth.WebViewSys, std.sys.Net, std.sys.Dns } {
+    let trimmed = video_id.trim()
+    if (trimmed.is_empty()) {
+        return .Err("empty video ID")
+    }
+    let vid = extract_video_id(trimmed) ?? trimmed
+    let clients = default_player_clients(cdj_ytauth.has_authenticated_cookies(cookies))
+    let last_err = "no playable audio formats found"
+    for spec in clients {
+        match (fetch_player_response(vid, spec, cookies, now_sec, now_ms)) {
+            .Ok((_, fmts, is_live)) => {
+                if (is_live) {
+                    return .Err("live streams cannot be requested")
+                }
+                if (select_best_audio_format_with_pref(fmts.view_of(), prefer_aac) is .Ok(best)) {
+                    return .Ok(cdj_ytauth.AudioStreamResult {
+                        direct_url: best.url,
+                        user_agent: spec.user_agent.clone(),
+                        sabr: .None,
+                    })
+                }
+            }
+            .Err(e) => { last_err = e }
+        }
+    }
+    if (!webview_data_dir.trim().is_empty() && cdj_ytauth.webview_available()) {
+        match (cdj_ytauth.extract_audio_stream(webview_data_dir, vid)) {
+            .Ok(res) => return .Ok(res)
+            .Err(we) => return .Err("InnerTube ($last_err) and WebView2 ($we) failed")
+        }
+    }
+    .Err("resolve audio stream failed: $last_err")
+}
+
+pub fn format_range_header(offset: u64, chunk_size: u64) -> str {
+    let cs = if (chunk_size == 0u64) { AUDIO_RANGE_CHUNK_BYTES } else { chunk_size }
+    let end = offset + cs - 1u64
+    "bytes=$offset-$end"
+}
+
+fn push_unique_format_candidates(
+    formats: [AudioFormatCandidate],
+    prefer_aac: bool,
+) -> Vec<AudioFormatCandidate> {
+    let ordered: Vec<AudioFormatCandidate> = []
+    let remaining: Vec<AudioFormatCandidate> = []
+    for f in formats {
+        if (!f.url.trim().is_empty()) {
+            remaining.push(clone_format_candidate(f))
+        }
+    }
+    while (remaining.len() > 0u64) {
+        let best = match (select_best_audio_format_with_pref(remaining.view_of(), prefer_aac)) {
+            .Ok(b) => b
+            .Err(_) => break
+        }
+        let next_rem: Vec<AudioFormatCandidate> = []
+        let dropped = false
+        for r in remaining {
+            if (!dropped && r.itag == best.itag && r.url == best.url) {
+                dropped = true
+                continue
+            }
+            next_rem.push(clone_format_candidate(r))
+        }
+        ordered.push(best)
+        remaining = next_rem
+    }
+    ordered
+}
+
+priv fn fetch_one_range_chunk(
+    cur_url: str,
+    user_agent: str,
+    offset: u64,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<(cdj_tls.StreamResponse, Vec<u8>), str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let hdrs: Vec<(str, str)> = [
+        ("Origin", "https://music.youtube.com"),
+        ("Referer", "https://music.youtube.com/"),
+        ("Range", format_range_header(offset, AUDIO_RANGE_CHUNK_BYTES)),
+    ]
+    if (!user_agent.is_empty()) {
+        hdrs.push(("User-Agent", user_agent.clone()))
+    }
+    let chunk_buf = std.bytes.Bytes.new()
+    let sr = cdj_tls.http_stream_get_abortable(cur_url, hdrs.view_of(), 15000, stop_flag) { piece =>
+        if (stop_flag.load(.Acquire)) {
+            return false
+        }
+        if (piece.len() > 0u64) {
+            chunk_buf.push_bytes(piece)
+        }
+        true
+    }?
+    .Ok((sr, std.bytes.Bytes.into_vec(move chunk_buf)))
+}
+
+fn open_direct_audio_range_abortable(
+    start_url: str,
+    user_agent: str,
+    stop_flag: std.sync.Atomic<bool>,
+    on_chunk: [u8] -> bool,
+) -> Result<u64, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let cur_url = strip_stream_query_params(start_url)
+    let offset: u64 = 0u64
+    let checked_header = false
+    let total_sent: u64 = 0u64
+
+    loop {
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let (sr, chunk_vec) = fetch_one_range_chunk(cur_url, user_agent, offset, stop_flag)?
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        if (sr.status == 416 && offset > 0u64) {
+            return .Ok(total_sent)
+        }
+        if (sr.status < 200 || sr.status >= 300) {
+            return .Err("HTTP ${sr.status} fetching audio stream")
+        }
+        if (!sr.final_url.trim().is_empty()) {
+            cur_url = sr.final_url.clone()
+        }
+        let chunk_len = chunk_vec.len()
+        if (!checked_header && chunk_len > 0u64) {
+            checked_header = true
+            if (!cdj_audio.is_supported_container_header(chunk_vec.view_of())) {
+                return .Err("unsupported audio container header")
+            }
+        }
+        let callback_aborted = false
+        if (chunk_len > 0u64) {
+            total_sent += chunk_len
+            if (!on_chunk(chunk_vec.view_of())) {
+                callback_aborted = true
+            }
+        }
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        if (sr.status == 200) {
+            return .Ok(total_sent)
+        }
+        if (sr.status != 206) {
+            return .Err("HTTP ${sr.status} fetching audio stream")
+        }
+        let total: i64 = match (parse_content_range(sr.content_range)) {
+            .Some((_, _, t)) => t
+            .None => -1
+        }
+        let advanced = if (sr.bytes_read > 0u64) { sr.bytes_read } else { chunk_len }
+        offset += advanced
+        if ((total > 0 && offset.to_i64() >= total) || advanced == 0u64 || callback_aborted) {
+            return .Ok(total_sent)
+        }
+    }
+}
+
+// Opens an audio stream from either a direct URL (2 MiB Range-chunked via
+// `cdj_tls.http_stream_get_abortable`) or a SABR session, honoring `prefer_aac` and aborting on `stop_flag`.
+pub fn open_audio_stream_abortable_with_pref(
+    result: cdj_ytauth.AudioStreamResult,
+    prefer_aac: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    on_chunk: [u8] -> bool,
+) -> Result<u64, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    if (!result.direct_url.trim().is_empty()) {
+        return open_direct_audio_range_abortable(result.direct_url, result.user_agent, stop_flag, on_chunk)
+    }
+    if (result.sabr is .Some(sess)) {
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        return fetch_sabr_audio_stream_abortable(sess, prefer_aac, stop_flag, on_chunk)
+    }
+    .Err("AudioStreamResult has neither direct_url nor sabr session")
+}
+
+// Opens an audio stream from either a direct URL (2 MiB Range-chunked via
+// `cdj_tls.http_stream_get_abortable`) or a SABR session, aborting promptly when `stop_flag` is set.
+pub fn open_audio_stream_abortable(
+    result: cdj_ytauth.AudioStreamResult,
+    stop_flag: std.sync.Atomic<bool>,
+    on_chunk: [u8] -> bool,
+) -> Result<u64, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    open_audio_stream_abortable_with_pref(result, false, stop_flag, on_chunk)
+}
+
+// Opens an audio stream from either a direct URL (Range/ALR via cdj_tls.http_stream_get)
+// or a SABR session (`fetch_sabr_audio_stream`), validating container magic bytes.
+pub fn open_audio_stream(
+    result: cdj_ytauth.AudioStreamResult,
+    on_chunk: [u8] -> bool,
+) -> Result<u64, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let stop = std.sync.Atomic.new(false)
+    open_audio_stream_abortable_with_pref(result, false, stop, on_chunk)
+}
+
+// Streams an audio result into memory up to `max_bytes` (default 64 MiB when 0),
+// honoring `prefer_aac` for SABR sessions and aborting on `stop_flag`.
+pub fn fetch_audio_bytes_abortable_with_pref(
+    result: cdj_ytauth.AudioStreamResult,
+    prefer_aac: bool,
+    max_bytes: u64,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<Vec<u8>, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    let cap = if (max_bytes == 0u64) { DEFAULT_MAX_AUDIO_BYTES } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    let _ = open_audio_stream_abortable_with_pref(result, prefer_aac, stop_flag) { chunk =>
+        if (stop_flag.load(.Acquire) || out.len() >= cap) {
+            return false
+        }
+        let rem = cap - out.len()
+        let take = std.num.min<u64>(chunk.len(), rem)
+        out.push_bytes(chunk[0..take])
+        out.len() < cap
+    }?
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    if (vec.len() == 0u64) {
+        return .Err("fetched empty audio stream")
+    }
+    .Ok(vec)
+}
+
+// Streams an audio result into memory up to `max_bytes` (default 64 MiB when 0), aborting on `stop_flag`.
+pub fn fetch_audio_bytes_abortable(
+    result: cdj_ytauth.AudioStreamResult,
+    max_bytes: u64,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<Vec<u8>, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    fetch_audio_bytes_abortable_with_pref(result, false, max_bytes, stop_flag)
+}
+
+// Streams an audio result into memory up to `max_bytes` (default 64 MiB when 0).
+pub fn fetch_audio_bytes(
+    result: cdj_ytauth.AudioStreamResult,
+    max_bytes: u64,
+) -> Result<Vec<u8>, str> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let stop = std.sync.Atomic.new(false)
+    fetch_audio_bytes_abortable_with_pref(result, false, max_bytes, stop)
+}
+
+// Resolves and fetches audio bytes across InnerTube clients (trying fast direct clients
+// ANDROID_VR -> IOS -> TVHTML5 first when WebView2 is available, falling back immediately to WebView2
+// direct/SABR extraction with raw binary protobuf POSTs and `prefer_aac`).
+pub fn resolve_and_fetch_audio_abortable(
+    video_id: str,
+    cookies: [cdj_ytauth.StoredCookie],
+    prefer_aac: bool,
+    webview_data_dir: str,
+    max_bytes: u64,
+    stop_flag: std.sync.Atomic<bool>,
+    now_sec: i64,
+    now_ms: i64,
+) -> Result<(Vec<u8>, str), str> needs { cdj_tls.TlsSys, cdj_ytauth.WebViewSys, std.sys.Net, std.sys.Dns } {
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    let trimmed = video_id.trim()
+    if (trimmed.is_empty()) {
+        return .Err("empty video ID")
+    }
+    let vid = extract_video_id(trimmed) ?? trimmed
+    let has_wv2 = !webview_data_dir.trim().is_empty() && cdj_ytauth.webview_available()
+    let clients: Vec<InnerTubeClient> = if (has_wv2) {
+        [client_android_vr(), client_ios(), client_tv_html5()]
+    } else {
+        default_player_clients(cdj_ytauth.has_authenticated_cookies(cookies))
+    }
+    let last_err = "no playable audio formats found"
+
+    for spec in clients {
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let fmts = match (fetch_player_response(vid, spec, cookies, now_sec, now_ms)) {
+            .Ok((_, f, is_live)) => {
+                if (is_live) {
+                    return .Err("live streams cannot be requested")
+                }
+                f
+            }
+            .Err(e) => {
+                last_err = "${spec.name}: $e"
+                continue
+            }
+        }
+        let ordered = push_unique_format_candidates(fmts.view_of(), prefer_aac)
+        for cand in ordered {
+            if (stop_flag.load(.Acquire)) {
+                return .Err("aborted")
+            }
+            let res = cdj_ytauth.AudioStreamResult {
+                direct_url: cand.url.clone(),
+                user_agent: spec.user_agent.clone(),
+                sabr: .None,
+            }
+            match (fetch_audio_bytes_abortable_with_pref(res, prefer_aac, max_bytes, stop_flag)) {
+                .Ok(bytes) => {
+                    let info = "client=${spec.name} itag=${cand.itag} mime=${cand.mime_type} bytes=${bytes.len()}"
+                    return .Ok((bytes, info))
+                }
+                .Err(e) => {
+                    if (stop_flag.load(.Acquire) || e == "aborted") {
+                        return .Err("aborted")
+                    }
+                    last_err = "${spec.name} itag=${cand.itag}: $e"
+                    if (e.contains("HTTP 403")) {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    if (has_wv2) {
+        let wv_res = match (cdj_ytauth.extract_audio_stream(webview_data_dir, vid)) {
+            .Ok(r) => r
+            .Err(we) => return .Err("InnerTube ($last_err) and WebView2 ($we) failed")
+        }
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let is_sabr = wv_res.direct_url.trim().is_empty() && wv_res.sabr is .Some(_)
+        let sel_itag: i32 = match (wv_res.sabr) {
+            .Some(sess) => match (SabrStreamState.from_session_with_pref(sess, prefer_aac)) {
+                .Ok(st) => st.selected_format.itag
+                .Err(_) => 0
+            }
+            .None => 0
+        }
+        match (fetch_audio_bytes_abortable_with_pref(wv_res, prefer_aac, max_bytes, stop_flag)) {
+            .Ok(bytes) => {
+                let info = if (is_sabr) {
+                    "client=WEBVIEW2_SABR itag=$sel_itag bytes=${bytes.len()} (innertube=$last_err)"
+                } else {
+                    "client=WEBVIEW2_DIRECT bytes=${bytes.len()} (innertube=$last_err)"
+                }
+                return .Ok((bytes, info))
+            }
+            .Err(we) => {
+                if (stop_flag.load(.Acquire) || we == "aborted") {
+                    return .Err("aborted")
+                }
+                return .Err("InnerTube ($last_err) and WebView2 fetch ($we) failed")
+            }
+        }
+    }
+    .Err("resolve and fetch audio failed: $last_err")
+}
+
+priv fn stream_candidate_counting(
+    res: cdj_ytauth.AudioStreamResult,
+    prefer_aac: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    on_chunk: [u8] -> bool,
+) -> (bool, u64, str) needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let emitted = false
+    let total: u64 = 0u64
+    let r = open_audio_stream_abortable_with_pref(res, prefer_aac, stop_flag) { ch =>
+        if (ch.len() > 0u64) {
+            emitted = true
+            total += ch.len()
+        }
+        on_chunk(ch)
+    }
+    match (r) {
+        .Ok(n) => (emitted, if (n > total) { n } else { total }, "")
+        .Err(e) => (emitted, total, e)
+    }
+}
+
+// Resolves and streams audio chunks directly to `on_chunk` without buffering the whole
+// track into RAM. Uses the same fast client order (`ANDROID_VR` -> `IOS` -> `TVHTML5` -> WebView2
+// when available; full `default_player_clients` otherwise). If a candidate fails before
+// emitting any bytes (`!emitted_any`) and not aborted, tries the next candidate/WebView2.
+pub fn resolve_and_stream_audio_abortable(
+    video_id: str,
+    cookies: [cdj_ytauth.StoredCookie],
+    prefer_aac: bool,
+    webview_data_dir: str,
+    stop_flag: std.sync.Atomic<bool>,
+    now_sec: i64,
+    now_ms: i64,
+    on_chunk: [u8] -> bool,
+) -> Result<str, str> needs { cdj_tls.TlsSys, cdj_ytauth.WebViewSys, std.sys.Net, std.sys.Dns } {
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    let trimmed = video_id.trim()
+    if (trimmed.is_empty()) {
+        return .Err("empty video ID")
+    }
+    let vid = extract_video_id(trimmed) ?? trimmed
+    let has_wv2 = !webview_data_dir.trim().is_empty() && cdj_ytauth.webview_available()
+    let clients: Vec<InnerTubeClient> = if (has_wv2) {
+        [client_android_vr(), client_ios(), client_tv_html5()]
+    } else {
+        default_player_clients(cdj_ytauth.has_authenticated_cookies(cookies))
+    }
+    let last_err = "no playable audio formats found"
+
+    for spec in clients {
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let fmts = match (fetch_player_response(vid, spec, cookies, now_sec, now_ms)) {
+            .Ok((_, f, is_live)) => {
+                if (is_live) {
+                    return .Err("live streams cannot be requested")
+                }
+                f
+            }
+            .Err(e) => {
+                last_err = "${spec.name}: $e"
+                continue
+            }
+        }
+        let ordered = push_unique_format_candidates(fmts.view_of(), prefer_aac)
+        for cand in ordered {
+            if (stop_flag.load(.Acquire)) {
+                return .Err("aborted")
+            }
+            let res = cdj_ytauth.AudioStreamResult {
+                direct_url: cand.url.clone(),
+                user_agent: spec.user_agent.clone(),
+                sabr: .None,
+            }
+            let (emitted, total, err_msg) = stream_candidate_counting(res, prefer_aac, stop_flag, on_chunk)
+            if (err_msg.is_empty()) {
+                return .Ok("client=${spec.name} itag=${cand.itag} bytes=$total")
+            }
+            if (stop_flag.load(.Acquire) || err_msg == "aborted") {
+                return .Err("aborted")
+            }
+            if (emitted) {
+                return .Err("${spec.name} itag=${cand.itag} mid-stream error after $total bytes: $err_msg")
+            }
+            last_err = "${spec.name} itag=${cand.itag}: $err_msg"
+            if (err_msg.contains("HTTP 403")) {
+                break
+            }
+        }
+    }
+
+    if (stop_flag.load(.Acquire)) {
+        return .Err("aborted")
+    }
+    if (has_wv2) {
+        let wv_res = match (cdj_ytauth.extract_audio_stream(webview_data_dir, vid)) {
+            .Ok(r) => r
+            .Err(we) => return .Err("InnerTube ($last_err) and WebView2 ($we) failed")
+        }
+        if (stop_flag.load(.Acquire)) {
+            return .Err("aborted")
+        }
+        let is_sabr = wv_res.direct_url.trim().is_empty() && wv_res.sabr is .Some(_)
+        let sel_itag: i32 = match (wv_res.sabr) {
+            .Some(sess) => match (SabrStreamState.from_session_with_pref(sess, prefer_aac)) {
+                .Ok(st) => st.selected_format.itag
+                .Err(_) => 0
+            }
+            .None => 0
+        }
+        let (emitted, total, err_msg) = stream_candidate_counting(wv_res, prefer_aac, stop_flag, on_chunk)
+        if (err_msg.is_empty()) {
+            let label = if (is_sabr) {
+                "client=WEBVIEW2_SABR itag=$sel_itag bytes=$total (innertube=$last_err)"
+            } else {
+                "client=WEBVIEW2_DIRECT bytes=$total (innertube=$last_err)"
+            }
+            return .Ok(label)
+        }
+        if (stop_flag.load(.Acquire) || err_msg == "aborted") {
+            return .Err("aborted")
+        }
+        if (emitted) {
+            return .Err("WEBVIEW2 mid-stream error after $total bytes: $err_msg")
+        }
+        return .Err("InnerTube ($last_err) and WebView2 stream ($err_msg) failed")
+    }
+    .Err("resolve and stream audio failed: $last_err")
+}

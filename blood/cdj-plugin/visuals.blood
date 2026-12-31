@@ -1,0 +1,382 @@
+namespace cdj_plugin
+
+// Borderless 144x144 Obsidian Slate SVG action tiles for PoundControl / Stream Deck.
+// Mirrors internal/plugin/visuals.go with UTF-8 safe truncation and XML/URL escaping.
+
+priv fn hex_digit(v: u8) -> u8 {
+    if (v < 10u8) { 48u8 + v } else { 55u8 + v }
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+        (b >= 'a' && b <= 'z') ||
+        (b >= '0' && b <= '9') ||
+        b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+pub fn url_path_escape(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len() * 2u64)
+    for i in 0..src.len() {
+        let b = src[i]
+        if (is_url_unreserved(b)) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b >> 4))
+            out.push_byte(hex_digit(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '&') { out.push_str("&amp;") }
+        else if (b == '<') { out.push_str("&lt;") }
+        else if (b == '>') { out.push_str("&gt;") }
+        else if (b == '"') { out.push_str("&quot;") }
+        else if (b == '\'') { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn svg_data_uri(svg: str) -> str {
+    let encoded = url_path_escape(svg.trim())
+    "data:image/svg+xml;utf8,${encoded}"
+}
+
+pub fn truncate_tile_label(s: str, max_chars: u64) -> str {
+    let trimmed = s.trim()
+    if (max_chars == 0u64 || trimmed.is_empty()) {
+        return ""
+    }
+    let count: u64 = 0u64
+    let byte_off: u64 = 0u64
+    let cut_off: u64 = 0u64
+    let found_cut = false
+    while (byte_off < trimmed.len()) {
+        let dec = std.text.decode_char(trimmed, byte_off)
+        count += 1u64
+        if (count == max_chars - 1u64 && !found_cut && max_chars > 1u64) {
+            cut_off = byte_off + dec.len
+            found_cut = true
+        }
+        byte_off += dec.len
+        if (count > max_chars) {
+            if (max_chars <= 1u64) {
+                return "…"
+            }
+            let prefix = trimmed[0..cut_off].clone()
+            prefix.push("…")
+            return prefix
+        }
+    }
+    trimmed
+}
+
+pub fn render_tile_svg(icon_svg: str, title: str, subtitle: str) -> str {
+    let safe_title = html_escape(title)
+    let safe_sub = html_escape(subtitle)
+    let sub_elem = if (!safe_sub.is_empty()) {
+        "<text x=\"72\" y=\"128\" text-anchor=\"middle\" font-family=\"Segoe UI,system-ui,sans-serif\" font-size=\"13\" font-weight=\"600\" fill=\"#94A3B8\">${safe_sub}</text>"
+    } else {
+        ""
+    }
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"144\" height=\"144\" viewBox=\"0 0 144 144\">\n  <rect width=\"144\" height=\"144\" rx=\"14\" fill=\"#0F172A\"/>\n  ${icon_svg}\n  <text x=\"72\" y=\"108\" text-anchor=\"middle\" font-family=\"Segoe UI,system-ui,sans-serif\" font-size=\"16\" font-weight=\"700\" fill=\"#F8FAFC\">${safe_title}</text>\n  ${sub_elem}\n</svg>"
+    svg_data_uri(svg)
+}
+
+pub struct TileVisual {
+    pub image_uri: str
+    pub title: str
+    pub subtitle: str
+    pub color: str
+    pub state: i32
+    pub feedback: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackupSaveState {
+    NoTrack
+    Unsaved
+    Saved
+}
+
+pub struct VisualStateInput {
+    pub phase: PlaybackPhase = .Stopped
+    pub stop_after_current: bool = false
+    pub accepting_requests: bool = true
+    pub vol_pct: i32 = 80
+    pub muted: bool = false
+    pub current_title: str = ""
+    pub has_curr: bool = false
+    pub request_count: u64 = 0u64
+    pub already_saved: bool = false
+}
+
+pub fn build_play_pause_svg(phase: PlaybackPhase, track_title: str) -> TileVisual {
+    match (phase) {
+        .Playing => {
+            let sub = truncate_tile_label(track_title, 16u64)
+            let final_sub = if (sub.is_empty()) { "Loading next…" } else { sub }
+            let icon = "<rect x=\"50\" y=\"28\" width=\"14\" height=\"44\" rx=\"4\" fill=\"#22C55E\"/><rect x=\"80\" y=\"28\" width=\"14\" height=\"44\" rx=\"4\" fill=\"#22C55E\"/>"
+            TileVisual {
+                image_uri: render_tile_svg(icon, "PLAYING", final_sub)
+                title: "Playing"
+                subtitle: final_sub
+                color: "#22C55E"
+                state: 1
+            }
+        }
+        .Paused => {
+            let sub = truncate_tile_label(track_title, 16u64)
+            let final_sub = if (sub.is_empty()) { "Tap to resume" } else { sub }
+            let icon = "<polygon points=\"54,26 100,50 54,74\" fill=\"#F59E0B\"/>"
+            TileVisual {
+                image_uri: render_tile_svg(icon, "PAUSED", final_sub)
+                title: "Paused"
+                subtitle: final_sub
+                color: "#F59E0B"
+                state: 2
+            }
+        }
+        .Stopped => {
+            let icon = "<polygon points=\"54,26 100,50 54,74\" fill=\"#94A3B8\"/>"
+            TileVisual {
+                image_uri: render_tile_svg(icon, "PLAY", "Queue idle")
+                title: "Play"
+                subtitle: "Idle"
+                color: "#64748B"
+                state: 0
+            }
+        }
+    }
+}
+
+pub fn build_skip_svg(queue_count: u64, has_current: bool) -> TileVisual {
+    let sub = "Queue: ${queue_count}"
+    let fill = if (!has_current && queue_count == 0u64) { "#64748B" } else { "#06B6D4" }
+    let icon = "<polygon points=\"40,28 74,50 40,72\" fill=\"${fill}\"/><polygon points=\"72,28 106,50 72,72\" fill=\"${fill}\"/><rect x=\"104\" y=\"28\" width=\"6\" height=\"44\" rx=\"2\" fill=\"${fill}\"/>"
+    TileVisual {
+        image_uri: render_tile_svg(icon, "SKIP", sub)
+        title: "Skip"
+        subtitle: sub
+        color: "#06B6D4"
+        state: 0
+    }
+}
+
+pub fn build_requests_svg(accepting: bool, pending_count: u64) -> TileVisual {
+    if (accepting) {
+        let sub = if (pending_count > 0u64) { "OPEN (${pending_count})" } else { "OPEN" }
+        let icon = "<circle cx=\"72\" cy=\"50\" r=\"24\" fill=\"none\" stroke=\"#10B981\" stroke-width=\"5\"/><polyline points=\"60,50 69,59 86,41\" fill=\"none\" stroke=\"#10B981\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+        return TileVisual {
+            image_uri: render_tile_svg(icon, "REQUESTS", sub)
+            title: "Req Open"
+            subtitle: sub
+            color: "#10B981"
+            state: 1
+        }
+    }
+    let icon = "<circle cx=\"72\" cy=\"50\" r=\"24\" fill=\"none\" stroke=\"#F43F5E\" stroke-width=\"5\"/><line x1=\"61\" y1=\"39\" x2=\"83\" y2=\"61\" stroke=\"#F43F5E\" stroke-width=\"5\" stroke-linecap=\"round\"/><line x1=\"83\" y1=\"39\" x2=\"61\" y2=\"61\" stroke=\"#F43F5E\" stroke-width=\"5\" stroke-linecap=\"round\"/>"
+    TileVisual {
+        image_uri: render_tile_svg(icon, "REQUESTS", "CLOSED")
+        title: "Req Closed"
+        subtitle: "CLOSED"
+        color: "#F43F5E"
+        state: 0
+    }
+}
+
+pub fn build_volume_svg(raw_vol_pct: i32, muted: bool) -> TileVisual {
+    let vol_pct = if (raw_vol_pct < 0) { 0 } else if (raw_vol_pct > 100) { 100 } else { raw_vol_pct }
+    if (muted || vol_pct == 0) {
+        let icon = "<polygon points=\"36,42 52,42 68,26 68,74 52,58 36,58\" fill=\"#F43F5E\"/><line x1=\"82\" y1=\"38\" x2=\"104\" y2=\"62\" stroke=\"#F43F5E\" stroke-width=\"5\" stroke-linecap=\"round\"/><line x1=\"104\" y1=\"38\" x2=\"82\" y2=\"62\" stroke=\"#F43F5E\" stroke-width=\"5\" stroke-linecap=\"round\"/>"
+        return TileVisual {
+            image_uri: render_tile_svg(icon, "MUTED", "${vol_pct}%")
+            title: "MUTED"
+            subtitle: "Tap to unmute"
+            color: "#F43F5E"
+            state: 1
+            feedback: "MUTED"
+        }
+    }
+    let pct_str = "${vol_pct}%"
+    let bar_w_raw = (vol_pct.to_f64() * 0.96 + 0.5).to_i32()
+    let bar_w = if (bar_w_raw < 4) { 4 } else { bar_w_raw }
+    let icon = "<polygon points=\"38,38 50,38 64,24 64,66 50,52 38,52\" fill=\"#06B6D4\"/><path d=\"M74,35 Q84,45 74,55\" fill=\"none\" stroke=\"#06B6D4\" stroke-width=\"4\" stroke-linecap=\"round\"/><path d=\"M84,27 Q98,45 84,63\" fill=\"none\" stroke=\"#06B6D4\" stroke-width=\"4\" stroke-linecap=\"round\"/><rect x=\"24\" y=\"76\" width=\"96\" height=\"8\" rx=\"4\" fill=\"#1E293B\"/><rect x=\"24\" y=\"76\" width=\"${bar_w}\" height=\"8\" rx=\"4\" fill=\"#06B6D4\"/>"
+    TileVisual {
+        image_uri: render_tile_svg(icon, "VOLUME", pct_str)
+        title: pct_str.clone()
+        subtitle: "Volume"
+        color: "#06B6D4"
+        state: 0
+        feedback: pct_str
+    }
+}
+
+pub fn build_volume_step_svg(delta_label: str) -> str {
+    let icon = "<polygon points=\"44,38 56,38 70,24 70,66 56,52 44,52\" fill=\"#06B6D4\"/><path d=\"M80,34 Q90,45 80,56\" fill=\"none\" stroke=\"#06B6D4\" stroke-width=\"4\" stroke-linecap=\"round\"/>"
+    render_tile_svg(icon, "VOLUME", delta_label)
+}
+
+pub fn build_stop_svg(active: bool) -> TileVisual {
+    let fill = if (active) { "#EF4444" } else { "#64748B" }
+    let sub = if (active) { "Clear track" } else { "Idle" }
+    let icon = "<rect x=\"50\" y=\"28\" width=\"44\" height=\"44\" rx=\"6\" fill=\"${fill}\"/>"
+    TileVisual {
+        image_uri: render_tile_svg(icon, "STOP", sub)
+        title: "Stop"
+        subtitle: sub
+        color: "#EF4444"
+        state: 0
+    }
+}
+
+pub fn build_stop_after_current_svg(armed: bool) -> TileVisual {
+    let color = if (armed) { "#F59E0B" } else { "#64748B" }
+    let sub = if (armed) { "ARMED" } else { "Off" }
+    let st = if (armed) { 1 } else { 0 }
+    let icon = "<rect x=\"42\" y=\"30\" width=\"38\" height=\"38\" rx=\"6\" fill=\"${color}\"/><rect x=\"90\" y=\"28\" width=\"8\" height=\"42\" rx=\"3\" fill=\"${color}\"/>"
+    TileVisual {
+        image_uri: render_tile_svg(icon, "STOP AFTER", sub)
+        title: "Stop After"
+        subtitle: sub
+        color: color
+        state: st
+    }
+}
+
+pub fn build_save_backup_svg(save_state: BackupSaveState) -> TileVisual {
+    let color = if (save_state is .Saved) { "#10B981" } else { "#F59E0B" }
+    let stroke = match (save_state) {
+        .Saved => "#10B981"
+        .Unsaved => "#F59E0B"
+        .NoTrack => "#64748B"
+    }
+    let sub = match (save_state) {
+        .Saved => "Saved"
+        .Unsaved => "Add backup"
+        .NoTrack => "No track"
+    }
+    let icon = "<path d=\"M48,26 L88,26 L98,36 L98,74 L48,74 Z\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"4\" stroke-linejoin=\"round\"/><rect x=\"58\" y=\"26\" width=\"24\" height=\"14\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"3\"/><rect x=\"58\" y=\"54\" width=\"28\" height=\"20\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"3\"/>"
+    TileVisual {
+        image_uri: render_tile_svg(icon, "BACKUP", sub)
+        title: "Save"
+        subtitle: sub
+        color: color
+        state: 0
+    }
+}
+
+pub fn default_action_svg(action_id: str) -> str {
+    match action_id {
+        "play_pause" => build_play_pause_svg(.Stopped, "").image_uri
+        "skip" => build_skip_svg(0u64, false).image_uri
+        "toggle_requests" => build_requests_svg(true, 0u64).image_uri
+        "volume" => build_volume_svg(80, false).image_uri
+        "mute_toggle" => build_volume_svg(80, true).image_uri
+        "volume_up" => build_volume_step_svg("+5%")
+        "volume_down" => build_volume_step_svg("-5%")
+        "stop" => build_stop_svg(false).image_uri
+        "stop_after_current" => build_stop_after_current_svg(false).image_uri
+        "save_backup" => build_save_backup_svg(.NoTrack).image_uri
+        _ => ""
+    }
+}
+
+pub fn compute_action_visuals(inp: VisualStateInput) -> Vec<ActionVisualState> {
+    let pp = build_play_pause_svg(inp.phase, inp.current_title)
+    let sk = build_skip_svg(inp.request_count, inp.has_curr)
+    let rq = build_requests_svg(inp.accepting_requests, inp.request_count)
+    let vl = build_volume_svg(inp.vol_pct, inp.muted || inp.vol_pct <= 0)
+    let sp = build_stop_svg(inp.has_curr || !(inp.phase is .Stopped))
+    let sa = build_stop_after_current_svg(inp.stop_after_current)
+    let save_st: BackupSaveState = if (!inp.has_curr) { .NoTrack } else if (inp.already_saved) { .Saved } else { .Unsaved }
+    let sv = build_save_backup_svg(save_st)
+    let clamped_pct = if (inp.vol_pct < 0) { 0 } else if (inp.vol_pct > 100) { 100 } else { inp.vol_pct }
+    let mute_state = if (inp.muted || inp.vol_pct <= 0) { 1 } else { 0 }
+
+    [
+        ActionVisualState {
+            action_id: "play_pause"
+            title: pp.title
+            subtitle: pp.subtitle
+            color: pp.color
+            background_color: "#0F172A"
+            image_data_uri: pp.image_uri
+            state: pp.state
+        }
+        ActionVisualState {
+            action_id: "skip"
+            title: sk.title
+            subtitle: sk.subtitle
+            color: sk.color
+            background_color: "#0F172A"
+            image_data_uri: sk.image_uri
+        }
+        ActionVisualState {
+            action_id: "toggle_requests"
+            title: rq.title
+            subtitle: rq.subtitle
+            color: rq.color
+            background_color: "#0F172A"
+            image_data_uri: rq.image_uri
+            state: rq.state
+        }
+        ActionVisualState {
+            action_id: "volume"
+            title: vl.title.clone()
+            subtitle: vl.subtitle.clone()
+            color: vl.color.clone()
+            background_color: "#0F172A"
+            image_data_uri: vl.image_uri.clone()
+            state: mute_state
+            has_progress: true
+            progress_percent: clamped_pct
+            feedback_value: vl.feedback
+        }
+        ActionVisualState {
+            action_id: "mute_toggle"
+            title: vl.title
+            subtitle: vl.subtitle
+            color: vl.color
+            background_color: "#0F172A"
+            image_data_uri: vl.image_uri
+            state: mute_state
+        }
+        ActionVisualState {
+            action_id: "stop"
+            title: sp.title
+            subtitle: sp.subtitle
+            color: sp.color
+            background_color: "#0F172A"
+            image_data_uri: sp.image_uri
+        }
+        ActionVisualState {
+            action_id: "stop_after_current"
+            title: sa.title
+            subtitle: sa.subtitle
+            color: sa.color
+            background_color: "#0F172A"
+            image_data_uri: sa.image_uri
+            state: sa.state
+        }
+        ActionVisualState {
+            action_id: "save_backup"
+            title: sv.title
+            subtitle: sv.subtitle
+            color: sv.color
+            background_color: "#0F172A"
+            image_data_uri: sv.image_uri
+        }
+    ]
+}
+
+pub fn visual_signature(st: ActionVisualState) -> str {
+    "${st.title}|${st.subtitle}|${st.color}|${st.background_color}|${st.state}|${st.has_progress}|${st.progress_percent}|${st.feedback_value}|${st.image_data_uri}"
+}

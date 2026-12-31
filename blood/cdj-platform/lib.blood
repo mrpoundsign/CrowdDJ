@@ -1,0 +1,9 @@
+namespace cdj_platform
+
+pub fn version() -> str {
+    cdj_config.version()
+}
+
+test "cdj_platform scaffold" {
+    assert version() == "0.5.0"
+}

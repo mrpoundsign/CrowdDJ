@@ -1,0 +1,27 @@
+Package {
+    name: "cdj_secrets"
+    version: "0.5.0"
+    ffi: Ffi {
+        symbols: [
+            "cdj_secret_set"
+            "cdj_secret_get"
+            "cdj_secret_delete"
+            "cdj_secret_backend"
+        ]
+        linux: Link {
+            c_sources: ["secrets_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["secrets_bridge.c"]
+            libs: ["advapi32"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        macos: Link {
+            c_sources: ["secrets_bridge.c"]
+            frameworks: ["Security", "CoreFoundation"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

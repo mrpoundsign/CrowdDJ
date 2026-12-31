@@ -1,0 +1,238 @@
+namespace cdj_desktop
+
+// Asynchronous album art / thumbnail fetcher, disk cache, 4:3 letterbox cropper,
+// square resizer, and rounded-corner alpha mask processor.
+
+pub const THUMB_UI_SIZE: u32 = 84u32
+
+@derive(Eq)
+pub enum ThumbCmd {
+    Fetch { track_id: str, url: str }
+    Shutdown
+}
+
+pub fn sanitize_track_id(id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(id.len())
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if (ok) {
+            out.push_byte(b)
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "unknown" }
+    if (s.is_empty()) { "unknown" } else { s }
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    let buf: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..32u64 {
+        buf.push(digest[i])
+    }
+    cdj_ytauth.bytes_to_hex_lower(buf.view_of())
+}
+
+fn apply_rounded_alpha_mask(mut rgba: Vec<u8>, size: u32, radius_px: f32) {
+    if (size == 0u32 || radius_px <= 0.0f32) { return }
+    let r = radius_px
+    let max_coord = (size - 1u32).to_f32()
+    for y in 0..size {
+        let fy = y.to_f32() + 0.5f32
+        let cy = if (fy < r) {
+            r
+        } else if (fy > max_coord + 1.0f32 - r) {
+            max_coord + 1.0f32 - r
+        } else {
+            continue
+        }
+        let dy = fy - cy
+        for x in 0..size {
+            let fx = x.to_f32() + 0.5f32
+            let cx = if (fx < r) {
+                r
+            } else if (fx > max_coord + 1.0f32 - r) {
+                max_coord + 1.0f32 - r
+            } else {
+                continue
+            }
+            let dx = fx - cx
+            let dist = std.f64.sqrt((dx * dx + dy * dy).to_f64()).to_f32()
+            let cov = ui.clamp01(r + 0.5f32 - dist)
+            if (cov < 1.0f32) {
+                let off = ((y * size + x) * 4u32 + 3u32).to_u64()
+                let a = (rgba[off].to_f32() * cov).to_u8()
+                rgba[off] = a
+            }
+        }
+    }
+}
+
+/// Decodes JPEG/PNG/etc. thumbnail bytes, trims 4:3 YouTube letterbox bars if present,
+/// center-crops to square, resizes to `size x size`, and applies a rounded-corner alpha mask.
+pub fn decode_thumb_to_rgba(bytes: [u8], size: u32) -> Option<Vec<u8>> {
+    if (bytes.is_empty() || size == 0u32) { return .None }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps { max_pixels: 4096u64 * 4096u64 })?)
+    } catch {
+        image.Error.Malformed => .None
+        image.Error.Unsupported => .None
+        image.Error.PixelLimit { .. } => .None
+    }
+    let .Some(img) = img_opt else { return .None }
+    if (img.w == 0u32 || img.h == 0u32) { return .None }
+
+    // Detect ~4:3 YouTube hqdefault/sddefault (480x360, 640x480) and trim 12.5% top/bottom bars.
+    let w64 = img.w.to_u64()
+    let h64 = img.h.to_u64()
+    let is_four_three = (w64 * 3u64) + 8u64 >= (h64 * 4u64) && (h64 * 4u64) + 8u64 >= (w64 * 3u64)
+    let inner_y: u32 = if (is_four_three) { img.h / 8u32 } else { 0u32 }
+    let inner_h: u32 = if (is_four_three) { (img.h * 3u32) / 4u32 } else { img.h }
+    let side = std.num.min<u32>(img.w, inner_h)
+    if (side == 0u32) { return .None }
+    let x0 = (img.w - side) / 2u32
+    let y0 = inner_y + (inner_h - side) / 2u32
+
+    let rect = image.Rect { x: x0, y: y0, w: side, h: side }
+    let resized_opt: Option<image.Image> = try {
+        .Some(image.resample_region(img, rect, size, size, .Lanczos)?)
+    } catch {
+        image.Error.Malformed => .None
+        image.Error.Unsupported => .None
+        image.Error.PixelLimit { .. } => .None
+    }
+    let .Some(resized) = resized_opt else { return .None }
+    let rgba = resized.pixels
+    if (rgba.len() != (size * size * 4u32).to_u64()) { return .None }
+    let radius = (size.to_f32() * 6.0f32) / 84.0f32
+    apply_rounded_alpha_mask(mut rgba, size, radius)
+    .Some(rgba)
+}
+
+fn try_read_cached_thumb(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if (path.is_empty()) { return .None }
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if (!exists) { return .None }
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn try_write_cached_thumb(thumbs_dir: str, path: str, data: [u8]) needs { std.sys.Fs } {
+    if (thumbs_dir.is_empty() || path.is_empty() || data.is_empty()) { return }
+    let copied: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { copied.push(data[i]) }
+    let _ = try {
+        std.sys.Fs.make_dir_all(thumbs_dir)?
+        std.sys.Fs.write(path, copied)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn try_fetch_and_decode_thumb(
+    fetch_url: str,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Option<(Vec<u8>, Vec<u8>)> needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    if (stop_flag.load(.Acquire) || fetch_url.trim().is_empty()) { return .None }
+    let low = std.text.ascii_lower_str(fetch_url.trim())
+    if (!low.starts_with("http")) { return .None }
+    match (cdj_tls.http_request_bytes_with_timeout("GET", fetch_url.trim(), [], "", 6000)) {
+        .Ok(resp) => {
+            if (resp.status >= 200 && resp.status < 300 && !resp.body.is_empty()) {
+                if (decode_thumb_to_rgba(resp.body.view_of(), THUMB_UI_SIZE) is .Some(rgba)) {
+                    return .Some((resp.body, rgba))
+                }
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn run_thumb_worker(
+    thumb_rx: std.sync.Channel<ThumbCmd>,
+    ev_tx: std.sync.Sink<BackendEvent>,
+    thumbs_dir: str,
+    stop_flag: std.sync.Atomic<bool>,
+    logger: DebugLogger,
+) needs { cdj_tls.TlsSys, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock } {
+    let done_ids: Set<str> = Set.new()
+    let running = true
+
+    while (running && !stop_flag.load(.Acquire)) {
+        match (thumb_rx.try_recv()) {
+            .Ok(.Shutdown) => { running = false }
+            .Ok(.Fetch { track_id, url }) => {
+                if (track_id.is_empty() || done_ids.contains(track_id)) { continue }
+                let safe_id = sanitize_track_id(track_id)
+                let blood_cache = if (!thumbs_dir.is_empty()) {
+                    std.path.join(thumbs_dir, "${safe_id}.jpg")
+                } else {
+                    ""
+                }
+                let go_cache = if (!thumbs_dir.is_empty() && !url.trim().is_empty()) {
+                    std.path.join(thumbs_dir, "${sha256_hex_str(url.trim())}.img")
+                } else {
+                    ""
+                }
+
+                // 1. Check Blood disk cache, then existing Go CrowdDJ disk cache.
+                let cached_rgba: Option<Vec<u8>> = if (try_read_cached_thumb(blood_cache) is .Some(raw)) {
+                    decode_thumb_to_rgba(raw.view_of(), THUMB_UI_SIZE)
+                } else if (try_read_cached_thumb(go_cache) is .Some(raw)) {
+                    decode_thumb_to_rgba(raw.view_of(), THUMB_UI_SIZE)
+                } else {
+                    .None
+                }
+
+                if (cached_rgba is .Some(rgba)) {
+                    let _ = done_ids.insert(track_id.clone())
+                    push_ev(ev_tx, .ThumbReady {
+                        track_id: track_id
+                        rgba: rgba
+                        w: THUMB_UI_SIZE
+                        h: THUMB_UI_SIZE
+                    })
+                    continue
+                }
+
+                // 2. Network fetch with YouTube JPEG fallback order.
+                let fetched: Option<(Vec<u8>, Vec<u8>)> = try_fetch_and_decode_thumb(url, stop_flag)
+                if (fetched is .None && !stop_flag.load(.Acquire) && cdj_media.is_valid_video_id(track_id)) {
+                    let mq_url = "https://i.ytimg.com/vi/${track_id}/mqdefault.jpg"
+                    fetched = try_fetch_and_decode_thumb(mq_url, stop_flag)
+                }
+                if (fetched is .None && !stop_flag.load(.Acquire) && cdj_media.is_valid_video_id(track_id)) {
+                    let hq_url = "https://i.ytimg.com/vi/${track_id}/hqdefault.jpg"
+                    fetched = try_fetch_and_decode_thumb(hq_url, stop_flag)
+                }
+
+                match (fetched) {
+                    .Some((raw_bytes, rgba)) => {
+                        try_write_cached_thumb(thumbs_dir, blood_cache, raw_bytes.view_of())
+                        let _ = done_ids.insert(track_id.clone())
+                        push_ev(ev_tx, .ThumbReady {
+                            track_id: track_id
+                            rgba: rgba
+                            w: THUMB_UI_SIZE
+                            h: THUMB_UI_SIZE
+                        })
+                    }
+                    .None => {
+                        if (!stop_flag.load(.Acquire)) {
+                            let _ = done_ids.insert(track_id.clone())
+                            log_err(logger, "thumb", "Failed to load thumbnail for track=${track_id}")
+                        }
+                    }
+                }
+            }
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(30))
+            .Err(.Closed) => { running = false }
+        }
+    }
+    log_info(logger, "thumb", "Thumbnail worker stopped")
+}

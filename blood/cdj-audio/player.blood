@@ -1,0 +1,255 @@
+namespace cdj_audio
+
+// High-level AudioEngine state machine & real-time mixing helper.
+// CRITICAL: volume <= 0.0 or muted == true MUST output exact 0.0 silence (never treat <= 0.0 as 1.0!).
+
+pub struct AudioEngine {
+    pub volume: f32 = 0.8f32
+    pub muted: bool = false
+    pub duck_gain: f32 = 1.0f32
+    pub paused: bool = false
+    pub playing: bool = false
+    pub device_id: str = ""
+    pub played_frames: u64 = 0
+    pub total_frames: u64 = 0
+    pub spectrum_ring: Vec<f32>
+    pub spectrum_pos: u64 = 0
+}
+
+pub fn AudioEngine.new(device_id: str) -> AudioEngine {
+    AudioEngine {
+        volume: 0.8f32
+        muted: false
+        duck_gain: 1.0f32
+        paused: false
+        playing: false
+        device_id: device_id.clone()
+        played_frames: 0
+        total_frames: 0
+        spectrum_ring: Vec.filled(SPECTRUM_FFT_SIZE, 0.0f32)
+        spectrum_pos: 0
+    }
+}
+
+pub fn AudioEngine.set_volume(mut e: AudioEngine, vol: f32) {
+    if (!(vol > 0.0f32)) {
+        e.volume = 0.0f32
+    } else if (vol > 1.5f32) {
+        e.volume = 1.5f32
+    } else {
+        e.volume = vol
+    }
+}
+
+pub fn AudioEngine.set_muted(mut e: AudioEngine, muted: bool) {
+    e.muted = muted
+}
+
+pub fn AudioEngine.set_duck_gain(mut e: AudioEngine, duck: f32) {
+    if (!(duck > 0.0f32)) {
+        e.duck_gain = 0.0f32
+    } else if (duck > 1.0f32) {
+        e.duck_gain = 1.0f32
+    } else {
+        e.duck_gain = duck
+    }
+}
+
+pub fn AudioEngine.effective_gain(e: AudioEngine) -> f32 {
+    if (e.muted || !(e.volume > 0.0f32) || !(e.duck_gain > 0.0f32)) {
+        return 0.0f32
+    }
+    e.volume * e.duck_gain
+}
+
+pub fn AudioEngine.start(mut e: AudioEngine, total_frames: u64) {
+    e.playing = true
+    e.paused = false
+    e.played_frames = 0
+    e.total_frames = total_frames
+    e.spectrum_pos = 0
+    for i in 0..e.spectrum_ring.len() {
+        e.spectrum_ring[i] = 0.0f32
+    }
+}
+
+pub fn AudioEngine.pause(mut e: AudioEngine) {
+    e.paused = true
+    for i in 0..e.spectrum_ring.len() {
+        e.spectrum_ring[i] = 0.0f32
+    }
+}
+
+pub fn AudioEngine.resume(mut e: AudioEngine) {
+    e.paused = false
+}
+
+pub fn AudioEngine.stop(mut e: AudioEngine) {
+    e.playing = false
+    e.paused = false
+    e.played_frames = 0
+    e.total_frames = 0
+    e.spectrum_pos = 0
+    for i in 0..e.spectrum_ring.len() {
+        e.spectrum_ring[i] = 0.0f32
+    }
+}
+
+pub fn AudioEngine.is_playing(e: AudioEngine) -> bool {
+    e.playing && !e.paused
+}
+
+pub fn AudioEngine.elapsed_sec(e: AudioEngine) -> f64 {
+    e.played_frames.to_f64() / SAMPLE_RATE.to_f64()
+}
+
+pub fn AudioEngine.duration_sec(e: AudioEngine) -> f64 {
+    e.total_frames.to_f64() / SAMPLE_RATE.to_f64()
+}
+
+// Pure deterministic mixing & spectrum-recording function for unit testing and playback loops.
+// CRITICAL: volume <= 0.0 or muted == true outputs exact 0.0f32 silence and records 0.0f32.
+// `samples` is interleaved stereo float32 PCM; `out` is resized/written with exact scaled stereo samples.
+pub fn apply_gain_and_record(
+    samples: [f32],
+    volume: f32,
+    muted: bool,
+    duck_gain: f32,
+    mut ring: [f32],
+    mut ring_pos: u64,
+    mut out: [f32],
+) -> u64 {
+    let clamped_duck = if (!(duck_gain > 0.0f32)) {
+        0.0f32
+    } else if (duck_gain > 1.0f32) {
+        1.0f32
+    } else {
+        duck_gain
+    }
+    let gain: f32 = if (muted || !(volume > 0.0f32) || !(clamped_duck > 0.0f32)) {
+        0.0f32
+    } else {
+        let clamped_vol = if (volume > 1.5f32) { 1.5f32 } else { volume }
+        clamped_vol * clamped_duck
+    }
+
+    let pairs = std.num.min(samples.len() / 2, out.len() / 2)
+    let ring_len = ring.len()
+    let pos = if (ring_len > 0) { ring_pos % ring_len } else { 0 }
+
+    for f in 0..pairs {
+        let l: f32 = if (gain == 0.0f32) { 0.0f32 } else { samples[f * 2] * gain }
+        let r: f32 = if (gain == 0.0f32) { 0.0f32 } else { samples[f * 2 + 1] * gain }
+        out[f * 2] = l
+        out[f * 2 + 1] = r
+        if (ring_len > 0) {
+            ring[pos] = (l + r) * 0.5f32
+            pos = (pos + 1) % ring_len
+        }
+    }
+    ring_pos = pos
+    pairs
+}
+
+// Processes a chunk of interleaved stereo float32 PCM through the AudioEngine,
+// updating played_frames and the real-time 1024-sample mono spectrum ring.
+pub fn AudioEngine.process_chunk(mut e: AudioEngine, samples: [f32], mut out: [f32]) -> u64 {
+    let pairs = std.num.min(samples.len() / 2, out.len() / 2)
+    if (!e.is_playing()) {
+        for i in 0..(pairs * 2) {
+            out[i] = 0.0f32
+        }
+        return 0
+    }
+    let ring_slice = e.spectrum_ring.items.slice_mut(0, e.spectrum_ring.len())
+    let written = apply_gain_and_record(
+        samples,
+        e.volume,
+        e.muted,
+        e.duck_gain,
+        mut ring_slice,
+        mut e.spectrum_pos,
+        mut out,
+    )
+    e.played_frames += written
+    written
+}
+
+// Computes the 12 normalized FFT spectrum bands from the live mono ring buffer.
+pub fn AudioEngine.spectrum_bands(e: AudioEngine) -> Vec<f32> {
+    if (!e.is_playing()) {
+        return Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+    }
+    let ring_len = e.spectrum_ring.len()
+    if (ring_len == 0) {
+        return Vec.filled(SPECTRUM_BAND_COUNT, 0.0f32)
+    }
+    let ordered: Vec<f32> = Vec.with_capacity(ring_len)
+    let pos = e.spectrum_pos % ring_len
+    for i in pos..ring_len {
+        ordered.push(e.spectrum_ring[i])
+    }
+    for i in 0..pos {
+        ordered.push(e.spectrum_ring[i])
+    }
+    compute_spectrum_bands(ordered.view_of(), SAMPLE_RATE)
+}
+
+test "volume 0, negative volume, and muted produce exact silence" {
+    let samples: Vec<f32> = [0.5f32, -0.5f32, 0.8f32, -0.8f32]
+    let ring: Vec<f32> = Vec.filled(8, 0.9f32)
+    let out: Vec<f32> = Vec.filled(4, 0.9f32)
+    let rpos: u64 = 0
+
+    let ring_s = ring.items.slice_mut(0, 8)
+    let out_s = out.items.slice_mut(0, 4)
+    let n0 = apply_gain_and_record(samples.view_of(), 0.0f32, false, 1.0f32, mut ring_s, mut rpos, mut out_s)
+    assert n0 == 2
+    assert out[0] == 0.0f32 && out[1] == 0.0f32 && out[2] == 0.0f32 && out[3] == 0.0f32
+    assert ring[0] == 0.0f32 && ring[1] == 0.0f32 && rpos == 2
+
+    // Negative volume must ALSO be exact silence (never 1.0!)
+    out[0] = 0.7f32
+    let out_s2 = out.items.slice_mut(0, 4)
+    let ring_s2 = ring.items.slice_mut(0, 8)
+    let _ = apply_gain_and_record(samples.view_of(), -0.5f32, false, 1.0f32, mut ring_s2, mut rpos, mut out_s2)
+    assert out[0] == 0.0f32 && out[1] == 0.0f32 && out[2] == 0.0f32 && out[3] == 0.0f32
+
+    // Muted with volume = 1.0 must be exact silence
+    out[0] = 0.7f32
+    let out_s3 = out.items.slice_mut(0, 4)
+    let ring_s3 = ring.items.slice_mut(0, 8)
+    let _ = apply_gain_and_record(samples.view_of(), 1.0f32, true, 1.0f32, mut ring_s3, mut rpos, mut out_s3)
+    assert out[0] == 0.0f32 && out[1] == 0.0f32 && out[2] == 0.0f32 && out[3] == 0.0f32
+}
+
+test "ducking gain scales output and engine tracks elapsed/duration/pause/stop" {
+    let eng = AudioEngine.new("default")
+    eng.set_volume(1.0f32)
+    eng.set_duck_gain(0.25f32)
+    assert eng.effective_gain() == 0.25f32
+    eng.start(96000) // 2.0 sec @ 48 kHz
+    assert eng.is_playing()
+    assert eng.duration_sec() == 2.0
+
+    let stereo: Vec<f32> = Vec.filled(48000 * 2, 0.8f32) // 1.0 sec
+    let out: Vec<f32> = Vec.filled(48000 * 2, 0.0f32)
+    let out_s = out.items.slice_mut(0, out.len())
+    let frames = eng.process_chunk(stereo.view_of(), mut out_s)
+    assert frames == 48000
+    assert out[0] > 0.199f32 && out[0] < 0.201f32
+    assert eng.elapsed_sec() == 1.0
+
+    eng.pause()
+    assert !eng.is_playing()
+    let bands_paused = eng.spectrum_bands()
+    assert bands_paused.len() == 12 && bands_paused[0] == 0.0f32
+
+    eng.resume()
+    assert eng.is_playing()
+
+    eng.stop()
+    assert !eng.is_playing()
+    assert eng.elapsed_sec() == 0.0
+    assert eng.duration_sec() == 0.0
+}

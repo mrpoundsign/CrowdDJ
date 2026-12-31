@@ -1,0 +1,464 @@
+namespace cdj_desktop
+
+// Unit and headless rendering tests for cdj_desktop.
+
+test "live_init has zero fake tracks, logs, or connections" {
+    let s = live_init(cdj_config.default_config())
+    let snap = s.queue_mgr.snapshot()
+    assert snap.current_track is .None
+    assert snap.request_queue.is_empty()
+    assert snap.approval_queue.is_empty()
+    assert snap.backup_queue.is_empty()
+    assert snap.history.is_empty()
+    assert s.unplayable.is_empty()
+    assert s.sim_log.is_empty()
+    assert !s.yt_signed_in
+    assert !s.twitch_connected
+    assert !s.twitch_oauth_linked
+    assert !s.ws_running
+    assert !s.sd_installed
+    assert !s.tc_linked
+    assert !s.is_fixture
+}
+
+test "docshots_fixture matches SynthWave seed counts" {
+    let s = docshots_fixture()
+    let snap = s.queue_mgr.snapshot()
+    assert s.is_fixture
+    assert snap.current_track is .Some(_)
+    assert snap.approval_queue.len() == 1u64
+    assert snap.request_queue.len() == 2u64
+    assert snap.backup_queue.len() == 6u64
+    assert snap.history.len() == 4u64
+    assert s.unplayable.len() == 2u64
+    assert s.cfg.accepting_requests
+    assert s.cfg.approve_requests_first
+    assert s.elapsed_ms == 102000
+    assert s.duration_ms == 243000
+}
+
+test "reducer handles tabs, dropdown backdrop, transport, and requests toggle" {
+    let s = docshots_fixture()
+    assert s.active_tab == .Player
+    assert s.player_sub == .Queue
+    assert !any_dropdown_open(s)
+
+    apply_msg(mut s, .ToggleAcceptingRequests)
+    assert !s.cfg.accepting_requests
+    apply_msg(mut s, .ToggleAcceptingRequests)
+    assert s.cfg.accepting_requests
+
+    apply_msg(mut s, .ToggleDropdown(.OverlayPos))
+    assert any_dropdown_open(s)
+    apply_msg(mut s, .CloseDropdowns)
+    assert !any_dropdown_open(s)
+
+    apply_msg(mut s, .SelectTab(.Settings))
+    assert s.active_tab == .Settings
+    apply_msg(mut s, .ToggleMute)
+    assert s.muted
+    apply_msg(mut s, .SetVolume(0.5f32))
+    assert !s.muted
+    assert s.cfg.volume == 0.5
+}
+
+test "simulator dispatches commands and populates activity log" {
+    let s = live_init(cdj_config.default_config())
+    s.sim_user_input = "PixelKnight"
+    s.sim_role = cdj_config.USER_LEVEL_SUBSCRIBER
+    apply_msg(mut s, .RunQuickSim("!sr Queen"))
+    assert s.sim_log.len() == 2u64
+    let snap = s.queue_mgr.snapshot()
+    assert snap.request_queue.len() == 1u64
+    assert snap.request_queue[0u64].title == "Bohemian Rhapsody"
+
+    apply_msg(mut s, .RunQuickSim("!song"))
+    assert s.sim_log.len() == 4u64
+}
+
+test "headless render all 5 primary tabs and 3 player sub-tabs without traps" {
+    let s = docshots_fixture()
+    let w = ui.Scene.open<DesktopMsg>(2048, 1280.0, 860.0)
+    let sh = ui.FakeShell {}
+
+    s.active_tab = .Player
+    s.player_sub = .Queue
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    s.player_sub = .History
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    s.player_sub = .Unplayable
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    s.active_tab = .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    s.active_tab = .Connections
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    s.active_tab = .Simulator
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    s.active_tab = .Overlays
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Verify open dropdown + backdrop renders cleanly
+    s.open_dd = .OverlayPos
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+
+    // Verify modals and toast render cleanly
+    s.open_dd = .None
+    s.confirm_clear_backup = true
+    s.toast_msg = "Test toast"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    assert s.confirm_clear_backup
+    assert !s.toast_msg.is_empty()
+    assert w.slab.v.decl.bytes.len() > 0u64
+
+    w.close()
+}
+
+test "ws control actions and backend events update state cleanly" {
+    let s = live_init(cdj_config.default_config())
+    apply_ws_control_action(mut s, cdj_ws.ControlAction { action: "close_requests" })
+    assert !s.cfg.accepting_requests
+    apply_ws_control_action(mut s, cdj_ws.ControlAction { action: "open_requests" })
+    assert s.cfg.accepting_requests
+    apply_ws_control_action(mut s, cdj_ws.ControlAction { action: "volume", volume: .Some(50.0f32) })
+    assert s.cfg.volume == 0.5
+    apply_ws_control_action(mut s, cdj_ws.ControlAction { action: "volume", mute_toggle: true })
+    assert s.muted
+
+    let tr = cdj_config.Track {
+        id: "ev-1"
+        title: "Event Track"
+        artist: "Tester"
+        duration_ms: 180000
+        webpage_url: "https://www.youtube.com/watch?v=ev-1"
+    }
+    apply_backend_event(mut s, .TrackResolved { query: "ev-1", track: cdj_config.clone_track(tr), auto_play: true })
+    assert s.is_playing
+    assert s.queue_mgr.current_track() is .Some(_)
+
+    apply_backend_event(mut s, .PlaybackProgress { elapsed_ms: 12000, duration_ms: 180000, bands: [0.5f32, 0.25f32] })
+    assert s.elapsed_ms == 12000
+    assert s.spectrum_bands.len() == 2u64
+
+    apply_backend_event(mut s, .PlaybackFailed(cdj_config.clone_track(tr), "geo-restricted"))
+    assert s.unplayable.len() == 1u64
+    assert s.unplayable[0u64].reason == "geo-restricted"
+
+    apply_backend_event(mut s, .YtAuthUpdated { signed_in: true, status: "Signed in", is_err: false, toast: "ok" })
+    assert s.yt_signed_in
+    assert s.yt_status_text == "Signed in"
+
+    assert extract_sr_query("!sr Daft Punk") == .Some("Daft Punk")
+    assert extract_sr_query("!songrequest Queen") == .Some("Queen")
+    assert extract_sr_query("!song") == .None
+}
+
+test "audio device PlaybackFailed does not poison unplayable or cascade" {
+    let s = live_init(cdj_config.default_config())
+    let tr = cdj_config.Track {
+        id: "dev-1"
+        title: "Device Test"
+        artist: "Tester"
+        duration_ms: 120000
+        webpage_url: "https://www.youtube.com/watch?v=dev-1"
+    }
+    s.queue_mgr.add_backup_track(cdj_config.Track {
+        id: "bak-next"
+        title: "Backup Next"
+        artist: "Tester"
+        duration_ms: 180000
+    })
+    s.is_playing = true
+    apply_backend_event(mut s, .PlaybackFailed(cdj_config.clone_track(tr), "Audio device open failed (\"BadDev\"): MMSYSERR_BADDEVICEID"))
+    assert s.unplayable.is_empty()
+    assert !s.is_playing
+    assert s.toast_is_err
+    assert s.toast_msg.contains("Audio device open failed")
+}
+
+test "decode_thumb_to_rgba crops 4:3 letterbox bars and applies rounded mask" {
+    // Build a 16x12 4:3 image with black bars at top/bottom and bright indigo center.
+    let w: u32 = 16u32
+    let h: u32 = 12u32
+    let pixels: Vec<u8> = Vec.with_capacity((w * h * 4u32).to_u64())
+    for y in 0..h {
+        let is_bar = y < 2u32 || y >= 10u32
+        for _x in 0..w {
+            if (is_bar) {
+                pixels.push(0u8)
+                pixels.push(0u8)
+                pixels.push(0u8)
+                pixels.push(255u8)
+            } else {
+                pixels.push(0x64u8)
+                pixels.push(0x6Cu8)
+                pixels.push(0xFFu8)
+                pixels.push(255u8)
+            }
+        }
+    }
+    let src = image.Image { w: w, h: h, pixels: pixels }
+    let encoded = image.png_encode(src)?
+    let out_opt = decode_thumb_to_rgba(encoded.view_of(), THUMB_UI_SIZE)
+    assert out_opt is .Some(_)
+    let .Some(rgba) = out_opt else {
+        assert false
+        return
+    }
+    assert rgba.len() == (THUMB_UI_SIZE * THUMB_UI_SIZE * 4u32).to_u64()
+    // Center pixel should be opaque indigo (not black letterbox bar).
+    let mid = ((THUMB_UI_SIZE / 2u32) * THUMB_UI_SIZE + (THUMB_UI_SIZE / 2u32)).to_u64() * 4u64
+    assert rgba[mid] > 80u8
+    assert rgba[mid + 2u64] > 200u8
+    assert rgba[mid + 3u64] == 255u8
+    // Corner pixel alpha should be masked down (< 255).
+    assert rgba[3u64] < 255u8
+    assert sanitize_track_id("../bad:id*123_a-b") == "badid123_a-b"
+    assert sha256_hex_str("").starts_with("e3b0c442")
+}
+
+test "ThumbReady queues pending upload and PlayBackupNow clears active_playing_id" {
+    let s = live_init(cdj_config.default_config())
+    let tr = cdj_config.Track { id: "bak-x", title: "X", artist: "Y", duration_ms: 10000 }
+    s.queue_mgr.add_backup_track(tr)
+    s.active_playing_id = "bak-x"
+    apply_msg(mut s, .PlayBackupNow("bak-x"))
+    assert s.active_playing_id.is_empty()
+    let dummy: Vec<u8> = Vec.filled(16u64, 255u8)
+    apply_backend_event(mut s, .ThumbReady { track_id: "bak-x", rgba: dummy, w: 2u32, h: 2u32 })
+    assert s.pending_thumb_uploads.len() == 1u64
+}
+
+test "SettingsAudioDevice dropdown toggles, picks device, and closes cleanly" {
+    let s = live_init(cdj_config.default_config())
+    s.audio_devices = ["Default Audio Device", "Music (TC-HELICON GoXLR Mini)"]
+    s.active_tab = .Settings
+    assert !any_dropdown_open(s)
+
+    apply_msg(mut s, .ToggleDropdown(.SettingsAudioDevice))
+    assert s.open_dd == .SettingsAudioDevice
+    assert any_dropdown_open(s)
+
+    let w = ui.Scene.open<DesktopMsg>(2048, 1280.0, 860.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    w.close()
+
+    apply_msg(mut s, .PickAudioDevice(1u64))
+    assert s.open_dd == .None
+    assert s.cfg.audio_device_name == "Music (TC-HELICON GoXLR Mini)"
+}
+
+test "import_go_secrets_with imports only missing keys without touching real keyring" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cdj-sec-test-")?
+        let path = std.path.join(tmp.path(), "secrets.json")
+        let raw = "{\"twitch_access_token\":\"tok-secret\",\"twitch_user_login\":\"synthwave\",\"youtube_music_cookies\":\"{\\\"cookies\\\":[]}\",\"unrelated_key\":\"ignored\"}"
+        let wr_ok = try {
+            std.sys.Fs.write(path, std.bytes.of_str(raw))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+
+        let existing: Set<str> = Set.new()
+        let _ = existing.insert("twitch_user_login")
+        let store: Map<str, str> = Map.new()
+        store.insert("twitch_user_login", "already_set")
+        let logger = DebugLogger.disabled()
+        let imported = import_go_secrets_with(
+            path,
+            { k => existing.contains(k) },
+            { k, v =>
+                store.insert(k.clone(), v.clone())
+                true
+            },
+            logger,
+        )
+        DebugLogger.release(move logger)
+        tmp.close()?
+
+        assert wr_ok
+        assert imported.len() == 2u64
+        assert imported.contains("twitch_access_token")
+        assert imported.contains("youtube_music_cookies")
+        assert !imported.contains("twitch_user_login")
+        assert store.lookup("twitch_user_login") == .Some("already_set")
+        assert store.lookup("twitch_access_token") == .Some("tok-secret")
+        assert store.lookup("unrelated_key") == .None
+
+        let webm_hdr: Vec<u8> = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0u8, 0u8, 0u8, 0u8]
+        let mp4_hdr: Vec<u8> = [0u8, 0u8, 0u8, 24u8, 'f', 't', 'y', 'p']
+        let ogg_hdr: Vec<u8> = ['O', 'g', 'g', 'S', 0u8, 2u8, 0u8, 0u8]
+        let wav_hdr: Vec<u8> = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8]
+        assert detect_audio_ext(webm_hdr.view_of()) == ".webm"
+        assert detect_audio_ext(mp4_hdr.view_of()) == ".m4a"
+        assert detect_audio_ext(ogg_hdr.view_of()) == ".ogg"
+    assert detect_audio_ext(wav_hdr.view_of()) == ".wav"
+    }
+}
+
+test "is_loading transitions on PlayBackupNow, PlaybackProgress, and StopPlayback" {
+    let s = live_init(cdj_config.default_config())
+    assert !s.is_loading
+    s.queue_mgr.add_backup_track(cdj_config.Track { id: "ld-1", title: "Load Test", artist: "A", duration_ms: 60000 })
+    apply_msg(mut s, .PlayBackupNow("ld-1"))
+    assert s.is_playing
+    assert s.is_loading
+    apply_backend_event(mut s, .PlaybackProgress { elapsed_ms: 1000, duration_ms: 60000, bands: [0.3f32] })
+    assert !s.is_loading
+    apply_msg(mut s, .StopPlayback)
+    assert !s.is_loading
+    assert !s.is_playing
+}
+
+test "SeekRatio clamps ratio, updates elapsed_ms, and emits RuntimeAction.SeekRatio" {
+    let s = live_init(cdj_config.default_config())
+    s.duration_ms = 120000
+    s.elapsed_ms = 0
+
+    apply_msg(mut s, .SeekRatio(0.5f32))
+    assert s.elapsed_ms == 60000
+    assert s.pending_cmds.len() == 1u64
+    let r1: f32 = match (s.pending_cmds[0u64]) {
+        .SeekRatio(r) => r
+        _ => -1.0f32
+    }
+    assert r1 > 0.49f32 && r1 < 0.51f32
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SeekRatio(1.75f32))
+    assert s.elapsed_ms == 120000
+    let r2: f32 = match (s.pending_cmds[0u64]) {
+        .SeekRatio(r) => r
+        _ => -1.0f32
+    }
+    assert r2 == 1.0f32
+
+    s.pending_cmds.clear()
+    apply_msg(mut s, .SeekRatio(-0.5f32))
+    assert s.elapsed_ms == 0
+    let r3: f32 = match (s.pending_cmds[0u64]) {
+        .SeekRatio(r) => r
+        _ => -1.0f32
+    }
+    assert r3 == 0.0f32
+}
+
+test "live simulator dispatches async SimResolveRequest without fake sim- tracks" {
+    let s = live_init(cdj_config.default_config())
+    s.sim_use_live_resolver = true
+    apply_msg(mut s, .RunQuickSim("!sr bos stop boxer eels with strings"))
+    let snap = s.queue_mgr.snapshot()
+    assert snap.request_queue.is_empty()
+    assert s.pending_cmds.len() == 1u64
+    let matched = match (s.pending_cmds[0u64].clone()) {
+        .SimResolveRequest { username, role, query } => {
+            username == "TestViewer" && role == "subscriber" && query == "bos stop boxer eels with strings"
+        }
+        _ => false
+    }
+    assert matched
+    let saw_searching = false
+    for line in s.sim_log {
+        if (line.contains("Searching YouTube")) {
+            saw_searching = true
+        }
+    }
+    assert saw_searching
+}
+
+test "requests while stopped do not auto-start playback when requests_cut_in is false" {
+    let cfg = cdj_config.default_config()
+    cfg.autoplay = true
+    cfg.requests_cut_in = false
+    cfg.approve_requests_first = false
+    let s = live_init(cfg)
+
+    let tr1 = cdj_config.Track { id: "q-1", title: "Song One", artist: "A", duration_ms: 180000, webpage_url: "https://www.youtube.com/watch?v=q-1", category: "Music" }
+    let tr2 = cdj_config.Track { id: "q-2", title: "Song Two", artist: "B", duration_ms: 180000, webpage_url: "https://www.youtube.com/watch?v=q-2", category: "Music" }
+    let tr3 = cdj_config.Track { id: "q-3", title: "Song Three", artist: "C", duration_ms: 180000, webpage_url: "https://www.youtube.com/watch?v=q-3", category: "Music" }
+
+    // 1. TrackResolved with auto_play: false (QuickAdd) while stopped
+    apply_backend_event(mut s, .TrackResolved { query: "q-1", track: cdj_config.clone_track(tr1), auto_play: false })
+    assert !s.is_playing
+    assert s.queue_mgr.current_track() is .None
+
+    // 2. Chat/simulator request while stopped
+    let origin = cdj_platform.OriginMeta { platform: "simulator" }
+    let cfg_cp = cdj_config.clone_config(s.cfg)
+    let r2 = cdj_platform.request_song_with_origin(
+        mut cfg_cp, mut s.queue_mgr, "Viewer", [cdj_config.USER_LEVEL_SUBSCRIBER], "song two", false, origin.clone(), 1000i64,
+    ) { _q => .Ok(cdj_config.clone_track(tr2)) }
+    assert r2.action != cdj_platform.ACTION_PLAY
+    assert !s.is_playing
+    assert s.queue_mgr.current_track() is .None
+
+    // 3. After StopPlayback, requesting song #3 must keep playback stopped and preserve FIFO order
+    apply_msg(mut s, .StopPlayback)
+    s.pending_cmds.clear()
+    let cfg_cp3 = cdj_config.clone_config(s.cfg)
+    let r3 = cdj_platform.request_song_with_origin(
+        mut cfg_cp3, mut s.queue_mgr, "Viewer", [cdj_config.USER_LEVEL_SUBSCRIBER], "song three", false, origin, 2000i64,
+    ) { _q => .Ok(cdj_config.clone_track(tr3)) }
+    assert r3.action != cdj_platform.ACTION_PLAY
+    assert !s.is_playing
+    assert s.queue_mgr.current_track() is .None
+    for cmd in s.pending_cmds {
+        assert !(cmd is .StartOrResumePlayback)
+    }
+
+    let snap = s.queue_mgr.snapshot()
+    assert snap.request_queue.len() == 3u64
+    assert snap.request_queue[0u64].id == "q-1"
+    assert snap.request_queue[1u64].id == "q-2"
+    assert snap.request_queue[2u64].id == "q-3"
+}
+
+test "manual StopPlayback requeues current request to front without history push" {
+    let cfg = cdj_config.default_config()
+    cfg.approve_requests_first = false
+    let s = live_init(cfg)
+
+    let tr_a = cdj_config.Track { id: "req-a", title: "Track A", artist: "A", duration_ms: 180000, webpage_url: "https://www.youtube.com/watch?v=req-a", category: "Music" }
+    let tr_b = cdj_config.Track { id: "req-b", title: "Track B", artist: "B", duration_ms: 200000, webpage_url: "https://www.youtube.com/watch?v=req-b", category: "Music" }
+    apply_backend_event(mut s, .TrackResolved { query: "a", track: tr_a, auto_play: false })
+    apply_backend_event(mut s, .TrackResolved { query: "b", track: tr_b, auto_play: false })
+
+    // Start playing A (B stays queued)
+    apply_msg(mut s, .PlayPause)
+    assert s.is_playing
+    assert match (s.queue_mgr.current_track()) {
+        .Some(t) => t.id == "req-a"
+        .None => false
+    }
+    s.elapsed_ms = 42000
+
+    // StopPlayback restores [A, B], clears current_track, and does not push to history
+    apply_msg(mut s, .StopPlayback)
+    assert !s.is_playing
+    assert s.elapsed_ms == 0
+    assert s.queue_mgr.current_track() is .None
+    let snap1 = s.queue_mgr.snapshot()
+    assert snap1.history.is_empty()
+    assert snap1.request_queue.len() == 2u64
+    assert snap1.request_queue[0u64].id == "req-a"
+    assert snap1.request_queue[1u64].id == "req-b"
+
+    // PlayPause pops A back at elapsed_ms == 0 with B still at request_queue[0]
+    apply_msg(mut s, .PlayPause)
+    assert s.is_playing
+    assert s.elapsed_ms == 0
+    assert match (s.queue_mgr.current_track()) {
+        .Some(t) => t.id == "req-a"
+        .None => false
+    }
+    let snap2 = s.queue_mgr.snapshot()
+    assert snap2.request_queue.len() == 1u64
+    assert snap2.request_queue[0u64].id == "req-b"
+}

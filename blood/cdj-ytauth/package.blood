@@ -1,0 +1,33 @@
+Package {
+    name: "cdj_ytauth"
+    version: "0.5.0"
+    deps: [
+        Dep { name: "cdj-config", source: .Path { path: "../cdj-config" } }
+        Dep { name: "cdj-secrets", source: .Path { path: "../cdj-secrets" }, allow_ffi: true }
+        Dep { name: "cdj-tls", source: .Path { path: "../cdj-tls" }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "cdj_ytauth_available"
+            "cdj_ytauth_signin"
+            "cdj_ytauth_refresh"
+            "cdj_ytauth_extract_sabr"
+            "cdj_ytauth_cancel"
+            "cdj_ytauth_last_error"
+        ]
+        linux: Link {
+            c_sources: ["webview2_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["webview2_bridge.c"]
+            libs: ["ole32", "user32", "kernel32", "shlwapi", "advapi32"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        macos: Link {
+            c_sources: ["webview2_bridge.c"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

@@ -1,0 +1,249 @@
+namespace cdj_ws
+
+fn http_roundtrip(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(addr, .None) catch { std.sys.IoError { .. } => return "" }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(raw_req).view_of())? } catch { std.sys.IoError { .. } => return "" }
+    let buf = std.bytes.Bytes.with_capacity(16384u64)
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0..8 {
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(fd, mut tmp, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+        if (n == 0u64) { break }
+        buf.push_bytes(tmp.view_of())
+        let s = std.text.from_utf8_lossy(buf.view_of())
+        if (s.contains("text/event-stream")) { break }
+        if (buf.len() >= 65536u64) { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn ws_encode_masked_client_text(text: str) -> std.bytes.Bytes {
+    let payload = std.bytes.of_str(text)
+    let pv = payload.view_of()
+    let out = std.bytes.Bytes.with_capacity(pv.len() + 14u64)
+    out.push_byte(0x81u8)
+    out.push_byte(0x80u8 | pv.len().to_u8())
+    let m0: u8 = 0x11u8
+    let m1: u8 = 0x22u8
+    let m2: u8 = 0x33u8
+    let m3: u8 = 0x44u8
+    out.push_bytes([m0, m1, m2, m3])
+    for i in 0..pv.len() {
+        let mk = match (i & 3u64) { 0u64 => m0, 1u64 => m1, 2u64 => m2, _ => m3 }
+        out.push_byte(pv[i] ^ mk)
+    }
+    out
+}
+
+test "overlay HTML honors all style options and prevents tag breakout" {
+    let cfg = cdj_config.default_config()
+    let style = OverlayStyle {
+        overlay_position: "Top-Right"
+        overlay_scale: 125
+        overlay_display_mode: "Always"
+        overlay_accent_color: "#00CEC9"
+        overlay_bg_opacity: 75
+        overlay_show_thumbnail: false
+        overlay_show_requester: true
+        overlay_show_progress: false
+        overlay_custom_css: ".card { border-radius: 4px; }</style><script>alert(1)</script>"
+    }
+    let html = overlay_now_playing_html(style, cfg)
+    assert html.contains("pos-top-right")
+    assert html.contains("--overlay-scale: 1.25")
+    assert html.contains("--accent-color: #00CEC9")
+    assert html.contains("--accent-rgb: 0, 206, 201")
+    assert html.contains("--bg-opacity: 0.75")
+    assert html.contains("class=\"card visible\"")
+    assert html.contains("thumb-wrap hidden")
+    assert html.contains("progress-section hidden")
+    assert !html.contains("requester-pill hidden")
+    assert !html.contains("</style><script>")
+
+    let designer = overlay_designer_html(style, "tok-xyz")
+    assert designer.contains("/overlay/nowplaying?token=tok-xyz")
+    assert designer.contains("#00CEC9")
+    assert designer.contains("const token = params.get('token') || \"tok-xyz\";")
+
+    // Regression: auth_token containing quotes, backslashes, or </script> cannot break out of JS string
+    let hostile_tok = "a'\\b\";</script><x>"
+    let designer_safe = overlay_designer_html(style, hostile_tok)
+    assert !designer_safe.contains("|| '")
+    assert !designer_safe.contains(";</script><x>")
+    assert designer_safe.contains("const token = params.get('token') || \"a'\\\\b\\\";<\\/script><x>\";")
+}
+
+test "pure handle_http_request: auth, origin guard, all 9 control actions, overlay style/test, SSE, WS" {
+    let cfg = cdj_config.default_config()
+    cfg.web_server.auth_token = "secret-token-42"
+    let st = WsServerState.new(cfg)
+    st.state.queue_length = 3
+
+    // Constant-time compare
+    assert ct_equal("abc123", "abc123")
+    assert !ct_equal("abc123", "abc124")
+    assert !ct_equal("abc123", "abc12")
+
+    // Evil and spoofed loopback-prefix origins rejected with 403
+    assert is_allowed_origin("http://localhost", "")
+    assert is_allowed_origin("http://localhost:8766", "")
+    assert is_allowed_origin("http://127.0.0.1:8766/", "")
+    assert is_allowed_origin("https://[::1]:8766", "")
+    assert is_allowed_origin("null", "")
+    assert !is_allowed_origin("http://localhost.evil.com", "")
+    assert !is_allowed_origin("http://127.0.0.1.evil.com", "")
+    assert !is_allowed_origin("https://[::1].evil.com", "")
+    let r_spoof = handle_http_request(mut st, HttpRequest {
+        method: "GET"
+        path: "/api/state"
+        origin: "http://localhost.evil.com"
+        authorization: "Bearer secret-token-42"
+    })
+    assert r_spoof.status_code == 403
+    let r_origin = handle_http_request(mut st, HttpRequest {
+        method: "GET"
+        path: "/api/state"
+        origin: "https://evil.example"
+        authorization: "Bearer secret-token-42"
+    })
+    assert r_origin.status_code == 403
+
+    // Missing/wrong token rejected with 401
+    let r_unauth = handle_http_request(mut st, HttpRequest { method: "GET", path: "/api/state" })
+    assert r_unauth.status_code == 401
+    let r_bad = handle_http_request(mut st, HttpRequest { method: "GET", path: "/api/state", query: "token=wrong" })
+    assert r_bad.status_code == 401
+
+    // Valid Bearer & query token succeed
+    let r_state = handle_http_request(mut st, HttpRequest {
+        method: "GET"
+        path: "/api/state"
+        authorization: "Bearer secret-token-42"
+    })
+    assert r_state.status_code == 200 && r_state.body.contains("\"queue_length\":3")
+
+    // All 9 control actions
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"play\"}" }).status_code == 200
+    assert st.state.playing && !st.state.paused
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"pause\"}" }).status_code == 200
+    assert st.state.paused
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"toggle_play\"}" }).status_code == 200
+    assert st.state.playing && !st.state.paused
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"stop_after_current\",\"enabled\":true}" }).status_code == 200
+    assert st.state.stop_after_current
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"skip\"}" }).status_code == 200
+    assert st.state.queue_length == 2
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"volume\",\"volume\":0.35,\"mute_toggle\":true}" }).status_code == 200
+    assert st.state.muted && st.state.volume > 0.34 && st.state.volume < 0.36
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"toggle_requests\"}" }).status_code == 200
+    assert !st.state.accepting_requests
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"clear_queue\"}" }).status_code == 200
+    assert st.state.queue_length == 0
+    assert handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/control", query: "token=secret-token-42", body: "{\"action\":\"stop\"}" }).status_code == 200
+    assert !st.state.playing && !st.state.paused
+
+    // Overlay style GET/POST + test alert
+    let r_st_post = handle_http_request(mut st, HttpRequest {
+        method: "POST"
+        path: "/api/overlay/style"
+        query: "token=secret-token-42"
+        body: "{\"overlay_position\":\"Top-Left\",\"overlay_scale\":110,\"overlay_display_mode\":\"Hide When Stopped\",\"overlay_accent_color\":\"#FF7675\",\"overlay_bg_opacity\":80,\"overlay_show_thumbnail\":true,\"overlay_show_requester\":false,\"overlay_show_progress\":true,\"overlay_custom_css\":\"\"}"
+    })
+    assert r_st_post.status_code == 200 && st.style.overlay_position == "Top-Left"
+    let r_st_get = handle_http_request(mut st, HttpRequest { method: "GET", path: "/api/overlay/style", query: "token=secret-token-42" })
+    assert r_st_get.status_code == 200 && r_st_get.body.contains("#FF7675")
+    let r_test = handle_http_request(mut st, HttpRequest { method: "POST", path: "/api/overlay/test", query: "token=secret-token-42" })
+    assert r_test.status_code == 200 && st.test_alert_rev == 1u64
+
+    // SSE /events + HTML overlays + WS upgrade
+    let r_sse = handle_http_request(mut st, HttpRequest { method: "GET", path: "/events", query: "token=secret-token-42" })
+    assert r_sse.status_code == 200 && r_sse.content_type == "text/event-stream" && r_sse.body.starts_with("data: ")
+    let r_np = handle_http_request(mut st, HttpRequest { method: "GET", path: "/overlay/nowplaying", query: "token=secret-token-42" })
+    assert r_np.status_code == 200 && r_np.body.contains("pos-top-left")
+    let r_des = handle_http_request(mut st, HttpRequest { method: "GET", path: "/overlay/designer", query: "token=secret-token-42" })
+    assert r_des.status_code == 200 && r_des.body.contains("CrowdDJ OBS Overlay Designer")
+
+    // RFC 6455 known test vector
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let r_ws = handle_http_request(mut st, HttpRequest {
+        method: "GET"
+        path: "/ws"
+        query: "token=secret-token-42"
+        upgrade: "websocket"
+        sec_ws_key: "dGhlIHNhbXBsZSBub25jZQ=="
+    })
+    assert r_ws.status_code == 101
+
+    // Spectrum broadcast JSON
+    let spec_json = build_spectrum_ws_message([0.0, 0.5, 1.2])
+    assert spec_json.contains("\"type\":\"spectrum\"") && spec_json.contains("0.5") && spec_json.contains("1")
+}
+
+test "live TCP loopback server: /api/state, /api/control, /events SSE, and /ws JSON control" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = cdj_config.default_config()
+        let shared = std.sync.Shared.new_mutex(WsServerState.new(cfg))
+        let stop = std.sync.Atomic.new(false)
+        let ready_port = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                let s = shared.share()
+                start_server("127.0.0.1", 0u16, s, stop) { ok, p, _msg =>
+                    if (ok) { ready_port.store(p.to_u64(), .Release) }
+                }
+                std.sync.Shared.release_mutex(move s)
+            }
+            let port: u16 = 0u16
+            for _ in 0..80 {
+                let p = ready_port.load(.Acquire)
+                if (p > 0u64) { port = p.to_u16(); break }
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            assert port > 0u16
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+
+            let s1 = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert s1.contains("200 OK") && s1.contains("\"accepting_requests\":true")
+
+            // Silent TCP client (connects without sending bytes) must not stall server or subsequent requests.
+            let silent_ok = try {
+                let silent_fd = std.sys.Net.connect(addr, .None)?
+                defer { std.sys.Net.close_quiet(move silent_fd) }
+                std.sys.Clock.sleep(std.time.millis(30))
+                let s_after = http_roundtrip(addr, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                s_after.contains("200 OK")
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert silent_ok
+
+            let sse = http_roundtrip(addr, "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert sse.contains("text/event-stream") && sse.contains("data: {\"type\":\"state\"")
+
+            // WebSocket upgrade + JSON control + spectrum broadcast
+            let ws_ok = try {
+                let ws_fd = std.sys.Net.connect(addr, .None)?
+                defer { std.sys.Net.close_quiet(move ws_fd) }
+                let ws_req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                std.sys.Net.send(ws_fd, std.bytes.of_str(ws_req).view_of())?
+                let hs = std.bytes.Bytes.with_capacity(2048u64)
+                let _ = std.sys.Net.recv_upto(ws_fd, mut hs, 2048u64)?
+                let hs_s = std.text.from_utf8_lossy(hs.view_of())
+                let ctrl_frame = ws_encode_masked_client_text("{\"action\":\"play\"}")
+                std.sys.Net.send(ws_fd, ctrl_frame.view_of())?
+                std.sys.Clock.sleep(std.time.millis(60))
+                let playing_now = std.sync.Shared.with_mutex(shared) { mut st => st.state.playing }
+                hs_s.contains("101 Switching Protocols") && hs_s.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") && playing_now
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert ws_ok
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+        std.sync.Shared.release_mutex(move shared)
+    }
+}

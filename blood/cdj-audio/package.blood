@@ -1,0 +1,60 @@
+Package {
+    name: "cdj_audio"
+    version: "0.5.0"
+    ffi: Ffi {
+        symbols: [
+            "cdj_winaudio_available"
+            "cdj_winaudio_device_count"
+            "cdj_winaudio_device_name"
+            "cdj_winaudio_open"
+            "cdj_winaudio_clear_abort"
+            "cdj_winaudio_write_f32"
+            "cdj_winaudio_pause"
+            "cdj_winaudio_resume"
+            "cdj_winaudio_flush"
+            "cdj_winaudio_drain"
+            "cdj_winaudio_close"
+            "cdj_winaudio_last_error"
+            "cdj_winaudio_active_info"
+            "cdj_winaudio_play_chime"
+            "cdj_opus_available"
+            "cdj_opus_open"
+            "cdj_opus_decode_f32"
+            "cdj_opus_close"
+            "cdj_mf_aac_available"
+            "cdj_mf_aac_open"
+            "cdj_mf_aac_sample_rate"
+            "cdj_mf_aac_channels"
+            "cdj_mf_aac_decode_f32"
+            "cdj_mf_aac_flush"
+            "cdj_mf_aac_close"
+            "cdj_mf_reader_open"
+            "cdj_mf_reader_read_f32"
+            "cdj_mf_reader_seek_ms"
+            "cdj_mf_reader_close"
+            "cdj_win_open_url"
+            "cdj_win_clipboard_set"
+            "cdj_win_pick_audio_file"
+            "cdj_win_single_instance_acquire"
+            "cdj_win_single_instance_release"
+            "cdj_win_arm_exit_watchdog"
+            "cdj_open_url"
+            "cdj_clipboard_set"
+        ]
+        linux: Link {
+            c_sources: ["audio_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        macos: Link {
+            c_sources: ["audio_bridge.c"]
+            frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["audio_bridge.c"]
+            libs: ["winmm", "mfplat", "mfreadwrite", "mfuuid", "ole32", "user32", "shell32", "comdlg32"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

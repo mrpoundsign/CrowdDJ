@@ -1,0 +1,232 @@
+namespace cdj_audio
+
+// Core audio constants, device metadata, hex device ID matching, and test chime synthesis.
+// Direct port of internal/audio/types.go and internal/audio/device.go helpers.
+
+pub const SAMPLE_RATE: i32 = 48000
+pub const CHANNELS: i32 = 2
+const TWO_PI: f64 = 6.283185307179586476925286766559
+
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub id: str
+    pub name: str
+    pub is_default: bool
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A' && b <= 'Z') {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn to_lower_trimmed(s: str) -> str {
+    let t = s.trim()
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        out.push_byte(ascii_lower_byte(t.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => t.clone() }
+}
+
+fn hex_nibble(b: u8) -> i32 {
+    if (b >= '0' && b <= '9') {
+        return (b - '0').to_i32()
+    }
+    if (b >= 'a' && b <= 'f') {
+        return (b - 'a').to_i32() + 10
+    }
+    if (b >= 'A' && b <= 'F') {
+        return (b - 'A').to_i32() + 10
+    }
+    -1
+}
+
+fn decode_hex_str(s: str) -> Option<str> {
+    if (s.len() == 0 || (s.len() % 2) != 0) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while (i < s.len()) {
+        let hi = hex_nibble(s.byte(i))
+        let lo = hex_nibble(s.byte(i + 1))
+        if (hi < 0 || lo < 0) {
+            return .None
+        }
+        out.push_byte(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    let decoded = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+fn is_all_zero_hex_suffix(s: str, start: u64) -> bool {
+    for i in start..s.len() {
+        if (s.byte(i) != '0') {
+            return false
+        }
+    }
+    true
+}
+
+// Reports whether an enumerated device ID string matches target_id_hex.
+// Supports exact case-insensitive match, legacy double-hex encoded IDs, and
+// zero-padded fixed-size hex device IDs (as produced by miniaudio/malgo).
+pub fn match_hex_device_id(canonical: str, target: str) -> bool {
+    let c = to_lower_trimmed(canonical)
+    let t = to_lower_trimmed(target)
+    if (c.is_empty() || t.is_empty()) {
+        return false
+    }
+    if (c == t) {
+        return true
+    }
+    if (c.starts_with(t) && is_all_zero_hex_suffix(c, t.len())) {
+        return true
+    }
+    if (decode_hex_str(t) is .Some(decoded_raw)) {
+        let d = to_lower_trimmed(decoded_raw)
+        if (!d.is_empty()) {
+            if (d == c) {
+                return true
+            }
+            if (c.starts_with(d) && is_all_zero_hex_suffix(c, d.len())) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Synthesizes a 48 kHz stereo float32 three-note ascending harmonic chime
+// (E5 659.25 Hz -> A5 880.00 Hz -> C#6 1108.73 Hz, ~360 ms total = 17280 frames = 34560 floats).
+pub fn synthesize_test_chime() -> Vec<f32> {
+    let note1_frames: u64 = 4800 // 100 ms E5
+    let note2_frames: u64 = 4800 // 100 ms A5
+    let note3_frames: u64 = 7680 // 160 ms C#6
+    let total_frames: u64 = note1_frames + note2_frames + note3_frames
+    let attack_frames: u64 = 192 // 4 ms @ 48 kHz
+    let out: Vec<f32> = Vec.with_capacity(total_frames * 2)
+
+    for i in 0..total_frames {
+        let freq = if (i < note1_frames) {
+            659.25
+        } else if (i < note1_frames + note2_frames) {
+            880.0
+        } else {
+            1108.73
+        }
+        let local_idx = if (i < note1_frames) {
+            i
+        } else if (i < note1_frames + note2_frames) {
+            i - note1_frames
+        } else {
+            i - (note1_frames + note2_frames)
+        }
+        let note_len = if (i < note1_frames) {
+            note1_frames
+        } else if (i < note1_frames + note2_frames) {
+            note2_frames
+        } else {
+            note3_frames
+        }
+
+        let t = local_idx.to_f64() / SAMPLE_RATE.to_f64()
+        let env = if (local_idx < attack_frames) {
+            local_idx.to_f64() / attack_frames.to_f64()
+        } else {
+            1.0
+        }
+        let progress = local_idx.to_f64() / note_len.to_f64()
+        let decay = std.f64.exp(-3.8 * progress)
+        let fundamental = std.f64.sin(TWO_PI * freq * t)
+        let harmonic = 0.25 * std.f64.sin(TWO_PI * (freq * 2.0) * t)
+        let sample = (0.35 * env * decay * (fundamental + harmonic)).to_f32()
+        out.push(sample)
+        out.push(sample)
+    }
+    out
+}
+
+// Simple linear resampler from src_rate to dst_rate for interleaved stereo float32 PCM.
+pub fn resample_stereo_linear(stereo: [f32], src_rate: i32, dst_rate: i32) -> Vec<f32> {
+    let src_frames = stereo.len() / 2
+    if (src_frames == 0 || src_rate <= 0 || dst_rate <= 0) {
+        return []
+    }
+    if (src_rate == dst_rate) {
+        let copy: Vec<f32> = Vec.with_capacity(src_frames * 2)
+        for i in 0..(src_frames * 2) {
+            copy.push(stereo[i])
+        }
+        return copy
+    }
+    let dst_frames = ((src_frames.to_i64() * dst_rate.to_i64()) / src_rate.to_i64()).to_u64()
+    if (dst_frames == 0) {
+        return []
+    }
+    let out: Vec<f32> = Vec.with_capacity(dst_frames * 2)
+    let ratio = src_rate.to_f64() / dst_rate.to_f64()
+    for i in 0..dst_frames {
+        let pos = i.to_f64() * ratio
+        let idx = pos.to_u64()
+        let frac = (pos - idx.to_f64()).to_f32()
+        if (idx >= src_frames - 1) {
+            let last = (src_frames - 1) * 2
+            out.push(stereo[last])
+            out.push(stereo[last + 1])
+        } else {
+            let b0 = idx * 2
+            let b1 = (idx + 1) * 2
+            let l = stereo[b0] * (1.0f32 - frac) + stereo[b1] * frac
+            let r = stereo[b0 + 1] * (1.0f32 - frac) + stereo[b1 + 1] * frac
+            out.push(l)
+            out.push(r)
+        }
+    }
+    out
+}
+
+test "synthesize_test_chime length, stereo balance, and energy" {
+    let chime = synthesize_test_chime()
+    assert chime.len() == 17280 * 2
+    assert chime[0] == 0.0f32
+    assert chime[1] == 0.0f32
+    // Verify stereo L == R and non-zero peak inside each of the three notes
+    let peak1: f32 = 0.0f32
+    let peak2: f32 = 0.0f32
+    let peak3: f32 = 0.0f32
+    for i in 0..4800u64 {
+        let l = chime[i * 2]
+        let r = chime[i * 2 + 1]
+        assert l == r
+        let a = if (l < 0.0f32) { -l } else { l }
+        if (a > peak1) { peak1 = a }
+    }
+    for i in 4800..9600u64 {
+        let a = if (chime[i * 2] < 0.0f32) { -chime[i * 2] } else { chime[i * 2] }
+        if (a > peak2) { peak2 = a }
+    }
+    for i in 9600..17280u64 {
+        let a = if (chime[i * 2] < 0.0f32) { -chime[i * 2] } else { chime[i * 2] }
+        if (a > peak3) { peak3 = a }
+    }
+    assert peak1 > 0.1f32 && peak2 > 0.1f32 && peak3 > 0.1f32
+    assert peak1 < 0.6f32 && peak2 < 0.6f32 && peak3 < 0.6f32
+}
+
+test "match_hex_device_id exact, case, double-hex, and zero-padded" {
+    assert match_hex_device_id("00ab12cd", "00AB12CD")
+    assert match_hex_device_id("  00ab12cd  ", "00ab12cd")
+    // "00ab" hex-encoded as ASCII bytes is "30306162"
+    assert match_hex_device_id("00ab", "30306162")
+    assert match_hex_device_id("00ab00000000", "00ab")
+    assert match_hex_device_id("00ab00000000", "30306162")
+    assert !match_hex_device_id("00ab12cd", "00ab12ce")
+    assert !match_hex_device_id("", "00ab")
+    assert !match_hex_device_id("00ab", "")
+    assert !match_hex_device_id("00ab12", "00ab")
+}

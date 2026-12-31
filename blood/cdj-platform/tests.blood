@@ -1,0 +1,331 @@
+namespace cdj_platform
+
+fn make_test_track(id: str, title: str, artist: str, dur_ms: i64, views: i64, category: str) -> cdj_config.Track {
+    cdj_config.Track {
+        id: id.clone()
+        title: title.clone()
+        artist: artist.clone()
+        duration_ms: dur_ms
+        webpage_url: "https://www.youtube.com/watch?v=${id}"
+        category: category.clone()
+        view_count: views
+    }
+}
+
+test "viewer commands: !sr queued, pending approval, not found, filtered, missing query, and origin metadata" {
+    let cfg = cdj_config.default_config()
+    let qm = cdj_queue.QueueManager.new(cdj_config.clone_config(cfg))
+    let vs = cdj_queue.VoteSkip.new()
+    let origin = OriginMeta {
+        platform: "twitch"
+        channel: "mrpoundsign"
+        user_id: "42"
+        display_name: "Alice"
+        message_id: "msg-1"
+    }
+
+    // Missing query
+    let r_miss = process_message_with_origin(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!sr   ", false, origin, 1000) { _ =>
+        .Err("should not be called")
+    }
+    assert r_miss.handled && !r_miss.success && r_miss.outcome == OUTCOME_MISSING_QUERY && r_miss.status == STATUS_REJECTED
+
+    // Not found
+    let r_nf = process_message_with_origin(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!songrequest missing", false, origin, 1000) { _ =>
+        .Err("no results")
+    }
+    assert r_nf.handled && !r_nf.success && r_nf.outcome == OUTCOME_NOT_FOUND && r_nf.status == STATUS_NOT_FOUND
+
+    // Queued with full PR #13 origin metadata
+    let r_ok = process_message_with_origin(mut cfg, mut qm, mut vs, "alice", ["subscriber"], "!sr Daft Punk - One More Time", false, origin, 2000) { _q =>
+        .Ok(make_test_track("dp1", "One More Time", "Daft Punk", 320000, 500000, "Music"))
+    }
+    assert r_ok.handled && r_ok.success && r_ok.outcome == OUTCOME_QUEUED && r_ok.status == STATUS_QUEUED
+    assert r_ok.queue_position == 1u64
+    let .Some(tr) = r_ok.track else { assert false; return }
+    assert tr.origin_platform == "twitch" && tr.origin_channel == "mrpoundsign"
+    assert tr.origin_user_id == "42" && tr.origin_message_id == "msg-1"
+    assert tr.request_query == "Daft Punk - One More Time"
+
+    // Filtered (duration too long)
+    let r_dur = process_message(mut cfg, mut qm, mut vs, "bob", ["everyone"], "!sr long mix", false) { _ =>
+        .Ok(make_test_track("lng", "Long Mix", "DJ", 900000, 50000, "Music"))
+    }
+    assert r_dur.handled && !r_dur.success && r_dur.outcome == OUTCOME_FILTERED && r_dur.status == STATUS_REJECTED
+
+    // Filtered (non-music category)
+    let r_cat = process_message(mut cfg, mut qm, mut vs, "bob", ["everyone"], "!sr tutorial", false) { _ =>
+        .Ok(make_test_track("tut", "Tutorial", "Dev", 120000, 50000, "Science & Technology"))
+    }
+    assert r_cat.handled && !r_cat.success && r_cat.outcome == OUTCOME_FILTERED
+
+    // Pending approval mode
+    cfg.approve_requests_first = true
+    qm.set_config(cdj_config.clone_config(cfg))
+    let r_pend = process_message(mut cfg, mut qm, mut vs, "carol", ["everyone"], "!sr pending track", false) { _ =>
+        .Ok(make_test_track("pnd", "Pending Song", "Artist", 180000, 50000, "Music"))
+    }
+    assert r_pend.handled && r_pend.success && r_pend.outcome == OUTCOME_PENDING_APPROVAL && r_pend.status == STATUS_PENDING
+    assert r_pend.approval_position == 1u64 && r_pend.needs_approval
+}
+
+test "queue error outcomes: requests_closed, level_too_low, queue_full, user_limit, channel points" {
+    let cfg = cdj_config.default_config()
+    cfg.accepting_requests = false
+    let qm = cdj_queue.QueueManager.new(cdj_config.clone_config(cfg))
+    let vs = cdj_queue.VoteSkip.new()
+
+    let r_closed = process_message(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!sr track", false) { _ =>
+        .Ok(make_test_track("t1", "T1", "A1", 180000, 50000, "Music"))
+    }
+    assert r_closed.outcome == OUTCOME_REQUESTS_CLOSED && r_closed.status == STATUS_REJECTED
+
+    cfg.accepting_requests = true
+    cfg.minimum_user_level = cdj_config.USER_LEVEL_SUBSCRIBER
+    qm.set_config(cdj_config.clone_config(cfg))
+    let r_lvl = process_message(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!sr track", false) { _ =>
+        .Ok(make_test_track("t1", "T1", "A1", 180000, 50000, "Music"))
+    }
+    assert r_lvl.outcome == OUTCOME_LEVEL_TOO_LOW
+
+    cfg.minimum_user_level = cdj_config.USER_LEVEL_EVERYONE
+    cfg.max_free_requests_per_user = 1
+    qm.set_config(cdj_config.clone_config(cfg))
+    let _ = process_message(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!sr one", false) { _ =>
+        .Ok(make_test_track("t1", "T1", "A1", 180000, 50000, "Music"))
+    }
+    let r_ulim = process_message(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!sr two", false) { _ =>
+        .Ok(make_test_track("t2", "T2", "A2", 180000, 50000, "Music"))
+    }
+    assert r_ulim.outcome == OUTCOME_USER_LIMIT
+
+    // Channel Points redemption bypasses free user limit and stamps reward origin
+    let cp_origin = OriginMeta {
+        platform: "twitch"
+        channel: "mrpoundsign"
+        user_id: "99"
+        display_name: "Alice"
+        reward_id: "rw-1"
+        reward_title: "Song Request"
+        redemption_id: "rd-1"
+    }
+    let r_cp = process_message_with_origin(mut cfg, mut qm, mut vs, "alice", ["everyone"], "paid song", true, cp_origin, 5000) { _ =>
+        .Ok(make_test_track("t3", "Paid Song", "A3", 180000, 50000, "Music"))
+    }
+    assert r_cp.success && r_cp.outcome == OUTCOME_QUEUED && r_cp.queue_position == 2u64
+    let .Some(cpt) = r_cp.track else { assert false; return }
+    assert cpt.paid && cpt.origin_reward_id == "rw-1" && cpt.origin_redemption_id == "rd-1"
+
+    // Queue full
+    cfg.queue_limit = 2
+    qm.set_config(cdj_config.clone_config(cfg))
+    let r_full = process_message(mut cfg, mut qm, mut vs, "bob", ["everyone"], "!sr three", false) { _ =>
+        .Ok(make_test_track("t4", "T4", "A4", 180000, 50000, "Music"))
+    }
+    assert r_full.outcome == OUTCOME_QUEUE_FULL
+}
+
+test "viewer info commands and voteskip" {
+    let cfg = cdj_config.default_config()
+    cfg.votes_required = 2
+    let qm = cdj_queue.QueueManager.new(cdj_config.clone_config(cfg))
+    let vs = cdj_queue.VoteSkip.new()
+
+    let cur = make_test_track("c1", "Now Song", "Artist A", 240000, 50000, "Music")
+    cur.requester = "dj"
+    qm.set_current_track(.Some(cur))
+
+    let _ = process_message(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!sr next", false) { _ =>
+        .Ok(make_test_track("n1", "Next Song", "Artist B", 180000, 50000, "Music"))
+    }
+
+    let r_song = process_message(mut cfg, mut qm, mut vs, "bob", ["everyone"], "!song", false) { _ => .Err("unused") }
+    assert r_song.handled && r_song.reply.contains("Now Song") && r_song.reply.contains("@dj")
+
+    let r_next = process_message(mut cfg, mut qm, mut vs, "bob", ["everyone"], "!next", false) { _ => .Err("unused") }
+    assert r_next.handled && r_next.reply.contains("Next Song")
+
+    let r_when = process_message(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!when", false) { _ => .Err("unused") }
+    assert r_when.handled && r_when.success && r_when.queue_position == 1u64 && r_when.wait_minutes == 4
+
+    // VoteSkip: 1st vote doesn't pass, duplicate ignored, 2nd unique vote passes
+    let v1 = process_message(mut cfg, mut qm, mut vs, "u1", ["everyone"], "!voteskip", false) { _ => .Err("unused") }
+    assert v1.handled && v1.votes == 1u64 && !v1.vote_passed && v1.action == ACTION_NONE
+    let v_dup = process_message(mut cfg, mut qm, mut vs, "u1", ["everyone"], "!skipsong", false) { _ => .Err("unused") }
+    assert v_dup.votes == 1u64 && !v_dup.vote_passed
+    let v2 = process_message(mut cfg, mut qm, mut vs, "u2", ["everyone"], "!voteskip", false) { _ => .Err("unused") }
+    assert v2.votes == 2u64 && v2.vote_passed && v2.action == ACTION_SKIP
+
+    // Wrongsong removes alice's song
+    let r_ws = process_message(mut cfg, mut qm, mut vs, "alice", ["everyone"], "!wrongsong", false) { _ => .Err("unused") }
+    assert r_ws.handled && r_ws.success && r_ws.removed
+}
+
+test "moderator commands including approve, reject, ban, bump, shuffle, stopafter, volume, open/close" {
+    let cfg = cdj_config.default_config()
+    cfg.approve_requests_first = true
+    let qm = cdj_queue.QueueManager.with_seed(cdj_config.clone_config(cfg), 42u64)
+    let vs = cdj_queue.VoteSkip.new()
+
+    // Non-mod commands are ignored
+    assert !process_message(mut cfg, mut qm, mut vs, "viewer", ["everyone"], "!skip", false) { _ => .Err("unused") }.handled
+    assert !process_message(mut cfg, mut qm, mut vs, "viewer", ["everyone"], "!pause", false) { _ => .Err("unused") }.handled
+    assert !process_message(mut cfg, mut qm, mut vs, "viewer", ["everyone"], "!ban bob", false) { _ => .Err("unused") }.handled
+
+    // Playback controls
+    assert process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!skip", false) { _ => .Err("unused") }.action == ACTION_SKIP
+    assert process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!play", false) { _ => .Err("unused") }.action == ACTION_RESUME
+    assert process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!pause", false) { _ => .Err("unused") }.action == ACTION_PAUSE
+    assert process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!stop", false) { _ => .Err("unused") }.action == ACTION_STOP
+
+    let r_sa = process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!stopaftercurrent on", false) { _ => .Err("unused") }
+    assert r_sa.action == ACTION_STOP_AFTER_CURRENT && r_sa.stop_after_current == .Some(true)
+
+    let r_vol = process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!vol 35", false) { _ => .Err("unused") }
+    assert r_vol.action == ACTION_VOLUME && r_vol.volume_target == .Some(0.35)
+
+    // Open / Close
+    assert process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!close", false) { _ => .Err("unused") }.action == ACTION_CLOSE_REQUESTS
+    assert !cfg.accepting_requests
+    assert process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!open", false) { _ => .Err("unused") }.action == ACTION_OPEN_REQUESTS
+    assert cfg.accepting_requests
+
+    // Submit 2 pending requests, approve one, reject one
+    let _ = process_message(mut cfg, mut qm, mut vs, "u1", ["everyone"], "!sr first", false) { _ =>
+        .Ok(make_test_track("id1", "First", "A", 180000, 50000, "Music"))
+    }
+    let _ = process_message(mut cfg, mut qm, mut vs, "u2", ["everyone"], "!sr second", false) { _ =>
+        .Ok(make_test_track("id2", "Second", "B", 180000, 50000, "Music"))
+    }
+    let r_app = process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!approve id1", false) { _ => .Err("unused") }
+    assert r_app.action == ACTION_APPROVE && r_app.success && r_app.outcome == OUTCOME_QUEUED
+    let r_rej = process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!reject u2", false) { _ => .Err("unused") }
+    assert r_rej.action == ACTION_REJECT && r_rej.success && r_rej.rejected
+
+    // Add another track and bump it to #1
+    cfg.approve_requests_first = false
+    qm.set_config(cdj_config.clone_config(cfg))
+    let _ = process_message(mut cfg, mut qm, mut vs, "u3", ["everyone"], "!sr third", false) { _ =>
+        .Ok(make_test_track("id3", "Third", "C", 180000, 50000, "Music"))
+    }
+    let r_bump = process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!bump id3", false) { _ => .Err("unused") }
+    assert r_bump.action == ACTION_BUMP && r_bump.success && r_bump.queue_position == 1u64
+    let .Some(top) = qm.next_up_track() else { assert false; return }
+    assert top.id == "id3"
+
+    // Ban blocks subsequent requests
+    let r_ban = process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!ban @TrollUser", false) { _ => .Err("unused") }
+    assert r_ban.action == ACTION_BAN && r_ban.success && r_ban.target_user == "trolluser"
+    let r_blocked = process_message(mut cfg, mut qm, mut vs, "trolluser", ["everyone"], "!sr song", false) { _ =>
+        .Ok(make_test_track("id4", "Fourth", "D", 180000, 50000, "Music"))
+    }
+    assert r_blocked.outcome == OUTCOME_FILTERED
+
+    // Shuffle + ClearQueue
+    qm.add_backup_track(make_test_track("b1", "B1", "A", 180000, 50000, "Music"))
+    qm.add_backup_track(make_test_track("b2", "B2", "A", 180000, 50000, "Music"))
+    assert process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!shuffle", false) { _ => .Err("unused") }.action == ACTION_SHUFFLE
+    let r_clr = process_message(mut cfg, mut qm, mut vs, "mod1", ["moderator"], "!clearqueue", false) { _ => .Err("unused") }
+    assert r_clr.action == ACTION_CLEAR && r_clr.cleared_count == 2u64
+}
+
+test "twitch oauth json parsers, form encoding, refresh window, and MemoryStore keyring helpers" {
+    let dc_json = "{\"device_code\":\"dc-1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://www.twitch.tv/activate\",\"expires_in\":1800,\"interval\":5}"
+    let .Ok(dc) = parse_device_code_json(dc_json) else { assert false; return }
+    assert dc.device_code == "dc-1" && dc.user_code == "ABCD-1234" && dc.interval == 5
+
+    let tok_json = "{\"access_token\":\"acc-123\",\"refresh_token\":\"ref-456\",\"expires_in\":3600,\"token_type\":\"bearer\"}"
+    let .Ok(tok) = parse_token_json(tok_json) else { assert false; return }
+    assert tok.access_token == "acc-123" && tok.refresh_token == "ref-456" && tok.expires_in == 3600
+
+    let user_json = "{\"data\":[{\"id\":\"777\",\"login\":\"mrpoundsign\",\"display_name\":\"MrPoundsign\"}]}"
+    let .Ok(u) = parse_helix_user_json(user_json) else { assert false; return }
+    assert u.id == "777" && u.login == "mrpoundsign" && u.display_name == "MrPoundsign"
+
+    assert effective_client_id("") == cdj_config.DEFAULT_TWITCH_CLIENT_ID
+    assert strip_oauth_prefix("oauth:xyz") == "xyz"
+    assert token_needs_refresh(1200, 1000)
+    assert !token_needs_refresh(2000, 1000)
+    assert build_device_code_body("", "").contains(cdj_config.DEFAULT_TWITCH_CLIENT_ID)
+
+    let store = cdj_secrets.MemoryStore.new()
+    assert !mem_has_token(store)
+    assert mem_save_tokens(mut store, tok, 1000)
+    assert mem_has_token(store)
+    mem_save_user(mut store, u)
+    let (uid, login, dname) = mem_stored_user(store)
+    assert uid == "777" && login == "mrpoundsign" && dname == "MrPoundsign"
+    mem_clear_tokens(mut store)
+    assert !mem_has_token(store)
+}
+
+test "twitch irc login lines, IRCv3 tags, badges, roles, PRIVMSG sanitization, and backoff" {
+    let anon = build_irc_login_lines(TwitchIrcConfig { channel: "#MrPoundsign" })
+    assert anon.len() == 4u64
+    assert anon[0] == "CAP REQ :twitch.tv/tags twitch.tv/commands"
+    assert anon[1] == "PASS SCHMOOPIIE"
+    assert anon[2].starts_with("NICK justinfan")
+    assert anon[3] == "JOIN #mrpoundsign"
+
+    let auth = build_irc_login_lines(TwitchIrcConfig {
+        channel: "streamer"
+        username: "MyBot"
+        oauth_token: "secret123"
+    })
+    assert auth[1] == "PASS oauth:secret123"
+    assert auth[2] == "NICK mybot"
+
+    assert format_privmsg("#MyChan", "hello\r\nPART #other") == "PRIVMSG #mychan :hello PART #other"
+
+    let line = "@badge-info=;badges=moderator/1,subscriber/12;display-name=Mod\\sAlice;id=msg-99;user-id=55;custom-reward-id=rw-7 :modalice!modalice@modalice.tmi.twitch.tv PRIVMSG #mrpoundsign :!sr Synthwave"
+    let ev = parse_irc_line(line)
+    let .PrivateMessage(pm) = ev else { assert false; return }
+    assert pm.channel == "mrpoundsign"
+    assert pm.username == "modalice"
+    assert pm.display_name == "Mod Alice"
+    assert pm.user_id == "55"
+    assert pm.message_id == "msg-99"
+    assert pm.reward_id == "rw-7"
+    assert pm.is_redemption
+    assert pm.text == "!sr Synthwave"
+    assert pm.roles.contains(cdj_config.USER_LEVEL_MODERATOR)
+    assert pm.roles.contains(cdj_config.USER_LEVEL_SUBSCRIBER)
+
+    assert parse_irc_line("PING :tmi.twitch.tv") == .Ping(":tmi.twitch.tv")
+
+    let sup = BackoffSupervisor.new(1000u64, 30000u64)
+    assert sup.next_delay_ms() == 1000u64
+    assert sup.next_delay_ms() == 2000u64
+    assert sup.next_delay_ms() == 4000u64
+    assert sup.next_delay_ms() == 8000u64
+    assert sup.next_delay_ms() == 16000u64
+    assert sup.next_delay_ms() == 30000u64
+    assert sup.next_delay_ms() == 30000u64
+    sup.reset()
+    assert sup.next_delay_ms() == 1000u64
+}
+
+test "twitch eventsub welcome, keepalive, redemption parser, subscription builder, and reward matcher" {
+    let welcome = "{\"metadata\":{\"message_type\":\"session_welcome\"},\"payload\":{\"session\":{\"id\":\"sess-123\",\"keepalive_timeout_seconds\":15}}}"
+    assert parse_eventsub_envelope(welcome) == .Welcome { session_id: "sess-123", keepalive_sec: 15 }
+
+    let ka = "{\"metadata\":{\"message_type\":\"session_keepalive\"},\"payload\":{}}"
+    assert parse_eventsub_envelope(ka) == .Keepalive
+
+    let red_json = "{\"metadata\":{\"message_id\":\"m1\",\"message_type\":\"notification\",\"subscription_type\":\"channel.channel_points_custom_reward_redemption.add\"},\"payload\":{\"subscription\":{\"type\":\"channel.channel_points_custom_reward_redemption.add\"},\"event\":{\"id\":\"rd-1\",\"broadcaster_user_id\":\"10\",\"broadcaster_user_login\":\"mrpoundsign\",\"user_id\":\"20\",\"user_login\":\"bob\",\"user_name\":\"Bob\",\"user_input\":\"Midnight City\",\"reward\":{\"id\":\"rw-5\",\"title\":\"Song Request\",\"cost\":500}}}}"
+    let frame = parse_eventsub_envelope(red_json)
+    let .Redemption(red) = frame else { assert false; return }
+    assert red.redemption_id == "rd-1" && red.user_login == "bob" && red.user_input == "Midnight City"
+    assert red.reward_title == "Song Request" && red.reward_cost == 500
+    assert matches_reward_title(" song request ", "Song Request")
+    assert matches_reward_title("", "Anything")
+    assert !matches_reward_title("Song Request", "Hydrate")
+
+    let orig = redemption_to_origin(red)
+    assert orig.platform == "twitch" && orig.redemption_id == "rd-1" && orig.reward_id == "rw-5"
+
+    let sub_body = build_redemption_sub_body("sess-123", "10")
+    assert sub_body.contains("channel.channel_points_custom_reward_redemption.add")
+    assert sub_body.contains("\"session_id\":\"sess-123\"")
+    assert sub_body.contains("\"broadcaster_user_id\":\"10\"")
+}

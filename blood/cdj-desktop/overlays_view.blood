@@ -1,0 +1,141 @@
+namespace cdj_desktop
+
+// OBS & Stream Deck tab matching docs/screenshots/overlays-integrations.png.
+
+pub fn draw_overlays_view(s: AppState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = cdj_kit.st_muted(mut v)
+    let body_st = cdj_kit.st_body(mut v)
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(cdj_kit.fg())
+    })
+    let lbl_st = cdj_kit.st_label(mut v)
+
+    v.scroll("ov_sc", ui.Box.col(18.0).with_w(.Fill).with_h(.Fill).with_pad_all(18.0)) { mut v =>
+        // 1. Local Control Server & Elgato Stream Deck
+        cdj_kit.section_header(mut v, "sec_ws", "Local Control Server & Elgato Stream Deck", "WebSocket & HTTP API for external controllers, Elgato Stream Deck, and OBS overlays", { mut _v => () })
+        v.col("ws_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.checkbox(mut v, "chk_ws", "Enable Local Control Server & Elgato Stream Deck (/ws, /api/*)", s.cfg.web_server.enabled, .ToggleWsEnabled)
+            v.text("sd_hdr", "Elgato Stream Deck Integration:", sub_st)
+            v.row("sd_row", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                let sd_ver = if (s.sd_version.is_empty()) { cdj_integrations.bundled_plugin_version() } else { s.sd_version.clone() }
+                let sd_btn_lbl = if (s.sd_installed) {
+                    "Reinstall Elgato Stream Deck Plugin (v${sd_ver})"
+                } else {
+                    "Install Elgato Stream Deck Plugin (v${sd_ver})"
+                }
+                cdj_kit.btn(mut v, "btn_sd", sd_btn_lbl, .Secondary, .Some(.Plug), false, .InstallStreamDeck)
+                v.text("sd_st", s.sd_status_text, muted_st)
+                v.space()
+            }
+            v.text("sd_hint", "Control CrowdDJ directly from your Elgato Stream Deck keys with live track artwork, pause/resume, skip, volume dial, and request gating.", muted_st)
+
+            let ws_dot = if (s.ws_running) { cdj_kit.green() } else { cdj_kit.muted() }
+            cdj_kit.status_pill(
+                mut v,
+                "ws_status",
+                ws_dot,
+                s.ws_status_text,
+                ui.Color.clear(),
+                if (s.ws_running) { cdj_kit.fg() } else { cdj_kit.muted() },
+                .None,
+            )
+
+            // Host + Port + Apply & Restart Server
+            v.row("ws_addr_row", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("hl", "Host:", lbl_st)
+                cdj_kit.text_input(mut v, "in_host", "127.0.0.1", s.ws_host_input, .Fill) { move t => .SetWsHost(t) }
+                v.text("pl", "Port:", lbl_st)
+                cdj_kit.text_input(mut v, "in_port", "8766", s.ws_port_input, .Fill) { move t => .SetWsPort(t) }
+                cdj_kit.btn(mut v, "btn_ws_apply", "Apply & Restart Server", .Secondary, .Some(.Check), false, .ApplyRestartWs)
+            }
+
+            // Masked Auth Token row
+            v.row("ws_tok_row", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("tl", "Auth Token:", lbl_st)
+                cdj_kit.password_input(
+                    mut v,
+                    "in_tok",
+                    "(no auth token)",
+                    s.cfg.web_server.auth_token,
+                    s.ws_token_revealed,
+                    .Fill,
+                    { move _t => .Noop },
+                    .ToggleWsTokenReveal,
+                    .None,
+                )
+            }
+        }
+        cdj_kit.divider(mut v, "od1")
+
+        // 2. TownCrier Integration
+        cdj_kit.section_header(mut v, "sec_tc", "TownCrier Integration", "Run CrowdDJ inside TownCrier with native TTS audio ducking, unified chat/redemptions, and PoundControl/Stream Deck actions", { mut _v => () })
+        v.col("tc_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("tc_st", s.tc_status_text, if (s.tc_linked) { body_st } else { muted_st })
+            v.row("tc_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                let link_lbl = if (s.tc_linked) { "Update TownCrier Link" } else { "Link TownCrier" }
+                cdj_kit.btn(mut v, "btn_tc_link", link_lbl, .Secondary, .Some(.Link), false, .LinkTownCrier)
+                if (s.tc_linked) {
+                    cdj_kit.btn(mut v, "btn_tc_rm", "Remove Link", .Secondary, .Some(.Trash), false, .UnlinkTownCrier)
+                }
+                v.space()
+            }
+            v.text("tc_hint", "Writes a .link.json drop-in pointing TownCrier to this CrowdDJ installation. TownCrier keeps SHA-256 trust approval in Settings -> Plugins.", muted_st)
+        }
+        cdj_kit.divider(mut v, "od2")
+
+        // 3. OBS 'Now Playing' Browser Overlay
+        cdj_kit.section_header(mut v, "sec_obs", "OBS 'Now Playing' Browser Overlay", "Customizable broadcast overlay for OBS Studio and Streamlabs Desktop", { mut _v => () })
+        v.col("obs_body", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            cdj_kit.checkbox(mut v, "chk_np", "Enable OBS 'Now Playing' Browser Overlay (/overlay/nowplaying)", s.cfg.web_server.now_playing_enabled, .ToggleNowPlayingEnabled)
+            v.row("obs_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.btn(mut v, "btn_copy_url", "Copy OBS Overlay URL", .Primary, .Some(.Copy), false, .CopyObsOverlayUrl)
+                cdj_kit.btn(mut v, "btn_designer", "Open Live Style Designer", .Secondary, .Some(.Palette), false, .OpenLiveStyleDesigner)
+                cdj_kit.btn(mut v, "btn_test_alert", "Test 'Now Playing' Alert", .Secondary, .Some(.Play), false, .TestNowPlayingAlert)
+                v.space()
+            }
+            v.text("obs_hint", "Add a Browser Source in OBS (recommended: 800×240) and paste the overlay URL. Styling changes update live in OBS immediately.", muted_st)
+
+            v.text("style_hdr", "Inline Overlay Style Controls:", sub_st)
+            let pos_opts = overlay_position_options()
+            let mode_opts = overlay_display_mode_options()
+            v.row("style_r1", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("pos_l", "Position:", lbl_st)
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_pos",
+                    pos_opts.view_of(),
+                    option_index(pos_opts.view_of(), s.cfg.web_server.overlay_position),
+                    s.open_dd == .OverlayPos,
+                    220.0,
+                    .ToggleDropdown(.OverlayPos),
+                ) { idx => .PickOverlayPos(idx) }
+                v.text("mode_l", "Display Mode:", lbl_st)
+                cdj_kit.dropdown(
+                    mut v,
+                    "dd_mode",
+                    mode_opts.view_of(),
+                    option_index(mode_opts.view_of(), s.cfg.web_server.overlay_display_mode),
+                    s.open_dd == .OverlayMode,
+                    240.0,
+                    .ToggleDropdown(.OverlayMode),
+                ) { idx => .PickOverlayMode(idx) }
+                v.space()
+            }
+            v.row("style_r2", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("sc_l", "Scale (%):", lbl_st)
+                cdj_kit.text_input(mut v, "in_scale", "100", s.overlay_scale_input, .Fill) { move t => .SetOverlayScale(t) }
+                v.text("op_l", "Bg Opacity (%):", lbl_st)
+                cdj_kit.text_input(mut v, "in_opac", "90", s.overlay_opacity_input, .Fill) { move t => .SetOverlayOpacity(t) }
+                v.text("ac_l", "Accent Color:", lbl_st)
+                cdj_kit.text_input(mut v, "in_acc", "#646CFF", s.overlay_accent_input, .Fill) { move t => .SetOverlayAccent(t) }
+            }
+            v.row("style_r3", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                cdj_kit.checkbox(mut v, "chk_sthumb", "Show Album / Video Thumbnail", s.cfg.web_server.overlay_show_thumbnail, .ToggleOverlayShowThumb)
+                cdj_kit.checkbox(mut v, "chk_sreq", "Show Requester (@username)", s.cfg.web_server.overlay_show_requester, .ToggleOverlayShowRequester)
+                cdj_kit.checkbox(mut v, "chk_sprog", "Show Progress Bar", s.cfg.web_server.overlay_show_progress, .ToggleOverlayShowProgress)
+                v.space()
+            }
+        }
+    }
+}

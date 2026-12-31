@@ -3,9 +3,8 @@ set -euo pipefail
 
 # CrowdDJ Git Pre-Commit Hook
 # Enforces:
-#   1. go fix --diff ./... (0 diff)
-#   2. golangci-lint-v2 run ./... (0 issues)
-#   3. go test -race -count=1 ./... (all tests pass)
+#   1. Go installer lint (go fix -diff, go vet, golangci-lint-v2) + Blood lint
+#   2. Go installer tests (-race) + Blood check & tests
 
 ROOT_DIR="$(git rev-parse --show-toplevel)"
 cd "$ROOT_DIR"
@@ -15,19 +14,19 @@ if [ -z "$STAGED_FILES" ]; then
     exit 0
 fi
 
-NEEDS_GO_GATE=false
+NEEDS_GATE=false
 while IFS= read -r file; do
     [ -z "$file" ] && continue
     case "$file" in
-        *.go|go.mod|go.sum|.golangci.yml|build.sh|FyneApp.toml|assets/*|cmd/*|internal/*|pkg/*)
-            NEEDS_GO_GATE=true
+        *.go|go.mod|go.sum|.golangci.yml|build.sh|plugin.json|FyneApp.toml|assets/*|cmd/*|internal/*|pkg/*|blood/*)
+            NEEDS_GATE=true
             break
             ;;
     esac
 done <<< "$STAGED_FILES"
 
-if [ "$NEEDS_GO_GATE" = "false" ]; then
-    echo "==> [pre-commit] No Go/code/build files staged; skipping Go quality gate."
+if [ "$NEEDS_GATE" = "false" ]; then
+    echo "==> [pre-commit] No Go/Blood/build files staged; skipping quality gate."
     exit 0
 fi
 

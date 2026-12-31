@@ -1,0 +1,459 @@
+namespace cdj_config
+
+// CrowdDJ configuration schema, defaults, JSON persistence, legacy migration,
+// role hierarchy, and ban/blacklist/tag checks.
+
+pub fn version() -> str {
+    "0.5.0"
+}
+
+// Request mode options
+pub const REQUEST_MODE_FREE: str = "free"
+pub const REQUEST_MODE_POINTS: str = "points"
+pub const REQUEST_MODE_BOTH: str = "both"
+
+// User level role hierarchy
+pub const USER_LEVEL_EVERYONE: str = "everyone"
+pub const USER_LEVEL_REGULAR: str = "regular"
+pub const USER_LEVEL_SUBSCRIBER: str = "subscriber"
+pub const USER_LEVEL_VIP: str = "vip"
+pub const USER_LEVEL_MODERATOR: str = "moderator"
+pub const USER_LEVEL_BROADCASTER: str = "broadcaster"
+
+// Auto filter level thresholds
+pub const AUTO_FILTER_OFF: str = "off"
+pub const AUTO_FILTER_LOW: str = "low"
+pub const AUTO_FILTER_MEDIUM: str = "medium"
+pub const AUTO_FILTER_HIGH: str = "high"
+
+// Default local HTTP / WebSocket / OBS overlay server settings
+pub const DEFAULT_WS_HOST: str = "127.0.0.1"
+pub const DEFAULT_WS_PORT: i64 = 8766
+
+// Official reverse-DNS application identifier
+pub const APP_ID: str = "com.github.mrpoundsign.crowddj"
+
+// Default Twitch client ID
+pub const DEFAULT_TWITCH_CLIENT_ID: str = "r5h2v3jra521oxub4np3z6268zlvhl"
+
+@derive(std.Json, std.Eq)
+pub struct WebServerConfig {
+    enabled: bool = true
+    host: str = "127.0.0.1"
+    port: i64 = 8766
+    auth_token: str = ""
+    now_playing_enabled: bool = true
+    overlay_position: str = "Bottom-Left"
+    overlay_scale: i64 = 100
+    overlay_display_mode: str = "While Playing"
+    overlay_accent_color: str = "#6C5CE7"
+    overlay_bg_opacity: i64 = 90
+    overlay_show_thumbnail: bool = true
+    overlay_show_requester: bool = true
+    overlay_show_progress: bool = true
+    overlay_custom_css: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct TwitchConfig {
+    channel: str = ""
+    enabled: bool = false
+    client_id: str = "r5h2v3jra521oxub4np3z6268zlvhl"
+    bot_user: str = ""
+    reply_in_chat: bool = true
+    reward_title: str = "Song Request"
+    reward_only: bool = false
+}
+
+@derive(std.Json, std.Eq)
+pub struct UpdateConfig {
+    check_on_startup: bool = true
+    @std.Json(omit_empty) skipped_version: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct Config {
+    // General requests
+    accepting_requests: bool = true
+    request_mode: str = "free"
+    approve_requests_first: bool = false
+
+    // Queue and limits
+    queue_limit: i64 = 20
+    max_free_duration_minutes: i64 = 7
+    max_free_duration_seconds: i64 = 0
+    max_free_requests_per_user: i64 = 2
+    max_paid_requests_per_user: i64 = 10
+
+    // Backup playlist
+    shuffle_backup: bool = true
+    requests_cut_in: bool = false
+
+    // Chat and loyalty
+    loyalty_cost: i64 = 5
+    subscriber_discount: i64 = 100
+    minimum_user_level: str = "everyone"
+    exempt_user_level: str = "subscriber"
+    enable_skip_voting: bool = true
+    votes_required: i64 = 5
+
+    // Player
+    autoplay: bool = true
+    delay_between_videos: i64 = 0
+    audio_device_id: str = ""
+    audio_device_name: str = "Default Audio Device"
+    volume: f64 = 0.8
+
+    // Content filters
+    limit_to_music: bool = true
+    auto_filter: str = "low"
+    stream_location: str = ""
+    video_blacklist: Vec<str> = []
+    banned_tags: Vec<str> = ["4chan", "troll"]
+    banned_users: Vec<str> = []
+
+    // Platform integrations
+    twitch: TwitchConfig = default_twitch_config()
+
+    // Web server and OBS overlay
+    web_server: WebServerConfig = default_web_server_config()
+
+    // Updates and version checking
+    update: UpdateConfig = default_update_config()
+
+    // UI scale
+    ui_scale: str = "1.0"
+}
+
+pub fn default_twitch_config() -> TwitchConfig {
+    TwitchConfig {
+        channel: "",
+        enabled: false,
+        client_id: DEFAULT_TWITCH_CLIENT_ID,
+        bot_user: "",
+        reply_in_chat: true,
+        reward_title: "Song Request",
+        reward_only: false,
+    }
+}
+
+pub fn default_web_server_config() -> WebServerConfig {
+    WebServerConfig {
+        enabled: true,
+        host: DEFAULT_WS_HOST,
+        port: DEFAULT_WS_PORT,
+        auth_token: "",
+        now_playing_enabled: true,
+        overlay_position: "Bottom-Left",
+        overlay_scale: 100,
+        overlay_display_mode: "While Playing",
+        overlay_accent_color: "#6C5CE7",
+        overlay_bg_opacity: 90,
+        overlay_show_thumbnail: true,
+        overlay_show_requester: true,
+        overlay_show_progress: true,
+        overlay_custom_css: "",
+    }
+}
+
+pub fn default_update_config() -> UpdateConfig {
+    UpdateConfig {
+        check_on_startup: true,
+        skipped_version: "",
+    }
+}
+
+pub fn default_config() -> Config {
+    Config {
+        accepting_requests: true,
+        request_mode: REQUEST_MODE_FREE,
+        approve_requests_first: false,
+        queue_limit: 20,
+        max_free_duration_minutes: 7,
+        max_free_duration_seconds: 0,
+        max_free_requests_per_user: 2,
+        max_paid_requests_per_user: 10,
+        shuffle_backup: true,
+        requests_cut_in: false,
+        loyalty_cost: 5,
+        subscriber_discount: 100,
+        minimum_user_level: USER_LEVEL_EVERYONE,
+        exempt_user_level: USER_LEVEL_SUBSCRIBER,
+        enable_skip_voting: true,
+        votes_required: 5,
+        autoplay: true,
+        delay_between_videos: 0,
+        audio_device_id: "",
+        audio_device_name: "Default Audio Device",
+        volume: 0.8,
+        limit_to_music: true,
+        auto_filter: AUTO_FILTER_LOW,
+        stream_location: "",
+        video_blacklist: [],
+        banned_tags: ["4chan", "troll"],
+        banned_users: [],
+        twitch: default_twitch_config(),
+        web_server: default_web_server_config(),
+        update: default_update_config(),
+        ui_scale: "1.0",
+    }
+}
+
+pub fn normalize_defaults(mut cfg: Config) {
+    if (cfg.web_server.port == 0) {
+        cfg.web_server.port = DEFAULT_WS_PORT
+    }
+    if (cfg.web_server.host.is_empty()) {
+        cfg.web_server.host = DEFAULT_WS_HOST
+    }
+    if (cfg.web_server.overlay_position.is_empty()) {
+        cfg.web_server.overlay_position = "Bottom-Left"
+    }
+    if (cfg.web_server.overlay_scale <= 0) {
+        cfg.web_server.overlay_scale = 100
+    }
+    if (cfg.web_server.overlay_display_mode.is_empty()) {
+        cfg.web_server.overlay_display_mode = "While Playing"
+    }
+    if (cfg.web_server.overlay_accent_color.is_empty()) {
+        cfg.web_server.overlay_accent_color = "#6C5CE7"
+    }
+    if (cfg.web_server.overlay_bg_opacity <= 0) {
+        cfg.web_server.overlay_bg_opacity = 90
+    }
+}
+
+pub fn normalize_username(username: str) -> str {
+    let trimmed = username.trim()
+    let stripped = std.text.trim_matches(trimmed, "@")
+    if (stripped.len() < trimmed.len() && trimmed.starts_with("@")) {
+        // Strip only leading '@' characters to match Go strings.TrimPrefix(trimmed, "@")
+        let rest = trimmed[1..trimmed.len()].clone()
+        return std.text.ascii_lower_str(rest)
+    }
+    std.text.ascii_lower_str(trimmed)
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+pub fn clone_config(cfg: Config) -> Config {
+    Config {
+        accepting_requests: cfg.accepting_requests,
+        request_mode: cfg.request_mode.clone(),
+        approve_requests_first: cfg.approve_requests_first,
+        queue_limit: cfg.queue_limit,
+        max_free_duration_minutes: cfg.max_free_duration_minutes,
+        max_free_duration_seconds: cfg.max_free_duration_seconds,
+        max_free_requests_per_user: cfg.max_free_requests_per_user,
+        max_paid_requests_per_user: cfg.max_paid_requests_per_user,
+        shuffle_backup: cfg.shuffle_backup,
+        requests_cut_in: cfg.requests_cut_in,
+        loyalty_cost: cfg.loyalty_cost,
+        subscriber_discount: cfg.subscriber_discount,
+        minimum_user_level: cfg.minimum_user_level.clone(),
+        exempt_user_level: cfg.exempt_user_level.clone(),
+        enable_skip_voting: cfg.enable_skip_voting,
+        votes_required: cfg.votes_required,
+        autoplay: cfg.autoplay,
+        delay_between_videos: cfg.delay_between_videos,
+        audio_device_id: cfg.audio_device_id.clone(),
+        audio_device_name: cfg.audio_device_name.clone(),
+        volume: cfg.volume,
+        limit_to_music: cfg.limit_to_music,
+        auto_filter: cfg.auto_filter.clone(),
+        stream_location: cfg.stream_location.clone(),
+        video_blacklist: clone_str_vec(cfg.video_blacklist.view_of()),
+        banned_tags: clone_str_vec(cfg.banned_tags.view_of()),
+        banned_users: clone_str_vec(cfg.banned_users.view_of()),
+        twitch: TwitchConfig {
+            channel: cfg.twitch.channel.clone(),
+            enabled: cfg.twitch.enabled,
+            client_id: cfg.twitch.client_id.clone(),
+            bot_user: cfg.twitch.bot_user.clone(),
+            reply_in_chat: cfg.twitch.reply_in_chat,
+            reward_title: cfg.twitch.reward_title.clone(),
+            reward_only: cfg.twitch.reward_only,
+        },
+        web_server: WebServerConfig {
+            enabled: cfg.web_server.enabled,
+            host: cfg.web_server.host.clone(),
+            port: cfg.web_server.port,
+            auth_token: cfg.web_server.auth_token.clone(),
+            now_playing_enabled: cfg.web_server.now_playing_enabled,
+            overlay_position: cfg.web_server.overlay_position.clone(),
+            overlay_scale: cfg.web_server.overlay_scale,
+            overlay_display_mode: cfg.web_server.overlay_display_mode.clone(),
+            overlay_accent_color: cfg.web_server.overlay_accent_color.clone(),
+            overlay_bg_opacity: cfg.web_server.overlay_bg_opacity,
+            overlay_show_thumbnail: cfg.web_server.overlay_show_thumbnail,
+            overlay_show_requester: cfg.web_server.overlay_show_requester,
+            overlay_show_progress: cfg.web_server.overlay_show_progress,
+            overlay_custom_css: cfg.web_server.overlay_custom_css.clone(),
+        },
+        update: UpdateConfig {
+            check_on_startup: cfg.update.check_on_startup,
+            skipped_version: cfg.update.skipped_version.clone(),
+        },
+        ui_scale: cfg.ui_scale.clone(),
+    }
+}
+
+pub fn max_free_duration_ms(cfg: Config) -> i64 {
+    cfg.max_free_duration_minutes * 60000 + cfg.max_free_duration_seconds * 1000
+}
+
+pub fn encode_config(cfg: Config) -> str {
+    let raw = std.json.encode(cfg)
+    std.json.format_pretty(raw) ?? raw
+}
+
+pub fn decode_config(raw: str) -> Config fails { std.json.Bad } {
+    let cfg: Config = std.json.decode(raw)?
+    normalize_defaults(mut cfg)
+    cfg
+}
+
+pub fn config_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var_non_empty("CROWDDJ_CONFIG_DIR") is .Some(custom) {
+        std.sys.Fs.make_dir_all(custom)?
+        return custom
+    }
+    let base = std.sys.config_dir() ?? std.sys.temp_dir()
+    let app_dir = std.path.join(base, APP_ID)
+    std.sys.Fs.make_dir_all(app_dir)?
+    app_dir
+}
+
+pub fn config_file_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = config_dir()?
+    std.path.join(dir, "config.json")
+}
+
+pub fn save_to(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(p) {
+        if (!p.is_empty()) {
+            std.sys.Fs.make_dir_all(p)?
+        }
+    }
+    let encoded = encode_config(cfg)
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+pub fn load_from(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let raw = std.sys.Fs.read_text(path)?
+    decode_config(raw)?
+}
+
+// Checks legacy CrowdDJ config locations under base_dir and migrates config.json
+// (and backup_playlist.json if present) into dest_dir.
+pub fn migrate_legacy_config(base_dir: str, dest_dir: str) -> Option<Config> needs { std.sys.Fs } {
+    let legacy_names: Vec<str> = ["CrowdDJ", "com.mrpoundsign.crowddj"]
+    for i in 0..legacy_names.len() {
+        let legacy_dir = std.path.join(base_dir, legacy_names[i])
+        let legacy_cfg_path = std.path.join(legacy_dir, "config.json")
+        let maybe_cfg: Option<Config> = try {
+            let raw = std.sys.Fs.read_text(legacy_cfg_path)?
+            .Some(decode_config(raw)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.json.Bad { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if maybe_cfg is .Some(cfg) {
+            try {
+                std.sys.Fs.make_dir_all(dest_dir)?
+                let dest_cfg_path = std.path.join(dest_dir, "config.json")
+                save_to(dest_cfg_path, cfg)?
+                let legacy_pl = std.path.join(legacy_dir, "backup_playlist.json")
+                if (std.sys.Fs.exists(legacy_pl)?) {
+                    let pl_bytes = std.sys.Fs.read(legacy_pl)?
+                    let dest_pl = std.path.join(dest_dir, "backup_playlist.json")
+                    std.sys.Fs.write_atomic(dest_pl, pl_bytes.view_of())?
+                }
+            } catch {
+                std.sys.IoError { .. } => { return .None }
+            }
+            return .Some(cfg)
+        }
+    }
+    .None
+}
+
+pub fn is_user_banned(cfg: Config, username: str) -> bool {
+    let cleaned = normalize_username(username)
+    for i in 0..cfg.banned_users.len() {
+        if (normalize_username(cfg.banned_users[i]) == cleaned) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_video_blacklisted(cfg: Config, video_id: str, raw_url: str) -> bool {
+    let clean_id = video_id.trim()
+    let clean_url = raw_url.trim()
+    for i in 0..cfg.video_blacklist.len() {
+        let t = cfg.video_blacklist[i].trim()
+        if (t.is_empty()) {
+            continue
+        }
+        if (!clean_id.is_empty() && (t == clean_id || clean_url.contains(t))) {
+            return true
+        }
+        if (!clean_url.is_empty() && clean_url.contains(t)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_banned_tag(cfg: Config, tags: [str]) -> (bool, str) {
+    for i in 0..tags.len() {
+        let tag_lower = std.text.ascii_lower_str(tags[i].trim())
+        for j in 0..cfg.banned_tags.len() {
+            let b = cfg.banned_tags[j]
+            let b_lower = std.text.ascii_lower_str(b.trim())
+            if (!b_lower.is_empty() && (tag_lower == b_lower || tag_lower.contains(b_lower))) {
+                return (true, b.clone())
+            }
+        }
+    }
+    (false, "")
+}
+
+pub fn user_level_rank(level: str) -> i64 {
+    let norm = std.text.ascii_lower_str(level.trim())
+    match norm {
+        "broadcaster" => 500
+        "moderator" => 400
+        "mod" => 400
+        "vip" => 300
+        "subscriber" => 200
+        "sub" => 200
+        "regular" => 100
+        _ => 0
+    }
+}
+
+pub fn meets_user_level(user_roles: [str], minimum_level: str) -> bool {
+    let min_rank = user_level_rank(minimum_level)
+    if (min_rank == 0) {
+        return true
+    }
+    let user_rank: i64 = 0
+    for i in 0..user_roles.len() {
+        let rank = user_level_rank(user_roles[i])
+        if (rank > user_rank) {
+            user_rank = rank
+        }
+    }
+    user_rank >= min_rank
+}

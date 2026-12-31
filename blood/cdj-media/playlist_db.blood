@@ -1,0 +1,573 @@
+namespace cdj_media
+
+// Local bsqlite backup playlist database (`<config_dir>/crowddj.db`).
+// Direct port of internal/media/playlist_db.go with explicit `open_at(path)` for isolated tests.
+// Preserves the exact `backup_tracks` schema, `discovered_by` migration column, and
+// `idx_backup_tracks_webpage_url` partial unique index.
+
+pub enum PlaylistDbError {
+    OpenFailed(str)
+    QueryFailed(str)
+    InvalidTrack(str)
+    IoFailed(str)
+}
+
+pub fn playlist_db_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = cdj_config.config_dir()?
+    std.path.join(dir, "crowddj.db")
+}
+
+fn db_err_str(e: bsqlite.Error) -> str {
+    bsqlite.error_text(e)
+}
+
+fn clean_discovered_by(name: str) -> str {
+    let trimmed = name.trim()
+    let stripped = if (trimmed.starts_with("@")) {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if (std.text.ascii_lower_str(stripped) == "backup playlist") {
+        return ""
+    }
+    stripped
+}
+
+fn is_http_url(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    low.starts_with("http")
+}
+
+fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match (rows.cell(row, col)) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match (rows.cell(row, col)) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+fn row_to_track(rows: bsqlite.RowSet, row: u64) -> cdj_config.Track {
+    let id = cell_str(rows, row, 0u64)
+    let title = cell_str(rows, row, 1u64)
+    let artist = cell_str(rows, row, 2u64)
+    let duration_ns = cell_i64(rows, row, 3u64)
+    let thumb = cell_str(rows, row, 4u64)
+    let webpage = cell_str(rows, row, 5u64)
+    let stream = cell_str(rows, row, 6u64)
+    let req = cell_str(rows, row, 7u64)
+    let discovered_by = cell_str(rows, row, 8u64)
+    let added_at_ns = cell_i64(rows, row, 9u64)
+    cdj_config.Track {
+        id: id,
+        title: title,
+        artist: artist,
+        duration_ms: duration_ns / 1000000,
+        thumbnail_url: thumb,
+        webpage_url: webpage,
+        stream_url: stream,
+        requester: req,
+        discovered_by: discovered_by,
+        is_backup: true,
+        added_at_ms: added_at_ns / 1000000,
+    }
+}
+
+fn init_backup_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { PlaylistDbError } {
+    let create_sql = r#"CREATE TABLE IF NOT EXISTS backup_tracks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    artist TEXT NOT NULL DEFAULT '',
+    duration_ns INTEGER NOT NULL DEFAULT 0,
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    webpage_url TEXT NOT NULL DEFAULT '',
+    stream_url TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'youtube',
+    requester TEXT NOT NULL DEFAULT 'Backup Playlist',
+    discovered_by TEXT NOT NULL DEFAULT '',
+    added_at INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    removed INTEGER NOT NULL DEFAULT 0
+)"#
+    let _ = try { db.exec(create_sql)? } catch {
+        e => fail .OpenFailed(db_err_str(e))
+    }
+
+    // Ensure `discovered_by` exists on legacy DBs created before that column.
+    let info_rows = try { db.query("PRAGMA table_info(backup_tracks)")? } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    let has_discovered = false
+    for i in 0..info_rows.len() {
+        let col_name = std.text.ascii_lower_str(cell_str(info_rows, i, 1u64))
+        if (col_name == "discovered_by") {
+            has_discovered = true
+        }
+    }
+    if (!has_discovered) {
+        let _ = try {
+            db.exec("ALTER TABLE backup_tracks ADD COLUMN discovered_by TEXT NOT NULL DEFAULT ''")?
+        } catch {
+            e => fail .QueryFailed(db_err_str(e))
+        }
+    }
+
+    // Deduplicate legacy rows sharing the same non-empty webpage_url before unique index.
+    let dedupe_sql = r#"DELETE FROM backup_tracks
+WHERE webpage_url != ''
+  AND rowid NOT IN (
+      SELECT rowid FROM (
+          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY webpage_url ORDER BY removed ASC, sort_order ASC, rowid ASC) AS rn
+          FROM backup_tracks
+          WHERE webpage_url != ''
+      ) WHERE rn = 1
+  )"#
+    let _ = try { db.exec(dedupe_sql)? } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+
+    let idx_sql = r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_tracks_webpage_url
+ON backup_tracks(webpage_url)
+WHERE webpage_url != ''"#
+    let _ = try { db.exec(idx_sql)? } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+}
+
+pub linear struct PlaylistDB {
+    priv db: bsqlite.Database
+}
+
+pub fn PlaylistDB.open_at(path: str) -> PlaylistDB needs { std.sys.Fs } fails { PlaylistDbError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound => .None }
+    if (parent_opt is .Some(p)) {
+        if (!p.is_empty()) {
+            try { std.sys.Fs.make_dir_all(p)? } catch {
+                e => fail .IoFailed("$e")
+            }
+        }
+    }
+    let db = try { bsqlite.Database.open_rw(path)? } catch {
+        e => fail .OpenFailed(db_err_str(e))
+    }
+    let schema_res = try { init_backup_schema(mut db)? }
+    if (schema_res is .Err(e)) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    PlaylistDB { db: move db }
+}
+
+pub fn PlaylistDB.open() -> PlaylistDB needs { std.sys.Env, std.sys.Fs } fails { PlaylistDbError } {
+    let path = try { playlist_db_path()? } catch {
+        e => fail .IoFailed("$e")
+    }
+    let db = PlaylistDB.open_at(path)?
+    let json_path_opt: Option<str> = try {
+        let dir = cdj_config.config_dir()?
+        .Some(std.path.join(dir, "backup_playlist.json"))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if (json_path_opt is .Some(json_path)) {
+        let _ = try { db.migrate_from_json_at(json_path)? } catch {
+            PlaylistDbError.OpenFailed(_) => 0
+            PlaylistDbError.QueryFailed(_) => 0
+            PlaylistDbError.InvalidTrack(_) => 0
+            PlaylistDbError.IoFailed(_) => 0
+        }
+    }
+    db
+}
+
+pub fn PlaylistDB.close(move p: PlaylistDB) needs { std.sys.Fs } {
+    let PlaylistDB { db } = move p
+    bsqlite.Database.close(move db)
+}
+
+pub fn PlaylistDB.count_active(mut p: PlaylistDB) -> i64 needs { std.sys.Fs } fails { PlaylistDbError } {
+    let rows = try {
+        p.db.query("SELECT COUNT(*) FROM backup_tracks WHERE removed = 0")?
+    } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    if (rows.is_empty()) { return 0 }
+    cell_i64(rows, 0u64, 0u64)
+}
+
+fn count_all_rows(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { PlaylistDbError } {
+    let rows = try {
+        db.query("SELECT COUNT(*) FROM backup_tracks")?
+    } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    if (rows.is_empty()) { return 0 }
+    cell_i64(rows, 0u64, 0u64)
+}
+
+pub fn PlaylistDB.list_active(mut p: PlaylistDB) -> Vec<cdj_config.Track> needs { std.sys.Fs } fails { PlaylistDbError } {
+    let sql = "SELECT id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url, requester, discovered_by, added_at FROM backup_tracks WHERE removed = 0 ORDER BY sort_order ASC, added_at ASC"
+    let rows = try { p.db.query(sql)? } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    let out: Vec<cdj_config.Track> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(row_to_track(rows, i))
+    }
+    out
+}
+
+pub fn PlaylistDB.list_all(mut p: PlaylistDB) -> Vec<cdj_config.Track> needs { std.sys.Fs } fails { PlaylistDbError } {
+    let sql = "SELECT id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url, requester, discovered_by, added_at FROM backup_tracks ORDER BY sort_order ASC, added_at ASC"
+    let rows = try { p.db.query(sql)? } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    let out: Vec<cdj_config.Track> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(row_to_track(rows, i))
+    }
+    out
+}
+
+pub fn PlaylistDB.search_active(mut p: PlaylistDB, query: str) -> Vec<cdj_config.Track> needs { std.sys.Fs } fails { PlaylistDbError } {
+    let q = std.text.ascii_lower_str(query.trim())
+    let all = p.list_active()?
+    if (q.is_empty()) {
+        return all
+    }
+    let out: Vec<cdj_config.Track> = []
+    for t in all {
+        let title_l = std.text.ascii_lower_str(t.title)
+        let artist_l = std.text.ascii_lower_str(t.artist)
+        let req_l = std.text.ascii_lower_str(t.requester)
+        let disc_l = std.text.ascii_lower_str(t.discovered_by)
+        let id_l = std.text.ascii_lower_str(t.id)
+        if (title_l.contains(q) || artist_l.contains(q) || req_l.contains(q) || disc_l.contains(q) || id_l.contains(q)) {
+            out.push(cdj_config.clone_track(t))
+        }
+    }
+    out
+}
+
+pub fn PlaylistDB.upsert_track(mut p: PlaylistDB, track: cdj_config.Track, now_ms: i64) needs { std.sys.Fs } fails { PlaylistDbError } {
+    let webpage = track.webpage_url.trim()
+    let stream = track.stream_url.trim()
+    let id = track.id.trim()
+    if (id.is_empty()) {
+        id = if (!stream.is_empty()) { stream.clone() } else { webpage.clone() }
+    }
+    if (id.is_empty()) {
+        fail .InvalidTrack("track ID or URL is required")
+    }
+    let source = if (!stream.is_empty() && !is_http_url(stream)) { "local" } else { "youtube" }
+
+    if (!webpage.is_empty()) {
+        let wp_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(webpage)]
+        let existing_rows = try {
+            p.db.query_params("SELECT id FROM backup_tracks WHERE webpage_url = ? LIMIT 1", wp_params.view_of())?
+        } catch {
+            e => fail .QueryFailed(db_err_str(e))
+        }
+        if (!existing_rows.is_empty()) {
+            let ex_id = cell_str(existing_rows, 0u64, 0u64)
+            if (!ex_id.is_empty()) {
+                id = ex_id
+            }
+        }
+    }
+
+    let order_rows = try {
+        p.db.query("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM backup_tracks")?
+    } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    let next_order = if (order_rows.is_empty()) { 1 } else { cell_i64(order_rows, 0u64, 0u64) }
+
+    let requester = if (track.requester.trim().is_empty()) { "Backup Playlist" } else { track.requester.trim() }
+    let discovered = clean_discovered_by(track.discovered_by)
+    let added_at_ns = if (track.added_at_ms > 0) {
+        track.added_at_ms * 1000000
+    } else if (now_ms > 0) {
+        now_ms * 1000000
+    } else {
+        0
+    }
+    let duration_ns = track.duration_ms * 1000000
+
+    let sql = r#"INSERT INTO backup_tracks (
+    id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url,
+    source, requester, discovered_by, added_at, sort_order, removed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+ON CONFLICT(id) DO UPDATE SET
+    title = excluded.title,
+    artist = excluded.artist,
+    duration_ns = excluded.duration_ns,
+    thumbnail_url = excluded.thumbnail_url,
+    webpage_url = excluded.webpage_url,
+    stream_url = excluded.stream_url,
+    source = excluded.source,
+    discovered_by = CASE WHEN backup_tracks.removed = 1 THEN excluded.discovered_by ELSE backup_tracks.discovered_by END,
+    removed = 0"#
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(track.title),
+        bsqlite.OwnedVal.text(track.artist),
+        .Int(duration_ns),
+        bsqlite.OwnedVal.text(track.thumbnail_url),
+        bsqlite.OwnedVal.text(webpage),
+        bsqlite.OwnedVal.text(stream),
+        bsqlite.OwnedVal.text(source),
+        bsqlite.OwnedVal.text(requester),
+        bsqlite.OwnedVal.text(discovered),
+        .Int(added_at_ns),
+        .Int(next_order),
+    ]
+    let _ = try { p.db.exec_params(sql, params.view_of())? } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+}
+
+pub fn PlaylistDB.import_tracks(mut p: PlaylistDB, tracks: [cdj_config.Track], replace: bool, now_ms: i64) -> (i64, i64) needs { std.sys.Fs } fails { PlaylistDbError } {
+    if (replace) {
+        let _ = try { p.db.exec("DELETE FROM backup_tracks")? } catch {
+            e => fail .QueryFailed(db_err_str(e))
+        }
+    }
+
+    let existing_rows = try {
+        p.db.query("SELECT id, webpage_url, stream_url, removed FROM backup_tracks")?
+    } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    let existing: Map<str, i64> = Map.new()
+    for i in 0..existing_rows.len() {
+        let eid = cell_str(existing_rows, i, 0u64)
+        let ewp = cell_str(existing_rows, i, 1u64).trim()
+        let est = cell_str(existing_rows, i, 2u64).trim()
+        let rem = cell_i64(existing_rows, i, 3u64)
+        if (!eid.is_empty()) { existing.insert(eid, rem) }
+        if (!ewp.is_empty()) { existing.insert(ewp, rem) }
+        if (!est.is_empty()) { existing.insert(est, rem) }
+    }
+
+    let ord_rows = try {
+        p.db.query("SELECT COALESCE(MAX(sort_order), 0) FROM backup_tracks")?
+    } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    let max_order = if (ord_rows.is_empty()) { 0 } else { cell_i64(ord_rows, 0u64, 0u64) }
+
+    let insert_sql = r#"INSERT INTO backup_tracks (
+    id, title, artist, duration_ns, thumbnail_url, webpage_url, stream_url,
+    source, requester, discovered_by, added_at, sort_order, removed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)"#
+
+    let added: i64 = 0
+    let skipped_removed: i64 = 0
+    for t in tracks {
+        let webpage = t.webpage_url.trim()
+        let stream = t.stream_url.trim()
+        let id = t.id.trim()
+        if (id.is_empty()) {
+            id = if (!stream.is_empty()) { stream.clone() } else { webpage.clone() }
+        }
+        if (id.is_empty()) {
+            continue
+        }
+        let rem_opt: Option<i64> = match (existing.lookup(id)) {
+            .Some(v) => .Some(v)
+            .None => if (!webpage.is_empty()) {
+                match (existing.lookup(webpage)) {
+                    .Some(v) => .Some(v)
+                    .None => if (!stream.is_empty()) { existing.lookup(stream) } else { .None }
+                }
+            } else if (!stream.is_empty()) {
+                existing.lookup(stream)
+            } else {
+                .None
+            }
+        }
+        if (rem_opt is .Some(rem_flag)) {
+            if (rem_flag == 1) {
+                skipped_removed += 1
+            }
+            continue
+        }
+        let source = if (!stream.is_empty() && !is_http_url(stream)) { "local" } else { "youtube" }
+        let requester = if (t.requester.trim().is_empty()) { "Backup Playlist" } else { t.requester.trim() }
+        let discovered = clean_discovered_by(t.discovered_by)
+        let added_at_ns = if (t.added_at_ms > 0) { t.added_at_ms * 1000000 } else { now_ms * 1000000 }
+        max_order += 1
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(t.title),
+            bsqlite.OwnedVal.text(t.artist),
+            .Int(t.duration_ms * 1000000),
+            bsqlite.OwnedVal.text(t.thumbnail_url),
+            bsqlite.OwnedVal.text(webpage),
+            bsqlite.OwnedVal.text(stream),
+            bsqlite.OwnedVal.text(source),
+            bsqlite.OwnedVal.text(requester),
+            bsqlite.OwnedVal.text(discovered),
+            .Int(added_at_ns),
+            .Int(max_order),
+        ]
+        let _ = try { p.db.exec_params(insert_sql, params.view_of())? } catch {
+            e => fail .QueryFailed(db_err_str(e))
+        }
+        existing.insert(id, 0)
+        if (!webpage.is_empty()) { existing.insert(webpage, 0) }
+        if (!stream.is_empty()) { existing.insert(stream, 0) }
+        added += 1
+    }
+    (added, skipped_removed)
+}
+
+pub fn PlaylistDB.mark_removed(mut p: PlaylistDB, id_or_url: str) needs { std.sys.Fs } fails { PlaylistDbError } {
+    let target = id_or_url.trim()
+    if (target.is_empty()) {
+        return
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(target),
+        bsqlite.OwnedVal.text(target),
+        bsqlite.OwnedVal.text(target),
+    ]
+    let affected = try {
+        p.db.exec_params("UPDATE backup_tracks SET removed = 1 WHERE id = ? OR webpage_url = ? OR stream_url = ?", params.view_of())?
+    } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    if (affected == 0) {
+        let tomb_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(target)]
+        let _ = try {
+            p.db.exec_params("INSERT OR IGNORE INTO backup_tracks (id, removed) VALUES (?, 1)", tomb_params.view_of())?
+        } catch {
+            e => fail .QueryFailed(db_err_str(e))
+        }
+    }
+}
+
+pub fn PlaylistDB.restore_track(mut p: PlaylistDB, id_or_url: str) -> bool needs { std.sys.Fs } fails { PlaylistDbError } {
+    let target = id_or_url.trim()
+    if (target.is_empty()) {
+        return false
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(target),
+        bsqlite.OwnedVal.text(target),
+        bsqlite.OwnedVal.text(target),
+    ]
+    let affected = try {
+        p.db.exec_params("UPDATE backup_tracks SET removed = 0 WHERE id = ? OR webpage_url = ? OR stream_url = ?", params.view_of())?
+    } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+    affected > 0
+}
+
+pub fn PlaylistDB.clear(mut p: PlaylistDB) needs { std.sys.Fs } fails { PlaylistDbError } {
+    let _ = try { p.db.exec("DELETE FROM backup_tracks")? } catch {
+        e => fail .QueryFailed(db_err_str(e))
+    }
+}
+
+pub fn PlaylistDB.migrate_from_json_at(mut p: PlaylistDB, json_path: str) -> i64 needs { std.sys.Fs } fails { PlaylistDbError } {
+    let existing_count = count_all_rows(mut p.db)?
+    if (existing_count > 0) {
+        return 0
+    }
+    let cached: Vec<cdj_config.Track> = try {
+        load_backup_playlist_cache_from(json_path)?
+    } catch {
+        std.sys.IoError { .. } => return 0
+        std.json.Bad { .. } => return 0
+        std.Malformed { .. } => return 0
+    }
+    if (cached.len() == 0u64) {
+        return 0
+    }
+    let (added, _) = p.import_tracks(cached.view_of(), false, 0)?
+    added
+}
+
+fn file_extension_lower(path: str) -> str {
+    let base = file_basename(path)
+    let dot: u64 = 0u64
+    let found = false
+    for i in 0..base.len() {
+        if (base.byte(i) == '.') {
+            dot = i
+            found = true
+        }
+    }
+    if (!found) { return "" }
+    std.text.ascii_lower_str(base[dot..base.len()].clone())
+}
+
+fn file_basename(path: str) -> str {
+    let last: u64 = 0u64
+    let found = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if (b == '/' || b == '\\') {
+            last = i
+            found = true
+        }
+    }
+    if (found) {
+        path[(last + 1u64)..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+// Validates a local audio file (.webm, .opus, .ogg, .wav) and returns a backup Track.
+pub fn local_file_track(file_path: str, now_ms: i64) -> cdj_config.Track needs { std.sys.Fs } fails { PlaylistDbError } {
+    let cleaned = std.path.normalize(file_path.trim())
+    if (cleaned.is_empty()) {
+        fail .InvalidTrack("empty local file path")
+    }
+    let exists = try { std.sys.Fs.exists(cleaned)? } catch {
+        e => fail .IoFailed("$e")
+    }
+    if (!exists) {
+        fail .IoFailed("local audio file does not exist: $cleaned")
+    }
+    let is_dir = try {
+        let _ = std.sys.Fs.list(cleaned)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if (is_dir) {
+        fail .InvalidTrack("local file path is a directory")
+    }
+    let ext = file_extension_lower(cleaned)
+    if (ext != ".webm" && ext != ".opus" && ext != ".ogg" && ext != ".wav") {
+        fail .InvalidTrack("unsupported audio file format \"$ext\" (expected .webm, .opus, .ogg, or .wav)")
+    }
+    let base = file_basename(cleaned)
+    let title = if (base.len() > ext.len()) {
+        base[0..(base.len() - ext.len())].clone()
+    } else {
+        base
+    }
+    cdj_config.Track {
+        id: "local:$cleaned",
+        title: title,
+        artist: "Local File",
+        stream_url: cleaned.clone(),
+        webpage_url: cleaned,
+        is_backup: true,
+        requester: "Backup Playlist",
+        added_at_ms: now_ms,
+    }
+}

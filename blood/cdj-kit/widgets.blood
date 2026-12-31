@@ -1,0 +1,1209 @@
+namespace cdj_kit
+
+// CrowdDJ Dark Indigo Slate Widget Library built directly on Blood pkg/ui primitives.
+// Matches docs/screenshots/*.png and internal/ui/theme.go cohesion without ui.kit.* overrides.
+
+@derive(Copy, Eq, Show)
+pub enum BtnKind {
+    Primary
+    Secondary
+    Ghost
+    Danger
+    Amber
+    NavTab
+    SubTab
+    IconBtn
+}
+
+/// Grapheme-cluster-safe slicing to at most `max_chars` UAX #29 graphemes (never splits emoji/ZWJ/combining marks).
+pub fn safe_slice_chars(s: str, max_chars: u64) -> str {
+    if (max_chars == 0u64 || s.is_empty()) { return "" }
+    let end = (ui.doc.LengthLimit { unit: .Graphemes, max: max_chars }).fit_prefix(s)
+    s[0..end].clone()
+}
+
+/// Grapheme-cluster-safe truncation appending "..." when `s` exceeds `max_chars` graphemes.
+pub fn safe_truncate(s: str, max_chars: u64) -> str {
+    if (max_chars == 0u64) { return "" }
+    let lim = ui.doc.LengthLimit { unit: .Graphemes, max: max_chars }
+    if (lim.fits(s)) { return s.clone() }
+    let keep = if (max_chars > 3u64) { max_chars - 3u64 } else { max_chars }
+    let end = (ui.doc.LengthLimit { unit: .Graphemes, max: keep }).fit_prefix(s)
+    let out = s[0..end].clone()
+    if (max_chars > 3u64) { out.push("...") }
+    out
+}
+
+/// Returns up to `max_chars` Unicode scalar characters safely without raw byte slicing.
+pub fn safe_initials(name: str, max_chars: u64) -> str {
+    safe_slice_chars(name, max_chars)
+}
+
+/// Crisp 1pt horizontal hairline divider.
+pub fn divider<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(border_subtle()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// Elevated Dark Indigo Slate card panel with subtle border.
+@inline
+pub fn card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    gap: f32,
+    pad: f32,
+    body: (mut ui.View<Msg>) -> (),
+) {
+    let st = st_card(mut v, pad)
+    v.col(key, ui.Box { w, h, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Inset dark panel well (for activity log, list containers, sub-sections).
+@inline
+pub fn well<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: ui.Sizing,
+    gap: f32,
+    body: (mut ui.View<Msg>) -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    v.col(key, ui.Box { w, h: .Hug, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Section header with title, muted subtitle, and optional right-hand action slot.
+@inline
+pub fn section_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    right: (mut ui.View<Msg>) -> (),
+) {
+    let t_st = st_heading(mut v)
+    let s_st = st_muted(mut v)
+    v.row(key, ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.col("txt", ui.Box.col(2.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            v.text("t", title, t_st)
+            if (!subtitle.is_empty()) {
+                v.text("s", subtitle, s_st)
+            }
+        }
+        v.space()
+        right(mut v)
+    }
+}
+
+/// Compact uppercase queue/section label (e.g. "PENDING APPROVAL (1)", "UP NEXT").
+@inline
+pub fn section_label<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    right: (mut ui.View<Msg>) -> (),
+) {
+    let lb_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+        color: .Some(fg_secondary())
+    })
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.text("lb", label, lb_st)
+        v.space()
+        right(mut v)
+    }
+}
+
+/// Solid or bordered badge chip (e.g. "UP NEXT", "PENDING APPROVAL", "LIVE").
+pub fn badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    bg_col: ui.Color,
+    fg_col: ui.Color,
+    border_col: Option<ui.Color>,
+    capsule: bool,
+) {
+    let bw = if (border_col is .Some(_)) { 1.0 } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        border_w: bw
+        border: border_col
+        radius: if (capsule) { 99.0 } else { 5.0 }
+        corners: if (capsule) { .Capsule } else { .Rounded }
+        pad: ui.Insets.xy(if (capsule) { 9.0 } else { 7.0 }, if (capsule) { 3.0 } else { 2.0 })
+    })
+    let txt_st = v.style(ui.Style { font: font_badge(), color: .Some(fg_col) })
+    v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Status pill with leading colored dot (e.g. "● Accepting Requests").
+pub fn status_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    dot_col: ui.Color,
+    label: str,
+    bg_col: ui.Color,
+    fg_col: ui.Color,
+    border_col: Option<ui.Color>,
+) {
+    let bw = if (border_col is .Some(_)) { 1.0 } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        border_w: bw
+        border: border_col
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+    let txt_st = v.style(ui.Style { font: font_label(), color: .Some(fg_col) })
+    v.row(key, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 7.5 }, h: .Fixed { pt: 7.5 }, style: dot_st })
+        v.text("t", label, txt_st)
+    }
+}
+
+/// CrowdDJ button supporting Primary, Secondary, Ghost, Danger, Amber, NavTab, SubTab, IconBtn.
+pub fn btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    kind: BtnKind,
+    icon: Option<IconKind>,
+    active: bool,
+    move msg: Msg,
+) {
+    if (kind is .NavTab) {
+        let fg_col = if (active) { primary_hover() } else { fg() }
+        let ic_col = if (active) { primary_hover() } else { fg_secondary() }
+        let tab_st = v.style(ui.Style {
+            bg: .Some(if (active) { primary().with_alpha(0.10) } else { ui.Color.clear() })
+            hover_bg: .Some(if (active) { primary().with_alpha(0.14) } else { btn_hover().with_alpha(0.45) })
+            pressed_bg: .Some(inset())
+            radius: 4.0
+            pad: ui.Insets.xy(10.0, 6.0)
+        })
+        let txt_st = v.style(ui.Style {
+            font: ui.Font.sized(12.5, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+            color: .Some(fg_col)
+        })
+        let bar_st = v.style(ui.Style {
+            bg: .Some(if (active) { primary() } else { ui.Color.clear() })
+            radius: 1.0
+        })
+        v.col(key, ui.Box.col(0.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            v.on_click(move msg)
+            v.row("inner", ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(tab_st)) { mut v =>
+                if (icon is .Some(ik)) {
+                    draw_icon(mut v, "ic", ik, 13.5, ic_col)
+                }
+                v.text("lb", label, txt_st)
+            }
+            v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: bar_st })
+        }
+        return
+    }
+
+    if (kind is .IconBtn) {
+        let st = v.style(ui.Style {
+            bg: .Some(if (active) { primary() } else { btn_bg() })
+            hover_bg: .Some(if (active) { primary_hover() } else { btn_hover() })
+            pressed_bg: .Some(if (active) { primary_pressed() } else { inset() })
+            border_w: 1.0
+            border: .Some(if (active) { primary_hover() } else { border() })
+            radius: 6.0
+        })
+        let ic_col = if (active) { fg() } else { fg_secondary() }
+        v.row(key, ui.Box.row(0.0).with_w(.Fixed { pt: 30.0 }).with_h(.Fixed { pt: 30.0 }).with_align(.Center).with_justify(.Center).with_style(st)) { mut v =>
+            v.on_click(move msg)
+            if (icon is .Some(ik)) {
+                draw_icon(mut v, "ic", ik, 14.0, ic_col)
+            }
+        }
+        return
+    }
+
+    let (bg_col, hbg, pbg, fg_col, bcol, bw, pad_x, pad_y, rad, font): (ui.Color, ui.Color, ui.Color, ui.Color, Option<ui.Color>, f32, f32, f32, f32, ui.Font) = match (kind) {
+        .Primary => (
+            primary(), primary_hover(), primary_pressed(), fg(),
+            .Some(primary_hover().with_alpha(0.35)), 1.0, 13.0, 6.5, 6.0,
+            ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        )
+        .Secondary => (
+            btn_bg(), btn_hover(), inset(), fg(),
+            .Some(border()), 1.0, 11.0, 6.0, 6.0,
+            ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        )
+        .Ghost => (
+            ui.Color.clear(), btn_hover(), inset(), fg_secondary(),
+            .None, 0.0, 8.0, 5.0, 6.0,
+            ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        )
+        .Danger => (
+            if (active) { red() } else { red_bg() },
+            red(), red_pressed(), fg(),
+            .Some(if (active) { red() } else { red_border() }), 1.0, 12.0, 6.0, 6.0,
+            ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        )
+        .Amber => (
+            if (active) { amber() } else { amber_bg() },
+            if (active) { amber_hover() } else { amber().with_alpha(0.28) },
+            amber_pressed(),
+            if (active) { bg() } else { amber() },
+            .Some(if (active) { amber() } else { amber_border() }), 1.0, 11.0, 5.5, 6.0,
+            ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        )
+        .SubTab => (
+            if (active) { primary() } else { btn_bg() },
+            if (active) { primary_hover() } else { btn_hover() },
+            if (active) { primary_pressed() } else { inset() },
+            fg(),
+            .Some(if (active) { primary() } else { border() }), 1.0, 11.0, 5.5, 6.0,
+            ui.Font.sized(12.0, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        )
+        _ => (btn_bg(), btn_hover(), inset(), fg(), .Some(border()), 1.0, 10.0, 5.5, 6.0, font_body())
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        hover_bg: .Some(hbg)
+        pressed_bg: .Some(pbg)
+        border_w: bw
+        border: bcol
+        radius: rad
+        pad: ui.Insets.xy(pad_x, pad_y)
+    })
+    let txt_st = v.style(ui.Style { font, color: .Some(fg_col) })
+    v.row(key, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.on_click(move msg)
+        if (icon is .Some(ik)) {
+            draw_icon(mut v, "ic", ik, 13.5, fg_col)
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, txt_st)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubTabTone {
+    Normal
+    Amber
+}
+
+/// Sub-tab pill for Player sub-navigation (Queue, History, Unplayable (N)).
+/// When `tone` is `.Amber`, renders the vibrant amber warning pill style from docs/screenshots/player-queue.png.
+pub fn sub_tab<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    tone: SubTabTone,
+    move msg: Msg,
+) {
+    if (tone is .Amber) {
+        btn(mut v, key, label, .Amber, .None, true, move msg)
+    } else {
+        btn(mut v, key, label, .SubTab, .None, active, move msg)
+    }
+}
+
+/// Indigo checkbox with crisp vector checkmark icon (matches "Approve requests first").
+pub fn checkbox<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(fg().with_alpha(0.04))
+        radius: 5.0
+        pad: ui.Insets.xy(3.0, 3.0)
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(if (checked) { primary() } else { input_bg() })
+        border_w: 1.5
+        border: .Some(if (checked) { primary() } else { border_strong() })
+        radius: 4.0
+    })
+    let lb_st = v.style(ui.Style { font: font_body(), color: .Some(fg_secondary()) })
+    v.row(key, ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+        v.on_click(move msg)
+        v.row("bx", ui.Box.row(0.0).with_w(.Fixed { pt: 16.0 }).with_h(.Fixed { pt: 16.0 }).with_align(.Center).with_justify(.Center).with_style(box_st)) { mut v =>
+            if (checked) {
+                draw_icon(mut v, "ck", .Check, 11.0, fg())
+            }
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, lb_st)
+        }
+    }
+}
+
+fn radio_group_items<Msg>(
+    mut v: ui.View<Msg>,
+    options: [str],
+    selected_idx: u64,
+    on_pick: u64 -> Msg,
+) {
+    for i in 0..options.len() {
+        let sel = i == selected_idx
+        let row_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(fg().with_alpha(0.04))
+            radius: 5.0
+            pad: ui.Insets.xy(4.0, 3.0)
+        })
+        let outer_st = v.style(ui.Style {
+            bg: .Some(input_bg())
+            border_w: 1.5
+            border: .Some(if (sel) { primary() } else { border_strong() })
+            corners: .Circle
+        })
+        let inner_st = v.style(ui.Style {
+            bg: .Some(primary())
+            corners: .Circle
+        })
+        let lb_st = v.style(ui.Style {
+            font: font_body()
+            color: .Some(if (sel) { fg() } else { fg_secondary() })
+        })
+        v.row("opt_${i}", ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+            v.on_click(on_pick(i))
+            v.row("ring", ui.Box.row(0.0).with_w(.Fixed { pt: 16.0 }).with_h(.Fixed { pt: 16.0 }).with_align(.Center).with_justify(.Center).with_style(outer_st)) { mut v =>
+                if (sel) {
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: inner_st })
+                }
+            }
+            v.text("lb", options[i], lb_st)
+        }
+    }
+}
+
+/// Horizontal or vertical radio button group matching Settings -> Requests mode selector.
+pub fn radio_group<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    horizontal: bool,
+    on_pick: u64 -> Msg,
+) {
+    if (horizontal) {
+        v.row(key, ui.Box.row(14.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            radio_group_items(mut v, options, selected_idx, on_pick)
+        }
+    } else {
+        v.col(key, ui.Box.col(6.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            radio_group_items(mut v, options, selected_idx, on_pick)
+        }
+    }
+}
+
+/// Indigo pill toggle switch.
+pub fn toggle<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(fg().with_alpha(0.04))
+        radius: 6.0
+        pad: ui.Insets.xy(4.0, 3.0)
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(if (checked) { primary() } else { border_strong() })
+        corners: .Capsule
+        pad: ui.Insets.all(2.5)
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(fg())
+        corners: .Circle
+    })
+    let lb_st = st_secondary(mut v)
+    v.row(key, ui.Box.row(9.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+        v.on_click(move msg)
+        let pad_left: f32 = if (checked) { 16.0 } else { 0.0 }
+        v.row("trk", ui.Box.row(0.0).with_w(.Fixed { pt: 36.0 }).with_h(.Fixed { pt: 20.0 }).with_align(.Center).with_style(track_st)) { mut v =>
+            if (pad_left > 0.0) {
+                v.spacer("sl", .Fixed { pt: pad_left }, .Fixed { pt: 1.0 })
+            }
+            v.rect("th", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: thumb_st })
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, lb_st)
+        }
+    }
+}
+
+/// Styled dark text input with optional clear (X) button and Enter submit.
+pub fn text_input<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    on_change: (move str) -> Msg,
+) {
+    let wrap_st = st_input(mut v)
+    v.row(key, ui.Box.row(4.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+    }
+}
+
+/// Styled text input with Enter-key submit and optional clear (X) button.
+pub fn text_input_submit<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    on_change: (move str) -> Msg,
+    move on_submit: Msg,
+    clear_msg: Option<Msg>,
+) {
+    let wrap_st = st_input(mut v)
+    let show_clear = !value.is_empty() && clear_msg is .Some(_)
+    v.row(key, ui.Box.row(4.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        v.key(.Enter, ui.Mods {}, on_submit.clone())
+        v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+        if (show_clear) {
+            if (clear_msg is .Some(cm)) {
+                btn(mut v, "clr", "", .Ghost, .Some(.Close), false, cm.clone())
+            }
+        }
+    }
+}
+
+/// Masked password/token input with Eye/EyeOff reveal toggle and optional clear button.
+pub fn password_input<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    revealed: bool,
+    w: ui.Sizing,
+    on_change: (move str) -> Msg,
+    move on_toggle_reveal: Msg,
+    clear_msg: Option<Msg>,
+) {
+    let wrap_st = st_input(mut v)
+    let mask_st = v.style(ui.Style {
+        font: font_body()
+        color: .Some(fg_secondary())
+    })
+    v.row(key, ui.Box.row(6.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        if (!value.is_empty() && !revealed) {
+            v.text("msk", "••••••••••••••••", mask_st)
+            v.space()
+            btn(mut v, "eye", "", .Ghost, .Some(.Eye), false, on_toggle_reveal.clone())
+        } else {
+            v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+            btn(mut v, "eye", "", .Ghost, .Some(if (revealed) { .EyeOff } else { .Eye }), false, on_toggle_reveal.clone())
+        }
+        if (!value.is_empty()) {
+            if (clear_msg is .Some(cm)) {
+                btn(mut v, "clr", "", .Ghost, .Some(.Close), false, cm.clone())
+            }
+        }
+    }
+}
+
+/// Fixed-width right-aligned label + flexible control row (matches Settings / Connections / Simulator).
+@inline
+pub fn form_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    label_width: f32,
+    control: (mut ui.View<Msg>) -> (),
+) {
+    let lb_st = v.style(ui.Style { font: font_label(), color: .Some(fg()) })
+    v.row(key, ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("lbl_box", ui.Box.row(0.0).with_w(.Fixed { pt: label_width }).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+            v.text("lb", label, lb_st)
+        }
+        v.row("ctl_box", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            control(mut v)
+        }
+    }
+}
+
+/// Settings row with title + muted subtitle on the left, control on the right.
+@inline
+pub fn form_row_desc<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    description: str,
+    right: (mut ui.View<Msg>) -> (),
+) {
+    let t_st = st_body(mut v)
+    let d_st = st_muted(mut v)
+    v.row(key, ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.col("meta", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("t", title, t_st)
+            if (!description.is_empty()) {
+                v.text("d", description, d_st)
+            }
+        }
+        right(mut v)
+    }
+}
+
+/// Full-window transparent click-outside backdrop helper for root stacks when any dropdown is open.
+/// Mount this in the root `v.stack` (with `w: .Fill, h: .Fill`) BEFORE the main content column:
+/// because both use `overlay: true`, declaring `dropdown_backdrop` first puts it ABOVE all
+/// non-overlay content and BELOW any `overlay: true` `dropdown` menu declared inside the content.
+pub fn dropdown_backdrop<Msg>(mut v: ui.View<Msg>, key: str, open: bool, move on_close: Msg) {
+    if (!open) { return }
+    let back_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+    })
+    v.rect(key, ui.Box { w: .Fill, h: .Fill, style: back_st })
+    v.on_click(move on_close)
+}
+
+/// Scrollable dropdown select with Escape dismissal and no hard 12-item cap (`v.scroll`).
+/// Pair with `dropdown_backdrop(mut v, "dd_backdrop", any_dd_open, close_msg)` in the root `v.stack`
+/// for full-window click-outside dismissal.
+pub fn dropdown<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    open: bool,
+    width_pt: f32,
+    move on_toggle: Msg,
+    on_pick: u64 -> Msg,
+) {
+    let cur_label = if (selected_idx < options.len()) {
+        options[selected_idx]
+    } else if (options.len() > 0) {
+        options[0]
+    } else {
+        "(none)"
+    }
+    let trig_st = v.style(ui.Style {
+        bg: .Some(input_bg())
+        hover_bg: .Some(btn_hover())
+        border_w: 1.0
+        border: .Some(if (open) { primary() } else { border() })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.5)
+    })
+    let txt_st = st_body(mut v)
+    v.col(key, ui.Box.col(3.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug)) { mut v =>
+        if (open) {
+            v.key(.Escape, ui.Mods {}, on_toggle.clone())
+        }
+        v.row("trig", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(trig_st)) { mut v =>
+            v.on_click(on_toggle.clone())
+            v.text("lbl", cur_label, txt_st)
+            v.space()
+            draw_icon(mut v, "chv", if (open) { .ChevronUp } else { .ChevronDown }, 12.0, muted())
+        }
+        if (open && options.len() > 0) {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(card_elevated())
+                border_w: 1.0
+                border: .Some(border_strong())
+                radius: 7.0
+                pad: ui.Insets.all(4.0)
+                shadow_blur: 16.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.44
+                overlay: true
+                blocks_input: true
+            })
+            let est_h = options.len().to_f32() * 28.0 + 4.0
+            let menu_h = std.num.min<f32>(est_h, 280.0)
+            v.col("menu", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug).with_style(menu_st)) { mut v =>
+                v.scroll("sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fixed { pt: menu_h })) { mut v =>
+                    for i in 0..options.len() {
+                        let is_sel = i == selected_idx
+                        let item_st = v.style(ui.Style {
+                            bg: .Some(if (is_sel) { primary_tint() } else { ui.Color.clear() })
+                            hover_bg: .Some(if (is_sel) { primary_tint() } else { btn_hover() })
+                            radius: 5.0
+                            pad: ui.Insets.xy(8.0, 5.0)
+                        })
+                        let it_txt = v.style(ui.Style {
+                            font: ui.Font.sized(12.0, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                            color: .Some(if (is_sel) { primary_hover() } else { fg() })
+                        })
+                        v.row("opt_${i}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                            v.on_click(on_pick(i))
+                            v.text("it", options[i], it_txt)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Warning/info callout banner with optional right-aligned action button
+/// (e.g. "2 song(s) could not be played" + "Review & Remove").
+pub fn banner<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    is_warn: bool,
+    action_label: str,
+    move on_action: Msg,
+) {
+    let accent = if (is_warn) { amber() } else { primary_hover() }
+    let bg_col = if (is_warn) { amber_bg() } else { primary_tint() }
+    let bd_col = if (is_warn) { amber_border() } else { primary().with_alpha(0.55) }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        border_w: 1.0
+        border: .Some(bd_col)
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(if (is_warn) { fg() } else { fg_secondary() })
+    })
+    v.row(key, ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(box_st)) { mut v =>
+        draw_icon(mut v, "ic", if (is_warn) { .Warning } else { .Info }, 15.0, accent)
+        v.text("tx", text, txt_st)
+        v.space()
+        if (!action_label.is_empty()) {
+            btn(mut v, "act", action_label, .Secondary, .None, false, on_action.clone())
+        }
+    }
+}
+
+/// Slim rounded progress bar (responsive `.Fill` width).
+pub fn progress_bar<Msg>(mut v: ui.View<Msg>, key: str, value: f32) {
+    let clamped = ui.clamp01(value)
+    let track_st = v.style(ui.Style {
+        bg: .Some(border())
+        corners: .Capsule
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(primary())
+        corners: .Capsule
+    })
+    if (clamped <= 0.005) {
+        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 4.5 }, style: track_st })
+    } else if (clamped >= 0.995) {
+        v.row(key, ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: 4.5 }).with_style(track_st)) { mut v =>
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    } else {
+        let cols: [ui.GridTrack; 2] = [
+            .Fr { n: clamped }
+            .Fr { n: 1.0 - clamped }
+        ]
+        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 4.5 }, style: track_st }, cols) { mut v =>
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    }
+}
+
+priv fn slider_track_inner<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step: f32,
+    width_pt: f32,
+    on_change: f32 -> Msg,
+) {
+    let span = max_v - min_v
+    let ratio = if (span > 0.0) { ui.clamp01((value - min_v) / span) } else { 0.0 }
+    let thumb_sz: f32 = 13.0
+    let track_h: f32 = 4.0
+    let travel = std.num.max<f32>(width_pt - thumb_sz, 0.0)
+    let thumb_x = travel * ratio
+    let fill_w = if (ratio > 0.0) { thumb_x + thumb_sz * 0.5 } else { 0.0 }
+    let inc_step = if (step > 0.0) { step } else { span * 0.02 }
+    let inc_val = std.num.min<f32>(value + inc_step, max_v)
+    let dec_val = std.num.max<f32>(value - inc_step, min_v)
+
+    v.stack("ctrl", ui.Box { w: .Fixed { pt: width_pt }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if (ev.kind is .Cancel) { return .None }
+            let usable = ev.rect.w - thumb_sz
+            let r = if (usable > 0.0) { (ev.x - ev.rect.x - thumb_sz * 0.5) / usable } else { 0.0 }
+            let clamped_r = ui.clamp01(r)
+            let raw = min_v + clamped_r * span
+            let next = if (step > 0.0) {
+                let k = std.f64.round(((raw - min_v) / step).to_f64()).to_f32()
+                std.num.clamp<f32>(min_v + k * step, min_v, max_v)
+            } else {
+                std.num.clamp<f32>(raw, min_v, max_v)
+            }
+            if (next == value) { .None } else { .Some(on_change(next)) }
+        })
+        v.on_key(.Left, ui.Mods {}, on_change(dec_val))
+        v.on_key(.Right, ui.Mods {}, on_change(inc_val))
+        v.row("tr_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center)) { mut v =>
+            v.decorative()
+            let trk_st = v.style(ui.Style { bg: .Some(border_strong()), corners: .Capsule, clip_children: true })
+            let fl_st = v.style(ui.Style { bg: .Some(primary()), corners: .Capsule })
+            v.row("trk", ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: track_h }).with_style(trk_st)) { mut v =>
+                if (fill_w > 0.0) {
+                    v.rect("fl", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fl_st })
+                }
+            }
+        }
+        let th_pad = v.style(ui.Style {
+            pad: ui.Insets { left: thumb_x, top: 0.0, right: std.num.max<f32>(travel - thumb_x, 0.0), bottom: 0.0 }
+        })
+        v.row("th_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_style(th_pad)) { mut v =>
+            v.decorative()
+            let th_st = v.style(ui.Style {
+                bg: .Some(fg())
+                border_w: 1.5
+                border: .Some(primary())
+                corners: .Circle
+                shadow_blur: 3.0
+                shadow_dy: 1.0
+                shadow_alpha: 0.35
+            })
+            v.rect("th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: th_st })
+        }
+    }
+}
+
+/// Interactive horizontal slider with true click-to-seek and drag (used for volume & fixed bars).
+pub fn slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step: f32,
+    width_pt: f32,
+    on_change: f32 -> Msg,
+) {
+    if (label.is_empty()) {
+        v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            slider_track_inner(mut v, value, min_v, max_v, step, width_pt, on_change)
+        }
+    } else {
+        let lb_st = st_label(mut v)
+        v.row(key, ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("lb", label, lb_st)
+            slider_track_inner(mut v, value, min_v, max_v, step, width_pt, on_change)
+        }
+    }
+}
+
+/// Responsive `.Fill`-width click-to-seek track position bar (for bottom player transport bar).
+pub fn seek_bar<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    ratio: f32,
+    on_seek: f32 -> Msg,
+) {
+    let clamped = ui.clamp01(ratio)
+    let thumb_sz: f32 = 13.0
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if (ev.kind is .Cancel) { return .None }
+            let r = if (ev.rect.w > 0.0) { ui.clamp01((ev.x - ev.rect.x) / ev.rect.w) } else { 0.0 }
+            if (r == clamped) { .None } else { .Some(on_seek(r)) }
+        })
+        let inc = ui.clamp01(clamped + 0.02)
+        let dec = ui.clamp01(clamped - 0.02)
+        v.on_key(.Left, ui.Mods {}, on_seek(dec))
+        v.on_key(.Right, ui.Mods {}, on_seek(inc))
+        v.row("tr_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center)) { mut v =>
+            v.decorative()
+            progress_bar(mut v, "pb", clamped)
+        }
+        v.row("th_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center)) { mut v =>
+            v.decorative()
+            let th_st = v.style(ui.Style {
+                bg: .Some(fg())
+                border_w: 1.5
+                border: .Some(primary())
+                corners: .Circle
+                shadow_blur: 3.0
+                shadow_dy: 1.0
+                shadow_alpha: 0.35
+            })
+            if (clamped <= 0.005) {
+                v.rect("th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: th_st })
+                v.space()
+            } else if (clamped >= 0.995) {
+                v.space()
+                v.rect("th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: th_st })
+            } else {
+                let cols: [ui.GridTrack; 2] = [
+                    .Fr { n: clamped }
+                    .Fr { n: 1.0 - clamped }
+                ]
+                v.grid("g", ui.Box { w: .Fill, h: .Fill }, cols) { mut v =>
+                    v.row("left", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_justify(.End)) { mut v =>
+                        v.rect("th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: th_st })
+                    }
+                    v.rect("right", ui.Box { w: .Fill, h: .Fill })
+                }
+            }
+        }
+    }
+}
+
+/// Generic dark modal dialog with backdrop dismissal and Escape support.
+pub fn modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    width_pt: f32,
+    move on_close: Msg,
+    body: (mut ui.View<Msg>) -> (),
+) {
+    if (!open) { return }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim())
+    })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("back", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("ctr", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = st_card_elevated(mut v, 20.0)
+                v.col("panel", ui.Box.col(12.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug).with_style(panel_st)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let bar_st = v.style(ui.Style { bg: .Some(primary()), radius: 2.0 })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        let t_st = st_section_title(mut v)
+                        v.text("ttl", title, t_st)
+                        v.space()
+                        btn(mut v, "cls", "", .Ghost, .Some(.Close), false, on_close.clone())
+                    }
+                    divider(mut v, "div")
+                    body(mut v)
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Dark confirmation modal overlay with backdrop + Cancel / Confirm buttons.
+pub fn confirm_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    message: str,
+    confirm_label: str,
+    move on_cancel: Msg,
+    move on_confirm: Msg,
+) {
+    if (!open) { return }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim())
+    })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("back", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(on_cancel.clone())
+        v.decorative()
+        v.col("ctr", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(card_elevated())
+                    border_w: 1.0
+                    border: .Some(border_strong())
+                    radius: 12.0
+                    corners: .Squircle
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 10.0
+                    shadow_alpha: 0.50
+                })
+                v.col("panel", ui.Box.col(12.0).with_w(.Fixed { pt: 420.0 }).with_h(.Hug).with_style(panel_st)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_cancel.clone())
+                    v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let bar_st = v.style(ui.Style { bg: .Some(red()), radius: 2.0 })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        let t_st = st_section_title(mut v)
+                        v.text("ttl", title, t_st)
+                        v.space()
+                        btn(mut v, "cls", "", .Ghost, .Some(.Close), false, on_cancel.clone())
+                    }
+                    divider(mut v, "div")
+                    v.text("msg", message, st_body(mut v))
+                    v.row("btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.space()
+                        btn(mut v, "cancel", "Cancel", .Secondary, .None, false, on_cancel.clone())
+                        btn(mut v, "confirm", confirm_label, .Danger, .Some(.Trash), true, on_confirm.clone())
+                    }
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Floating toast banner (bottom-right) with green/red left accent stripe.
+pub fn toast<Msg>(mut v: ui.View<Msg>, key: str, msg: str, is_err: bool, move on_dismiss: Msg) {
+    let accent = if (is_err) { red() } else { green() }
+    let wrap_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 56.0 }
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(surface())
+        border_w: 1.0
+        border: .Some(accent.with_alpha(0.65))
+        radius: 8.0
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.45
+        clip_children: true
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(accent) })
+    let txt_st = st_body(mut v)
+    v.col(key, ui.Box.fill().with_style(wrap_st)) { mut v =>
+        v.spacer("sp", .Fixed { pt: 0.0 }, .Fill)
+        v.row("tr", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            v.stack("tc", ui.Box { w: .Hug, h: .Hug, style: card_st }) { mut v =>
+                v.row("ti", ui.Box.row(10.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_pad_xy(14.0, 8.0)) { mut v =>
+                    draw_icon(mut v, "ic", if (is_err) { .Warning } else { .Check }, 14.0, accent)
+                    v.text("msg", msg, txt_st)
+                    btn(mut v, "dis", "", .Ghost, .Some(.Close), false, move on_dismiss)
+                }
+                v.row("tbr", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                    v.decorative()
+                    v.rect("tb", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: bar_st })
+                }
+            }
+        }
+    }
+}
+
+fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let d = ui.canvas.Pt.new(x + w, y + h)
+    let e = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(a, b, d, color, 0u32)
+    c.tri_solid(a, d, e, color, 0u32)
+}
+
+fn fill_rect_vgrad(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    top_col: ui.Color,
+    bot_col: ui.Color,
+) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let d = ui.canvas.Pt.new(x + w, y + h)
+    let e = ui.canvas.Pt.new(x, y + h)
+    c.tri(a, b, d, top_col, top_col, bot_col, 0u32)
+    c.tri(a, d, e, top_col, bot_col, bot_col, 0u32)
+}
+
+/// Deterministic FNV-1a hash mapping any track ID string to procedural art variant 0, 1, or 2:
+/// - 0 = glowing vinyl disc
+/// - 1 = equalizer bars
+/// - 2 = synthwave sunset horizon
+@overflow(wrap)
+pub fn cover_art_variant(track_id: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..track_id.len() {
+        h = h ^ track_id.byte(i).to_u64()
+        h = h * 1099511628211u64
+    }
+    h % 3u64
+}
+
+/// Procedural thumbnail matching CrowdDJ docshots:
+/// - variant 0: glowing emerald/teal vinyl disc
+/// - variant 1: indigo/cyan equalizer bars
+/// - variant 2: synthwave sunset horizon
+pub fn cover_art<Msg>(mut v: ui.View<Msg>, key: str, track_id: str, size_pt: f32) {
+    let variant = cover_art_variant(track_id)
+    let frame_st = v.style(ui.Style {
+        radius: 6.0
+        clip_children: true
+    })
+    v.row(key, ui.Box.row(0.0).with_w(.Fixed { pt: size_pt }).with_h(.Fixed { pt: size_pt }).with_style(frame_st)) { mut v =>
+        v.canvas("art", ui.Size { w: size_pt, h: size_pt }) { mut c, _t =>
+            let s = size_pt
+            let cx = s * 0.5
+            let cy = s * 0.5
+            if (variant == 0u64) {
+                // Variant 0: Glowing vinyl disc (deep teal/emerald gradient + concentric grooves + bright label)
+                fill_rect_vgrad(
+                    mut c, 0.0, 0.0, s, s,
+                    ui.Color.from_rgb(0x0B4F4Au32, 1.0),
+                    ui.Color.from_rgb(0x0F766Eu32, 1.0),
+                )
+                let disc_r = s * 0.36
+                let disc_st = ui.canvas.StrokeStyle { width: s * 0.20, ink: ui.Color.from_rgb(0x14B8A6u32, 0.28), caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), disc_r * 0.85, 0.0, 6.2831853, disc_st)
+                let outer_ring = ui.canvas.StrokeStyle { width: s * 0.14, ink: ui.Color.from_rgb(0xF0FDF4u32, 0.92), caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.22, 0.0, 6.2831853, outer_ring)
+                let groove = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0x042F2Eu32, 0.55), caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.31, 0.0, 6.2831853, groove)
+                c.arc(ui.canvas.Pt.new(cx, cy), s * 0.38, 0.0, 6.2831853, groove)
+                let hole_st = ui.canvas.StrokeStyle { width: s * 0.16, ink: ui.Color.from_rgb(0x064E3Bu32, 1.0), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + 0.01, cy), hole_st)
+            } else if (variant == 1u64) {
+                // Variant 1: Equalizer bars (deep indigo slate + vibrant cyan/indigo bars)
+                fill_rect_vgrad(
+                    mut c, 0.0, 0.0, s, s,
+                    ui.Color.from_rgb(0x141E38u32, 1.0),
+                    ui.Color.from_rgb(0x1E2952u32, 1.0),
+                )
+                let heights: [f32; 7] = [0.34, 0.62, 0.46, 0.78, 0.56, 0.70, 0.30]
+                let n = 7u64
+                let pad_x = s * 0.14
+                let gap = s * 0.035
+                let bw = (s - pad_x * 2.0 - gap * (n.to_f32() - 1.0)) / n.to_f32()
+                let base_y = s * 0.84
+                for i in 0..n {
+                    let bx = pad_x + i.to_f32() * (bw + gap)
+                    let bh = s * 0.68 * heights[i]
+                    let top_col = if ((i % 2u64) == 0u64) {
+                        ui.Color.from_rgb(0x38BDF8u32, 1.0)
+                    } else {
+                        ui.Color.from_rgb(0x818CF8u32, 1.0)
+                    }
+                    let bot_col = if ((i % 2u64) == 0u64) {
+                        ui.Color.from_rgb(0x0EA5E9u32, 0.85)
+                    } else {
+                        ui.Color.from_rgb(0x646CFFu32, 0.85)
+                    }
+                    fill_rect_vgrad(mut c, bx, base_y - bh, bw, bh, top_col, bot_col)
+                }
+            } else {
+                // Variant 2: Synthwave sunset horizon (indigo/violet sky + glowing sun + dark horizon)
+                fill_rect_vgrad(
+                    mut c, 0.0, 0.0, s, s * 0.68,
+                    ui.Color.from_rgb(0x312E81u32, 1.0),
+                    ui.Color.from_rgb(0xBE185Du32, 1.0),
+                )
+                // Sun glow stripes
+                let sun_r = s * 0.28
+                let sun_cy = s * 0.62
+                let sun_top = ui.Color.from_rgb(0xFDE047u32, 1.0)
+                let sun_mid = ui.Color.from_rgb(0xFB923Cu32, 1.0)
+                let sun_st = ui.canvas.StrokeStyle { width: sun_r * 0.9, ink: sun_mid, caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(cx, sun_cy), ui.canvas.Pt.new(cx + 0.01, sun_cy), sun_st)
+                let sun_core = ui.canvas.StrokeStyle { width: sun_r * 0.62, ink: sun_top, caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(cx, sun_cy - sun_r * 0.14), ui.canvas.Pt.new(cx + 0.01, sun_cy - sun_r * 0.14), sun_core)
+                // Horizon band cutting across lower sun
+                fill_rect_vgrad(
+                    mut c, 0.0, s * 0.66, s, s * 0.34,
+                    ui.Color.from_rgb(0x1E1B4Bu32, 1.0),
+                    ui.Color.from_rgb(0x0F172Au32, 1.0),
+                )
+                // Crisp glowing horizon line
+                let hz_st = ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(0xF472B6u32, 0.95), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(0.0, s * 0.66), ui.canvas.Pt.new(s, s * 0.66), hz_st)
+            }
+        }
+    }
+}
+
+/// Renders a GPU-uploaded album art image when available, falling back to procedural `cover_art`.
+pub fn cover_art_or_image<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    seed: str,
+    size_pt: f32,
+    img_id: ui.ImageId,
+) {
+    if (!img_id.is_none()) {
+        v.image(key, ui.Size { w: size_pt, h: size_pt }, img_id)
+    } else {
+        cover_art(mut v, key, seed, size_pt)
+    }
+}
+
+/// 12-band subtle audio spectrum visualizer strip drawn via ui.canvas.
+pub fn spectrum_bars<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    bands: [f32],
+    width_pt: f32,
+    height_pt: f32,
+) {
+    v.canvas(key, ui.Size { w: width_pt, h: height_pt }) { mut c, _t =>
+        let segs: u64 = 12u64
+        let gap: f32 = 2.0
+        let bw = (width_pt - gap * (segs.to_f32() - 1.0)) / segs.to_f32()
+        for i in 0..segs {
+            let level = if (i < bands.len()) { ui.clamp01(bands[i]) } else { 0.0 }
+            let bar_h = std.num.max<f32>(level * height_pt, 2.0)
+            let x = i.to_f32() * (bw + gap)
+            let y = height_pt - bar_h
+            let top_col = if (level > 0.80) {
+                amber()
+            } else if (level > 0.45) {
+                primary_hover()
+            } else {
+                primary().with_alpha(0.75)
+            }
+            let bot_col = if (level <= 0.02) {
+                border()
+            } else {
+                green().with_alpha(0.80)
+            }
+            fill_rect_vgrad(mut c, x, y, bw, bar_h, top_col, bot_col)
+        }
+    }
+}

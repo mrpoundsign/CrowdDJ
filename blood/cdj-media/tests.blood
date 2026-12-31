@@ -1,0 +1,802 @@
+namespace cdj_media
+
+test "cdj_media version" {
+    assert version() == "0.5.0"
+}
+
+test "evaluate_track enforces ban, blacklist, duration, exemptions, music, auto_filter, and tags" {
+    let cfg = cdj_config.default_config()
+    cfg.banned_users = ["BadUser"]
+    cfg.video_blacklist = ["blk12345678"]
+    cfg.max_free_duration_minutes = 5
+    cfg.max_free_duration_seconds = 0
+    cfg.exempt_user_level = cdj_config.USER_LEVEL_SUBSCRIBER
+    cfg.limit_to_music = true
+    cfg.auto_filter = cdj_config.AUTO_FILTER_LOW
+    cfg.banned_tags = ["troll"]
+
+    let ok_track = cdj_config.Track {
+        id: "dQw4w9WgXcQ",
+        title: "Good Song",
+        duration_ms: 210000,
+        requester: "alice",
+        requester_role: cdj_config.USER_LEVEL_EVERYONE,
+        category: "Music",
+        view_count: 10000,
+        tags: ["pop"],
+    }
+    assert evaluate_track(ok_track, cfg).allowed
+
+    // 1. User ban
+    let banned = cdj_config.clone_track(ok_track)
+    banned.requester = "baduser"
+    assert !evaluate_track(banned, cfg).allowed
+
+    // 2. Video blacklist
+    let blk = cdj_config.clone_track(ok_track)
+    blk.id = "blk12345678"
+    assert !evaluate_track(blk, cfg).allowed
+
+    // 3. Duration limit vs paid & exempt role bypass
+    let too_long = cdj_config.clone_track(ok_track)
+    too_long.duration_ms = 420000
+    assert !evaluate_track(too_long, cfg).allowed
+    too_long.paid = true
+    assert evaluate_track(too_long, cfg).allowed
+    too_long.paid = false
+    too_long.requester_role = cdj_config.USER_LEVEL_SUBSCRIBER
+    assert evaluate_track(too_long, cfg).allowed
+
+    // 4. Limit to music
+    let non_music = cdj_config.clone_track(ok_track)
+    non_music.category = "Gaming"
+    assert !evaluate_track(non_music, cfg).allowed
+    assert is_music_category("Music")
+    assert is_music_category("Electronic Music")
+    assert !is_music_category("Gaming")
+
+    // 5. Auto filter low (5k), medium (25k), high (100k)
+    let low_views = cdj_config.clone_track(ok_track)
+    low_views.view_count = 4999
+    assert !evaluate_track(low_views, cfg).allowed
+    cfg.auto_filter = cdj_config.AUTO_FILTER_MEDIUM
+    low_views.view_count = 24999
+    assert !evaluate_track(low_views, cfg).allowed
+    cfg.auto_filter = cdj_config.AUTO_FILTER_HIGH
+    low_views.view_count = 99999
+    assert !evaluate_track(low_views, cfg).allowed
+    low_views.view_count = 100000
+    assert evaluate_track(low_views, cfg).allowed
+
+    // 6. Banned tags
+    let bad_tag = cdj_config.clone_track(ok_track)
+    bad_tag.tags = ["Official Troll Mix"]
+    assert !evaluate_track(bad_tag, cfg).allowed
+}
+
+test "playlist_db bsqlite CRUD, unique webpage_url, search, tombstone, and JSON migration" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cdj-pldb")?
+        defer tmp.close()?
+        let base = tmp.path()
+        let db_path = std.path.join(base, "crowddj.db")
+        let json_path = std.path.join(base, "backup_playlist.json")
+
+        // Seed legacy JSON for migration test
+        let seed: Vec<cdj_config.Track> = [
+            cdj_config.Track {
+                id: "migTrack001",
+                title: "Migrated Song",
+                artist: "Legacy Artist",
+                duration_ms: 180000,
+                webpage_url: "https://www.youtube.com/watch?v=migTrack001",
+                discovered_by: "@Alice",
+                is_backup: true,
+            },
+        ]
+        save_backup_playlist_cache_to(json_path, seed.view_of())?
+
+        let db = PlaylistDB.open_at(db_path)?
+        defer PlaylistDB.close(move db)
+        let migrated = db.migrate_from_json_at(json_path)?
+        assert migrated == 1
+        assert db.count_active()? == 1
+
+        let active0 = db.list_active()?
+        assert active0.len() == 1u64
+        assert active0[0].title == "Migrated Song"
+        assert active0[0].discovered_by == "Alice"
+
+        // Upsert with same webpage_url updates existing row instead of duplicating
+        let dup = cdj_config.Track {
+            id: "differentId",
+            title: "Migrated Song (Remastered)",
+            artist: "Legacy Artist",
+            duration_ms: 185000,
+            webpage_url: "https://www.youtube.com/watch?v=migTrack001",
+            is_backup: true,
+        }
+        db.upsert_track(dup, 1000)?
+        assert db.count_active()? == 1
+        let active1 = db.list_active()?
+        assert active1[0].id == "migTrack001"
+        assert active1[0].title == "Migrated Song (Remastered)"
+
+        // Mark removed and verify restore + import tombstone skip
+        db.mark_removed("migTrack001")?
+        assert db.count_active()? == 0
+        let (added, skipped) = db.import_tracks(seed.view_of(), false, 2000)?
+        assert added == 0
+        assert skipped == 1
+        assert db.restore_track("migTrack001")?
+        assert db.count_active()? == 1
+
+        // Search active
+        let found = db.search_active("remastered")?
+        assert found.len() == 1u64
+        let miss = db.search_active("nonexistent")?
+        assert miss.len() == 0u64
+
+        // Local file track validation
+        let wav_path = std.path.join(base, "loop.wav")
+        std.sys.write_text(wav_path, "RIFF")?
+        let local = local_file_track(wav_path, 3000)?
+        assert local.title == "loop"
+        assert local.artist == "Local File"
+        assert local.is_backup
+
+        // Clear all
+        db.clear()?
+        assert db.count_active()? == 0
+    }
+}
+
+test "unplayable store atomic save, clean_reason, partition, and fail_count" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cdj-unplay")?
+        defer tmp.close()?
+        let path = std.path.join(tmp.path(), "unplayable_tracks.json")
+
+        let cleaned = clean_reason_string("open audio stream: get video info:  video\n  unavailable  ")
+        assert cleaned == "video — unavailable"
+        assert format_playback_error_reason("") == "Playback failed (unavailable or region-restricted)"
+
+        let tracks: Vec<cdj_config.Track> = [
+            cdj_config.Track { id: "ok1", title: "Playable" },
+            cdj_config.Track { id: "del1", title: "[Deleted video]" },
+            cdj_config.Track { id: "prv1", title: "[Private video]" },
+        ]
+        let (playable, bad) = partition_playlist_tracks(tracks.view_of(), 1000)
+        assert playable.len() == 1u64
+        assert bad.len() == 2u64
+        assert bad[0].reason == "Deleted video in YouTube playlist"
+        assert bad[1].reason == "Private video in YouTube playlist"
+
+        let store = UnplayableStore.open_at(path)
+        let e1 = store.record(tracks[0], "region blocked", 1000)?
+        assert e1.fail_count == 1
+        let e2 = store.record(tracks[0], "open audio stream: still blocked", 2000)?
+        assert e2.fail_count == 2
+        assert e2.reason == "still blocked"
+
+        // Reload from disk verifies atomic persistence
+        let reloaded = UnplayableStore.open_at(path)
+        assert reloaded.count() == 1u64
+        assert reloaded.list()[0].fail_count == 2
+        assert reloaded.format_plain_text_list().contains("still blocked")
+        assert reloaded.remove("ok1")?
+        assert reloaded.count() == 0u64
+    }
+}
+
+test "MediaCache TTL expiration and capacity eviction" {
+    let cache = MediaCache.new(2u64, 1000)
+    let t1 = cdj_config.Track { id: "1", title: "One" }
+    let t2 = cdj_config.Track { id: "2", title: "Two" }
+    let t3 = cdj_config.Track { id: "3", title: "Three" }
+
+    cache.put_track("k1", t1, 100)
+    cache.put_track("k2", t2, 200)
+    assert cache.track_len() == 2u64
+    assert cache.get_track("k1", 500) is .Some(_)
+
+    // Adding k3 evicts oldest (k1)
+    cache.put_track("k3", t3, 300)
+    assert cache.track_len() == 2u64
+    assert cache.get_track("k1", 300) is .None
+    assert cache.get_track("k2", 300) is .Some(_)
+    assert cache.get_track("k3", 300) is .Some(_)
+
+    // TTL expiration
+    assert cache.get_track("k2", 1200) is .None
+    assert cache.get_track("k3", 1200) is .Some(_)
+
+    cache.put_stream_url("v1", "https://example.com/a", "UA", 100, 500)
+    assert cache.get_stream_url("v1", 599) is .Some(_)
+    assert cache.get_stream_url("v1", 600) is .None
+    cache.clear()
+    assert cache.track_len() == 0u64
+    assert cache.stream_url_len() == 0u64
+}
+
+test "sabr_ump varint, parts, protobuf request builder, and select_best_sabr_format" {
+    // Test UMP varint 1/2/3/4/5 byte round-trips
+    let vals: Vec<u32> = [0u32, 42u32, 127u32, 128u32, 16383u32, 16384u32, 200000u32, 300000000u32]
+    for v in vals {
+        let buf: Vec<u8> = []
+        append_ump_varint(mut buf, v)
+        let .Some((dec, consumed)) = read_ump_varint(buf.view_of()) else {
+            assert false
+            return
+        }
+        assert dec == v
+        assert consumed == buf.len()
+    }
+
+    // Build synthetic UMP stream with FORMAT_INIT_METADATA + MEDIA_HEADER + MEDIA + MEDIA_END + END_OF_TRACK
+    let mh_payload: Vec<u8> = []
+    append_proto_varint_field(mut mh_payload, 1u32, 1u64) // header_id = 1
+    append_proto_string_field(mut mh_payload, 2u32, "dQw4w9WgXcQ")
+    append_proto_varint_field(mut mh_payload, 3u32, 774u64) // itag 774
+    append_proto_varint_field(mut mh_payload, 8u32, 1u64) // is_init_segment = true
+    append_proto_varint_field(mut mh_payload, 9u32, 0u64)
+
+    let media_payload: Vec<u8> = []
+    append_ump_varint(mut media_payload, 1u32) // header_id = 1
+    media_payload.push(0x1Au8)
+    media_payload.push(0x45u8)
+    media_payload.push(0xDFu8)
+    media_payload.push(0xA3u8)
+
+    let end_payload: Vec<u8> = []
+    append_ump_varint(mut end_payload, 1u32)
+
+    let ump: Vec<u8> = []
+    append_ump_varint(mut ump, UMP_PART_MEDIA_HEADER)
+    append_ump_varint(mut ump, mh_payload.len().to_u32())
+    for b in mh_payload { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_MEDIA)
+    append_ump_varint(mut ump, media_payload.len().to_u32())
+    for b in media_payload { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_MEDIA_END)
+    append_ump_varint(mut ump, end_payload.len().to_u32())
+    for b in end_payload { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_END_OF_TRACK)
+    append_ump_varint(mut ump, 0u32)
+
+    let formats: Vec<cdj_ytauth.SABRFormat> = [
+        cdj_ytauth.SABRFormat { itag: 140, mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 128000 },
+        cdj_ytauth.SABRFormat { itag: 251, mime_type: "audio/webm; codecs=\"opus\"", bitrate: 160000 },
+        cdj_ytauth.SABRFormat { itag: 141, mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 256000 },
+        cdj_ytauth.SABRFormat { itag: 774, mime_type: "audio/webm; codecs=\"opus\"", bitrate: 256000, is_drc: true },
+        cdj_ytauth.SABRFormat { itag: 774, mime_type: "audio/webm; codecs=\"opus\"", bitrate: 240000, is_drc: false, is_vb: false },
+    ]
+    let .Ok(best) = select_best_sabr_format(formats.view_of()) else {
+        assert false
+        return
+    }
+    // Prefers plain stereo over DRC even if DRC has slightly higher nominal bitrate.
+    assert best.itag == 774
+    assert !best.is_drc
+
+    let sess = cdj_ytauth.SABRSession {
+        video_id: "dQw4w9WgXcQ",
+        server_url: "https://rr1.googlevideo.com/videoplayback?expire=1&sabr=1&sig=ABC",
+        audio_formats: formats,
+    }
+    let .Ok(st) = SabrStreamState.from_session(sess) else {
+        assert false
+        return
+    }
+    let .Ok(outcome) = st.consume_ump_body(ump.view_of()) else {
+        assert false
+        return
+    }
+    assert outcome.got_media
+    assert st.end_of_track_seen
+    let drained = st.drain_ready_segments()
+    assert drained.len() == 1u64
+    assert drained[0] == [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8]
+
+    let u1 = set_query_param_preserving_order(
+        "https://rr1.googlevideo.com/videoplayback?a=1&rn=0&b=2",
+        "rn",
+        "3",
+    )
+    assert u1 == "https://rr1.googlevideo.com/videoplayback?a=1&rn=3&b=2"
+}
+
+test "resolver extract_video_id, header alignment, player/search parsing, and playlist browse" {
+    assert extract_video_id("dQw4w9WgXcQ") == .Some("dQw4w9WgXcQ")
+    assert extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30") == .Some("dQw4w9WgXcQ")
+    assert extract_video_id("https://youtu.be/dQw4w9WgXcQ?si=xyz") == .Some("dQw4w9WgXcQ")
+    assert extract_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ") == .Some("dQw4w9WgXcQ")
+    assert extract_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ") == .Some("dQw4w9WgXcQ")
+    assert extract_video_id("not a video id") is .None
+
+    assert align_client_name_header(DESKTOP_CHROME_UA, "2.20250101.00.00", "3") == "1"
+    assert align_client_name_header("Cobalt/Version", "7.20250923.13.00", "3") == "7"
+    assert align_client_name_header(DESKTOP_CHROME_UA, "1.19700101.00.00", "3") == "56"
+    assert align_client_name_header("com.google.android.youtube/20", "20.10.38", "3") == "3"
+
+    let cookies: Vec<cdj_ytauth.StoredCookie> = [
+        cdj_ytauth.StoredCookie { name: "SAPISID", value: "s1", domain: ".youtube.com" },
+        cdj_ytauth.StoredCookie { name: "SID", value: "d1", domain: ".youtube.com" },
+    ]
+    let web_hdrs = build_innertube_headers(client_web_remix(), "music.youtube.com", cookies.view_of(), 1700000000)
+    let has_cookie = false
+    let has_auth = false
+    let has_cid_67 = false
+    for (k, v) in web_hdrs {
+        if (k == "Cookie") { has_cookie = true }
+        if (k == "Authorization" && v.contains("SAPISIDHASH 1700000000_")) { has_auth = true }
+        if (k == "X-Youtube-Client-Name" && v == "67") { has_cid_67 = true }
+    }
+    assert has_cookie && has_auth && has_cid_67
+
+    let android_hdrs = build_innertube_headers(client_android(), "www.youtube.com", cookies.view_of(), 1700000000)
+    for (k, _) in android_hdrs {
+        assert k != "Cookie"
+        assert k != "Authorization"
+    }
+
+    let player_json = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Never Gonna Give You Up","author":"Rick Astley","lengthSeconds":"213","viewCount":"1500000","keywords":["80s","pop"],"isLiveContent":false},"microformat":{"playerMicroformatRenderer":{"category":"Music"}},"streamingData":{"adaptiveFormats":[{"itag":251,"url":"https://rr1.googlevideo.com/videoplayback?a=1","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000}]}}"#
+    let .Ok((tr, fmts, is_live)) = parse_player_response(player_json, 5000) else {
+        assert false
+        return
+    }
+    assert tr.id == "dQw4w9WgXcQ"
+    assert tr.duration_ms == 213000
+    assert tr.category == "Music"
+    assert !is_live
+    assert fmts.len() == 1u64
+    let .Ok(best_fmt) = select_best_audio_format(fmts.view_of()) else {
+        assert false
+        return
+    }
+    assert best_fmt.itag == 251
+
+    let search_json = r#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"dQw4w9WgXcQ","lengthText":{"simpleText":"3:33"}}},{"videoRenderer":{"videoId":"liveNoLen00"}},{"videoRenderer":{"videoId":"fJ9rUzIMcZQ","lengthText":{"simpleText":"5:59"}}}]}}]}}}}}"#
+    let ids = parse_search_video_ids(search_json, 5u64)
+    assert ids == ["dQw4w9WgXcQ", "fJ9rUzIMcZQ"]
+
+    let .Some((pl_id, prefer_music)) = extract_playlist_id("https://music.youtube.com/playlist?list=RDCLAK5uy_abc123") else {
+        assert false
+        return
+    }
+    assert pl_id == "RDCLAK5uy_abc123"
+    assert prefer_music
+    assert playlist_browse_id("PL12345") == "VLPL12345"
+
+    let browse_json = r#"{"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"playlistVideoListRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Song A"}]},"shortBylineText":{"runs":[{"text":"Artist A"}]},"lengthSeconds":"180"}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"PAGE2TOK"}}}}]}}]}}]}}}}]}}}"#
+    let (pl_tracks, next_tok, alert) = parse_browse_response(browse_json, 9000)
+    assert pl_tracks.len() == 1u64
+    assert pl_tracks[0].title == "Song A"
+    assert pl_tracks[0].artist == "Artist A"
+    assert pl_tracks[0].duration_ms == 180000
+    assert next_tok == "PAGE2TOK"
+    assert alert.is_empty()
+}
+
+test "IOS and ANDROID_VR clients, prefer_aac priority, and default_player_clients" {
+    let ios = client_ios()
+    assert ios.name == "IOS"
+    assert ios.client_id_header == "5"
+    assert ios.is_mobile
+
+    let vr = client_android_vr()
+    assert vr.name == "ANDROID_VR"
+    assert vr.client_id_header == "28"
+    assert vr.is_mobile
+
+    let cookies: Vec<cdj_ytauth.StoredCookie> = [
+        cdj_ytauth.StoredCookie { name: "SAPISID", value: "s1", domain: ".youtube.com" },
+        cdj_ytauth.StoredCookie { name: "SID", value: "d1", domain: ".youtube.com" },
+    ]
+    for c in [ios, vr] {
+        let hdrs = build_innertube_headers(c, "www.youtube.com", cookies.view_of(), 1700000000)
+        for (k, v) in hdrs {
+            assert k != "Cookie"
+            assert k != "Authorization"
+            if (k == "X-Youtube-Client-Name") {
+                assert v == c.client_id_header
+            }
+        }
+    }
+
+    let unauth_clients = default_player_clients(false)
+    assert unauth_clients[0].name == "ANDROID_VR"
+    assert unauth_clients[1].name == "IOS"
+    assert unauth_clients[2].name == "TVHTML5"
+    assert unauth_clients[3].name == "WEB_EMBEDDED_PLAYER"
+    let auth_clients = default_player_clients(true)
+    assert auth_clients[0].name == "ANDROID_VR"
+    assert auth_clients[1].name == "IOS"
+    assert auth_clients[2].name == "TVHTML5"
+    assert auth_clients[3].name == "WEB"
+    assert auth_clients[4].name == "WEB_EMBEDDED_PLAYER"
+
+    let fmts: Vec<AudioFormatCandidate> = [
+        AudioFormatCandidate { itag: 774, url: "https://rr1.googlevideo.com/774", mime_type: "audio/webm; codecs=\"opus\"", bitrate: 256000 },
+        AudioFormatCandidate { itag: 251, url: "https://rr1.googlevideo.com/251", mime_type: "audio/webm; codecs=\"opus\"", bitrate: 160000 },
+        AudioFormatCandidate { itag: 140, url: "https://rr1.googlevideo.com/140", mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 128000 },
+    ]
+    let .Ok(best_aac) = select_best_audio_format_with_pref(fmts.view_of(), true) else {
+        assert false
+        return
+    }
+    assert best_aac.itag == 140
+    let .Ok(best_opus) = select_best_audio_format_with_pref(fmts.view_of(), false) else {
+        assert false
+        return
+    }
+    assert best_opus.itag == 774
+
+    let fmts_prem_aac: Vec<AudioFormatCandidate> = [
+        AudioFormatCandidate { itag: 774, url: "https://rr1.googlevideo.com/774", mime_type: "audio/webm; codecs=\"opus\"", bitrate: 256000 },
+        AudioFormatCandidate { itag: 140, url: "https://rr1.googlevideo.com/140", mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 128000 },
+        AudioFormatCandidate { itag: 141, url: "https://rr1.googlevideo.com/141", mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 256000 },
+    ]
+    let .Ok(best_p_aac) = select_best_audio_format_with_pref(fmts_prem_aac.view_of(), true) else {
+        assert false
+        return
+    }
+    assert best_p_aac.itag == 141
+
+    let sabr_fmts: Vec<cdj_ytauth.SABRFormat> = [
+        cdj_ytauth.SABRFormat { itag: 774, mime_type: "audio/webm; codecs=\"opus\"", bitrate: 256000 },
+        cdj_ytauth.SABRFormat { itag: 140, mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 128000, is_drc: true },
+        cdj_ytauth.SABRFormat { itag: 140, mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 128000, is_drc: false },
+    ]
+    let .Ok(best_sabr_aac) = select_best_sabr_format_with_pref(sabr_fmts.view_of(), true) else {
+        assert false
+        return
+    }
+    assert best_sabr_aac.itag == 140
+    assert !best_sabr_aac.is_drc
+    let .Ok(best_sabr_opus) = select_best_sabr_format_with_pref(sabr_fmts.view_of(), false) else {
+        assert false
+        return
+    }
+    assert best_sabr_opus.itag == 774
+}
+
+test "open_audio_stream_abortable handles stop_flag, HTTP 403, and Range 206 progression" {
+    assert format_range_header(0u64, AUDIO_RANGE_CHUNK_BYTES) == "bytes=0-2097151"
+    assert format_range_header(2097152u64, AUDIO_RANGE_CHUNK_BYTES) == "bytes=2097152-4194303"
+    assert format_range_header(0u64, 0u64) == "bytes=0-2097151"
+
+    provide { cdj_tls.TlsSys, std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Pre-set stop_flag aborts immediately without touching network.
+        let stop = std.sync.Atomic.new(true)
+        let called = false
+        let res = cdj_ytauth.AudioStreamResult {
+            direct_url: "http://127.0.0.1:1/audio.mp4",
+            user_agent: "TestUA",
+        }
+        let ab = open_audio_stream_abortable(res, stop) { _c =>
+            called = true
+            true
+        }
+        assert !called
+        match (ab) {
+            .Err(m) => assert m == "aborted"
+            .Ok(_) => assert false
+        }
+
+        // 2. HTTP 403 HTML error body reports HTTP 403 (never "unsupported audio container header").
+        let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, v6_only: .None, backlog: 8 }
+        let l403 = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?, lopts)?
+        defer std.sys.Net.close_quiet(move l403)
+        let p403 = std.sys.Net.local_port(l403)?
+        let got403 = false
+        let err403 = ""
+        scope {
+            let srv403 = fork {
+                let cli = std.sys.Net.accept(l403)?
+                defer std.sys.Net.close_quiet(move cli)
+                let req_b = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(cli, mut req_b, 4096u64)?
+                let fixed = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 16\r\nConnection: close\r\n\r\n<html>403</html>"
+                std.sys.Net.send(cli, std.bytes.of_str(fixed).view_of())?
+            }
+            let stop2 = std.sync.Atomic.new(false)
+            let r403 = cdj_ytauth.AudioStreamResult {
+                direct_url: "http://127.0.0.1:$p403/videoplayback?mime=audio%2Fmp4",
+                user_agent: "TestUA",
+            }
+            let res403 = open_audio_stream_abortable(r403, stop2) { _c =>
+                got403 = true
+                true
+            }
+            match (res403) {
+                .Err(msg) => { err403 = msg }
+                .Ok(_) => assert false
+            }
+            let _ = srv403.join()
+        }
+        assert !got403
+        assert err403 == "HTTP 403 fetching audio stream"
+
+        // 3. Multi-chunk HTTP 206 Range progression across 2 requests.
+        let l206 = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?, lopts)?
+        defer std.sys.Net.close_quiet(move l206)
+        let p206 = std.sys.Net.local_port(l206)?
+        let saw_r0 = std.sync.Atomic.new(false)
+        let saw_r8 = std.sync.Atomic.new(false)
+        let fetched: Vec<u8> = []
+        scope {
+            let srv206 = fork {
+                // Request 1: expects Range: bytes=0-2097151, returns first 8 bytes (MP4 ftyp magic).
+                let c1 = std.sys.Net.accept(l206)?
+                defer std.sys.Net.close_quiet(move c1)
+                let rb1 = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(c1, mut rb1, 4096u64)?
+                if ((rb1.to_str() ?? "").contains("bytes=0-2097151")) {
+                    saw_r0.store(true, .Release)
+                }
+                let p1 = std.bytes.Bytes.new()
+                p1.push_str("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/12\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+                p1.push_bytes([0u8, 0u8, 0u8, 24u8, 'f', 't', 'y', 'p'])
+                std.sys.Net.send(c1, p1.view_of())?
+
+                // Request 2: expects Range: bytes=8-2097159, returns final 4 bytes.
+                let c2 = std.sys.Net.accept(l206)?
+                defer std.sys.Net.close_quiet(move c2)
+                let rb2 = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(c2, mut rb2, 4096u64)?
+                if ((rb2.to_str() ?? "").contains("bytes=8-2097159")) {
+                    saw_r8.store(true, .Release)
+                }
+                let p2 = std.bytes.Bytes.new()
+                p2.push_str("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+                p2.push_bytes(['i', 's', 'o', 'm'])
+                std.sys.Net.send(c2, p2.view_of())?
+            }
+            let stop3 = std.sync.Atomic.new(false)
+            let r206 = cdj_ytauth.AudioStreamResult {
+                direct_url: "http://127.0.0.1:$p206/videoplayback?mime=audio%2Fmp4",
+                user_agent: "TestUA",
+            }
+            match (fetch_audio_bytes_abortable(r206, 1024u64, stop3)) {
+                .Ok(v) => { fetched = v }
+                .Err(_) => assert false
+            }
+            let _ = srv206.join()
+        }
+        assert saw_r0.load(.Acquire)
+        assert saw_r8.load(.Acquire)
+        assert fetched.len() == 12u64
+        assert fetched[4] == 'f' && fetched[8] == 'i' && fetched[11] == 'm'
+    }
+}
+
+test "SabrStreamState.from_session_with_pref chooses AAC and sends raw non-UTF-8 protobuf bytes" {
+    let formats: Vec<cdj_ytauth.SABRFormat> = [
+        cdj_ytauth.SABRFormat { itag: 774, mime_type: "audio/webm; codecs=\"opus\"", bitrate: 256000 },
+        cdj_ytauth.SABRFormat { itag: 251, mime_type: "audio/webm; codecs=\"opus\"", bitrate: 160000 },
+        cdj_ytauth.SABRFormat { itag: 140, mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 128000 },
+        cdj_ytauth.SABRFormat { itag: 141, mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 256000 },
+    ]
+    let sess_pref = cdj_ytauth.SABRSession {
+        video_id: "VEQQYC_bfk4",
+        server_url: "http://127.0.0.1:1/videoplayback?sabr=1",
+        ustreamer_config: [0xFFu8, 0xFEu8, 0x80u8, 0x00u8],
+        audio_formats: formats,
+    }
+    let .Ok(st_aac) = SabrStreamState.from_session_with_pref(sess_pref, true) else {
+        assert false
+        return
+    }
+    assert st_aac.selected_format.itag == 141
+
+    // Build synthetic UMP response containing seg 0 (init, MP4 ftyp) + seg 1 (media, isom) + END_OF_TRACK.
+    let mh0: Vec<u8> = []
+    append_proto_varint_field(mut mh0, 1u32, 1u64)
+    append_proto_string_field(mut mh0, 2u32, "VEQQYC_bfk4")
+    append_proto_varint_field(mut mh0, 3u32, 141u64)
+    append_proto_varint_field(mut mh0, 8u32, 1u64)
+    append_proto_varint_field(mut mh0, 9u32, 0u64)
+
+    let m0: Vec<u8> = []
+    append_ump_varint(mut m0, 1u32)
+    m0.push(0u8)
+    m0.push(0u8)
+    m0.push(0u8)
+    m0.push(24u8)
+    m0.push('f')
+    m0.push('t')
+    m0.push('y')
+    m0.push('p')
+
+    let e0: Vec<u8> = []
+    append_ump_varint(mut e0, 1u32)
+
+    let mh1: Vec<u8> = []
+    append_proto_varint_field(mut mh1, 1u32, 2u64)
+    append_proto_string_field(mut mh1, 2u32, "VEQQYC_bfk4")
+    append_proto_varint_field(mut mh1, 3u32, 141u64)
+    append_proto_varint_field(mut mh1, 8u32, 0u64)
+    append_proto_varint_field(mut mh1, 9u32, 1u64)
+    append_proto_varint_field(mut mh1, 11u32, 0u64)
+    append_proto_varint_field(mut mh1, 12u32, 1000u64)
+
+    let m1: Vec<u8> = []
+    append_ump_varint(mut m1, 2u32)
+    m1.push('i')
+    m1.push('s')
+    m1.push('o')
+    m1.push('m')
+
+    let e1: Vec<u8> = []
+    append_ump_varint(mut e1, 2u32)
+
+    let ump: Vec<u8> = []
+    append_ump_varint(mut ump, UMP_PART_MEDIA_HEADER)
+    append_ump_varint(mut ump, mh0.len().to_u32())
+    for b in mh0 { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_MEDIA)
+    append_ump_varint(mut ump, m0.len().to_u32())
+    for b in m0 { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_MEDIA_END)
+    append_ump_varint(mut ump, e0.len().to_u32())
+    for b in e0 { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_MEDIA_HEADER)
+    append_ump_varint(mut ump, mh1.len().to_u32())
+    for b in mh1 { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_MEDIA)
+    append_ump_varint(mut ump, m1.len().to_u32())
+    for b in m1 { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_MEDIA_END)
+    append_ump_varint(mut ump, e1.len().to_u32())
+    for b in e1 { ump.push(b) }
+    append_ump_varint(mut ump, UMP_PART_END_OF_TRACK)
+    append_ump_varint(mut ump, 0u32)
+
+    provide { cdj_tls.TlsSys, std.sys.Host, std.tasks.PoolTasks } {
+        let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, v6_only: .None, backlog: 8 }
+        let ls = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?, lopts)?
+        defer std.sys.Net.close_quiet(move ls)
+        let port = std.sys.Net.local_port(ls)?
+        let saw_hi_byte = std.sync.Atomic.new(false)
+        let body_len = std.sync.Atomic.new(0u64)
+        let got_chunk: Vec<u8> = []
+        scope {
+            let srv = fork {
+                let cli = std.sys.Net.accept(ls)?
+                defer std.sys.Net.close_quiet(move cli)
+                let req = std.bytes.Bytes.new()
+                let hdr_end: u64 = 0u64
+                for _ in 0..40 {
+                    let _ = std.sys.Net.recv_upto(cli, mut req, 8192u64)?
+                    let rv = req.view_of()
+                    if (rv.len() >= 4u64 && hdr_end == 0u64) {
+                        for i in 0..(rv.len() - 3u64) {
+                            if (rv[i] == 13u8 && rv[i + 1u64] == 10u8 && rv[i + 2u64] == 13u8 && rv[i + 3u64] == 10u8) {
+                                hdr_end = i + 4u64
+                                break
+                            }
+                        }
+                    }
+                    if (hdr_end > 0u64 && rv.len() > hdr_end) {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let rv = req.view_of()
+                if (hdr_end > 0u64 && rv.len() > hdr_end) {
+                    let bl = rv.len() - hdr_end
+                    body_len.store(bl, .Release)
+                    for i in hdr_end..rv.len() {
+                        if (rv[i] > 0x7Fu8) {
+                            saw_hi_byte.store(true, .Release)
+                            break
+                        }
+                    }
+                }
+                let resp = std.bytes.Bytes.new()
+                resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: ${ump.len()}\r\nConnection: close\r\n\r\n")
+                resp.push_bytes(ump.view_of())
+                std.sys.Net.send(cli, resp.view_of())?
+            }
+            let live_sess = cdj_ytauth.SABRSession {
+                video_id: "VEQQYC_bfk4",
+                server_url: "http://127.0.0.1:$port/videoplayback?sabr=1",
+                ustreamer_config: [0xFFu8, 0xFEu8, 0x80u8, 0x00u8],
+                audio_formats: [
+                    cdj_ytauth.SABRFormat { itag: 774, mime_type: "audio/webm; codecs=\"opus\"", bitrate: 256000 },
+                    cdj_ytauth.SABRFormat { itag: 141, mime_type: "audio/mp4; codecs=\"mp4a.40.2\"", bitrate: 256000 },
+                ],
+            }
+            let stop = std.sync.Atomic.new(false)
+            let fetched_res = fetch_audio_bytes_abortable_with_pref(
+                cdj_ytauth.AudioStreamResult { sabr: .Some(live_sess) },
+                true,
+                4096u64,
+                stop,
+            )
+            let _ = srv.join()
+            match (fetched_res) {
+                .Ok(b) => { got_chunk = b }
+                .Err(_) => assert false
+            }
+        }
+        assert body_len.load(.Acquire) > 0u64
+        assert saw_hi_byte.load(.Acquire)
+        assert got_chunk.len() == 12u64
+        assert got_chunk[4] == 'f' && got_chunk[8] == 'i' && got_chunk[11] == 'm'
+    }
+}
+
+test "updated InnerTube client versions and build_player_request_json device fields" {
+    let ios = client_ios()
+    assert ios.version == "21.02.3"
+    assert ios.user_agent == "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+    let android = client_android()
+    assert android.version == "20.10.38"
+    assert android.user_agent == "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
+    let tv = client_tv_html5()
+    assert tv.version == "7.20250923.13.00"
+
+    let vr_body = build_player_request_json("dQw4w9WgXcQ", client_android_vr())
+    assert vr_body.contains("\"contentCheckOk\":true")
+    assert vr_body.contains("\"racyCheckOk\":true")
+    assert vr_body.contains("\"deviceMake\":\"Oculus\"")
+    assert vr_body.contains("\"deviceModel\":\"Quest 3\"")
+    assert vr_body.contains("\"osName\":\"Android\"")
+    assert vr_body.contains("\"osVersion\":\"12L\"")
+    assert vr_body.contains("\"androidSdkVersion\":32")
+
+    let ios_body = build_player_request_json("dQw4w9WgXcQ", ios)
+    assert ios_body.contains("\"contentCheckOk\":true")
+    assert ios_body.contains("\"racyCheckOk\":true")
+    assert ios_body.contains("\"clientVersion\":\"21.02.3\"")
+    assert ios_body.contains("\"deviceModel\":\"iPhone16,2\"")
+    assert ios_body.contains("\"osName\":\"iPhone\"")
+    assert ios_body.contains("\"osVersion\":\"18.3.2.22D82\"")
+
+    let and_body = build_player_request_json("dQw4w9WgXcQ", android)
+    assert and_body.contains("\"clientVersion\":\"20.10.38\"")
+    assert and_body.contains("\"osName\":\"Android\"")
+    assert and_body.contains("\"osVersion\":\"11\"")
+    assert and_body.contains("\"androidSdkVersion\":30")
+
+    let web_body = build_player_request_json("dQw4w9WgXcQ", client_web())
+    assert web_body.contains("\"contentCheckOk\":true")
+    assert web_body.contains("\"racyCheckOk\":true")
+    assert !web_body.contains("androidSdkVersion")
+    assert !web_body.contains("deviceModel")
+}
+
+test "parse_player_category_only handles UNPLAYABLE category and rejects missing videoId" {
+    let unplayable_music = r#"{"playabilityStatus":{"status":"UNPLAYABLE","reason":"The page needs to be reloaded."},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Song"},"microformat":{"playerMicroformatRenderer":{"category":"Music"}}}"#
+    assert parse_player_category_only(unplayable_music) == .Some("Music")
+
+    let err_missing_vid = r#"{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"},"microformat":{"playerMicroformatRenderer":{"category":"Music"}}}"#
+    assert parse_player_category_only(err_missing_vid) is .None
+
+    let err_empty_vid = r#"{"playabilityStatus":{"status":"ERROR"},"videoDetails":{"videoId":""},"microformat":{"playerMicroformatRenderer":{"category":"Music"}}}"#
+    assert parse_player_category_only(err_empty_vid) is .None
+
+    let no_cat = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ"}}"#
+    assert parse_player_category_only(no_cat) is .None
+
+    assert parse_player_category_only("{bad json") is .None
+}
+
+test "resolve_and_stream_audio_abortable aborts cleanly when stop_flag is set" {
+    provide { cdj_tls.TlsSys, cdj_ytauth.WebViewSys, std.sys.Host } {
+        let stop = std.sync.Atomic.new(true)
+        let called = false
+        let cookies: Vec<cdj_ytauth.StoredCookie> = []
+        let r = resolve_and_stream_audio_abortable("VEQQYC_bfk4", cookies.view_of(), true, "", stop, 0, 0) { _c =>
+            called = true
+            true
+        }
+        assert !called
+        match (r) {
+            .Err(msg) => assert msg == "aborted"
+            .Ok(_) => assert false
+        }
+    }
+}

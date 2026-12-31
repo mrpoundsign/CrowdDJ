@@ -1,0 +1,656 @@
+namespace cdj_plugin
+
+// PR #13 TownCrier Bot Automation custom triggers (16 total) & exported plugin actions (9 total).
+// Mirrors internal/plugin/triggers.go and action descriptors from internal/plugin/plugin.go.
+
+// Exact 16 PR #13 custom trigger IDs:
+pub const TRIGGER_SONG_REQUEST: str = "crowddj_song_request"
+pub const TRIGGER_SONG_REQUESTED: str = "crowddj_song_requested"
+pub const TRIGGER_REQUEST_PENDING: str = "crowddj_request_pending"
+pub const TRIGGER_REQUEST_REJECTED: str = "crowddj_request_rejected"
+pub const TRIGGER_REQUEST_APPROVED: str = "crowddj_request_approved"
+pub const TRIGGER_REQUEST_DENIED: str = "crowddj_request_denied"
+pub const TRIGGER_REQUEST_REMOVED: str = "crowddj_request_removed"
+pub const TRIGGER_TRACK_SKIPPED: str = "crowddj_track_skipped"
+pub const TRIGGER_TRACK_FAILED: str = "crowddj_track_failed"
+pub const TRIGGER_VOTE_SKIP: str = "crowddj_vote_skip"
+pub const TRIGGER_REQUESTS_TOGGLED: str = "crowddj_requests_toggled"
+pub const TRIGGER_STOP_AFTER_CURRENT_TRIGGERED: str = "crowddj_stop_after_current_triggered"
+pub const TRIGGER_STOP_AFTER_CURRENT_CHANGED: str = "crowddj_stop_after_current_changed"
+pub const TRIGGER_TRACK_STARTED: str = "crowddj_track_started"
+pub const TRIGGER_TRACK_ENDED: str = "crowddj_track_ended"
+pub const TRIGGER_PLAYBACK_STOPPED: str = "crowddj_playback_stopped"
+
+// Exact 9 PR #13 Bot Automation action IDs:
+pub const ACTION_REQUEST_SONG: str = "request_song"
+pub const ACTION_CURRENT_SONG: str = "current_song"
+pub const ACTION_NEXT_SONG: str = "next_song"
+pub const ACTION_QUEUE_INFO: str = "queue_info"
+pub const ACTION_WHEN_SONG: str = "when_song"
+pub const ACTION_REMOVE_USER_SONG: str = "remove_user_song"
+pub const ACTION_REMOVE_SONG: str = "remove_song"
+pub const ACTION_CLEAR_QUEUE: str = "clear_queue"
+pub const ACTION_VOTE_SKIP: str = "vote_skip"
+
+pub fn all_trigger_ids() -> Vec<str> {
+    [
+        TRIGGER_SONG_REQUEST
+        TRIGGER_SONG_REQUESTED
+        TRIGGER_REQUEST_PENDING
+        TRIGGER_REQUEST_REJECTED
+        TRIGGER_REQUEST_APPROVED
+        TRIGGER_REQUEST_DENIED
+        TRIGGER_REQUEST_REMOVED
+        TRIGGER_TRACK_SKIPPED
+        TRIGGER_TRACK_FAILED
+        TRIGGER_VOTE_SKIP
+        TRIGGER_REQUESTS_TOGGLED
+        TRIGGER_STOP_AFTER_CURRENT_TRIGGERED
+        TRIGGER_STOP_AFTER_CURRENT_CHANGED
+        TRIGGER_TRACK_STARTED
+        TRIGGER_TRACK_ENDED
+        TRIGGER_PLAYBACK_STOPPED
+    ]
+}
+
+pub fn bot_automation_action_ids() -> Vec<str> {
+    [
+        ACTION_REQUEST_SONG
+        ACTION_CURRENT_SONG
+        ACTION_NEXT_SONG
+        ACTION_QUEUE_INFO
+        ACTION_WHEN_SONG
+        ACTION_REMOVE_USER_SONG
+        ACTION_REMOVE_SONG
+        ACTION_CLEAR_QUEUE
+        ACTION_VOTE_SKIP
+    ]
+}
+
+priv fn arg_desc(key: str, desc: str, sample: str) -> TriggerArgDescriptor {
+    TriggerArgDescriptor { key: key.clone(), description: desc.clone(), sample: sample.clone() }
+}
+
+priv fn common_origin_arg_descs() -> Vec<TriggerArgDescriptor> {
+    [
+        arg_desc("platform", "Originating chat platform (twitch, youtube, kick, tiktok)", "twitch")
+        arg_desc("channel", "Originating channel name or ID", "mrpoundsign")
+        arg_desc("user", "Originating username", "viewer1")
+        arg_desc("displayName", "Originating user display name", "Viewer1")
+        arg_desc("userId", "Originating platform user ID", "123456")
+        arg_desc("messageId", "Originating chat message ID for reply threading", "msg-1")
+    ]
+}
+
+priv fn common_track_arg_descs() -> Vec<TriggerArgDescriptor> {
+    [
+        arg_desc("trackId", "YouTube video ID", "dQw4w9WgXcQ")
+        arg_desc("title", "Resolved track title", "Never Gonna Give You Up")
+        arg_desc("artist", "Resolved track artist or channel", "Rick Astley")
+        arg_desc("duration", "Formatted track duration (MM:SS)", "03:33")
+        arg_desc("durationSec", "Track duration in seconds", "213")
+        arg_desc("url", "Track webpage URL", "https://youtube.com/watch?v=dQw4w9WgXcQ")
+        arg_desc("thumbnailUrl", "Track thumbnail URL", "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        arg_desc("requester", "Requester username or Backup Playlist", "viewer1")
+        arg_desc("isBackup", "Whether the track came from the backup playlist (true/false)", "false")
+        arg_desc("queueLength", "Total songs currently in the request queue", "3")
+    ]
+}
+
+priv fn redemption_arg_descs() -> Vec<TriggerArgDescriptor> {
+    [
+        arg_desc("rewardId", "Channel Point reward ID (if redeemed)", "reward-song")
+        arg_desc("rewardTitle", "Channel Point reward title (if redeemed)", "Song Request")
+        arg_desc("redemptionId", "Channel Point redemption ID for Fulfill/Refund actions", "redemp-1")
+    ]
+}
+
+priv fn push_all(mut dst: Vec<TriggerArgDescriptor>, src: Vec<TriggerArgDescriptor>) {
+    for i in 0..src.len() {
+        dst.push(src[i].clone())
+    }
+}
+
+priv fn concat_arg_descs(
+    include_origin: bool,
+    include_track: bool,
+    include_redemption: bool,
+    extra: Vec<TriggerArgDescriptor>,
+) -> Vec<TriggerArgDescriptor> {
+    let out: Vec<TriggerArgDescriptor> = []
+    if (include_origin) { push_all(mut out, common_origin_arg_descs()) }
+    if (include_track) { push_all(mut out, common_track_arg_descs()) }
+    if (include_redemption) { push_all(mut out, redemption_arg_descs()) }
+    push_all(mut out, extra)
+    out
+}
+
+pub fn manifest_triggers() -> Vec<TriggerDescriptor> {
+    [
+        TriggerDescriptor {
+            id: TRIGGER_SONG_REQUEST
+            name: "Song Request"
+            category: "CrowdDJ"
+            description: "Fires for every song request attempt (queued, pending approval, not_found, or rejected) so one action can reply with what happened."
+            args: concat_arg_descs(true, true, true, [
+                arg_desc("status", "Request outcome status (queued, pending, not_found, rejected)", "queued")
+                arg_desc("outcome", "Detailed outcome (queued, pending_approval, not_found, filtered, queue_full, user_limit, requests_closed, level_too_low, missing_query, error)", "queued")
+                arg_desc("success", "Whether the request was accepted/queued (true/false)", "true")
+                arg_desc("reason", "Rejection or failure reason when success is false", "")
+                arg_desc("queuePosition", "1-based position in the request queue when queued", "1")
+                arg_desc("approvalPosition", "1-based position in the approval queue when pending", "1")
+                arg_desc("source", "Request origin (chat, redemption, ui, action)", "chat")
+                arg_desc("paid", "Whether the request came from a paid redemption or streamer UI (true/false)", "false")
+                arg_desc("query", "Original song search query or URL", "never gonna give you up")
+                arg_desc("reply", "CrowdDJ formatted confirmation or error message", "@viewer1 \"Never Gonna Give You Up\" by Rick Astley [03:33] was added to the queue at position #1.")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_SONG_REQUESTED
+            name: "Song Added to Queue"
+            category: "CrowdDJ"
+            description: "Fires when a song is resolved and added to the active request queue."
+            args: concat_arg_descs(true, true, true, [
+                arg_desc("queuePosition", "1-based position in the request queue", "1")
+                arg_desc("source", "Request origin (chat, redemption, ui, action)", "chat")
+                arg_desc("paid", "Whether the request came from a paid redemption or streamer UI (true/false)", "false")
+                arg_desc("query", "Original song search query or URL", "never gonna give you up")
+                arg_desc("reply", "CrowdDJ formatted confirmation message", "@viewer1 \"Never Gonna Give You Up\" by Rick Astley [03:33] was added to the queue at position #1.")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_REQUEST_PENDING
+            name: "Song Request Pending Approval"
+            category: "CrowdDJ"
+            description: "Fires when a song request enters CrowdDJ's streamer approval queue."
+            args: concat_arg_descs(true, true, true, [
+                arg_desc("approvalPosition", "1-based position in the approval queue", "1")
+                arg_desc("query", "Original song search query or URL", "never gonna give you up")
+                arg_desc("reply", "CrowdDJ formatted pending-approval message", "@viewer1 \"Never Gonna Give You Up\" (03:33) has been submitted for streamer approval.")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_REQUEST_REJECTED
+            name: "Song Request Rejected / Not Found"
+            category: "CrowdDJ"
+            description: "Fires when a song request is not found, hits filters/limits, or arrives while requests are closed."
+            args: concat_arg_descs(true, true, true, [
+                arg_desc("status", "Failure category (not_found or rejected)", "not_found")
+                arg_desc("outcome", "Detailed failure reason code (not_found, filtered, queue_full, user_limit, requests_closed, level_too_low, missing_query, error)", "not_found")
+                arg_desc("reason", "Rejection or failure reason", "no matching track")
+                arg_desc("query", "Original song search query or URL", "rickroll")
+                arg_desc("reply", "CrowdDJ formatted error or rejection message", "@viewer1 Sorry, could not find or resolve that song (no matching track).")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_REQUEST_APPROVED
+            name: "Song Request Approved"
+            category: "CrowdDJ"
+            description: "Fires when the streamer approves a pending song request in CrowdDJ."
+            args: concat_arg_descs(true, true, true, [
+                arg_desc("queuePosition", "1-based position in the request queue", "1")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_REQUEST_DENIED
+            name: "Song Request Denied"
+            category: "CrowdDJ"
+            description: "Fires when the streamer denies a pending song request in CrowdDJ."
+            args: concat_arg_descs(true, true, true, [])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_REQUEST_REMOVED
+            name: "Song Removed from Queue"
+            category: "CrowdDJ"
+            description: "Fires when a queued request is removed via remove_user_song, remove_song, or CrowdDJ UI delete."
+            args: concat_arg_descs(true, true, false, [
+                arg_desc("removedBy", "Username or actor who removed the song", "viewer1")
+                arg_desc("reason", "Removal reason (wrongsong, moderator, streamer)", "wrongsong")
+                arg_desc("reply", "CrowdDJ formatted removal message", "@viewer1 Removed your last requested song: \"Never Gonna Give You Up\".")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_TRACK_SKIPPED
+            name: "Track Skipped"
+            category: "CrowdDJ"
+            description: "Fires when the current playing track is skipped via skip, vote_skip, or CrowdDJ UI."
+            args: concat_arg_descs(true, true, false, [
+                arg_desc("reason", "Skip reason (moderator, vote_skip, streamer, action)", "action")
+                arg_desc("skippedBy", "Username or actor that triggered the skip", "modUser")
+                arg_desc("reply", "CrowdDJ formatted skip message if available", "Song skipped.")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_TRACK_FAILED
+            name: "Track Playback Failed"
+            category: "CrowdDJ"
+            description: "Fires when a track fails audio playback and is marked unplayable."
+            args: concat_arg_descs(true, true, false, [
+                arg_desc("reason", "Formatted playback failure reason", "Audio stream unavailable")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_VOTE_SKIP
+            name: "Vote Skip Cast"
+            category: "CrowdDJ"
+            description: "Fires when a viewer casts a vote_skip vote against the active track."
+            args: concat_arg_descs(true, true, false, [
+                arg_desc("votes", "Current skip vote count", "1")
+                arg_desc("votesNeeded", "Total votes required to skip", "3")
+                arg_desc("passed", "Whether the vote threshold was reached (true/false)", "false")
+                arg_desc("reply", "CrowdDJ formatted vote-skip status message", "@viewer1 voted to skip the current song (1/3 votes required).")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_REQUESTS_TOGGLED
+            name: "Song Requests Opened / Closed"
+            category: "CrowdDJ"
+            description: "Fires when accepting song requests is toggled on or off."
+            args: [
+                arg_desc("acceptingRequests", "Whether CrowdDJ is now accepting requests (true/false)", "true")
+                arg_desc("statusText", "Human-readable status (open or closed)", "open")
+            ]
+        }
+        TriggerDescriptor {
+            id: TRIGGER_STOP_AFTER_CURRENT_TRIGGERED
+            name: "Stopped After Current Song"
+            category: "CrowdDJ"
+            description: "Fires when CrowdDJ finishes (or stops) the current song and halts playback because Stop After Current Song was armed."
+            args: concat_arg_descs(false, true, false, [
+                arg_desc("reason", "Stop reason", "stop_after_current")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_STOP_AFTER_CURRENT_CHANGED
+            name: "Stop After Current Changed"
+            category: "CrowdDJ"
+            description: "Fires whenever Stop After Current Song is armed or disarmed (enabled)."
+            args: concat_arg_descs(false, true, false, [
+                arg_desc("enabled", "Whether Stop After Current Song is now armed (true/false)", "true")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_TRACK_STARTED
+            name: "Track Started"
+            category: "CrowdDJ"
+            description: "Fires when CrowdDJ begins playing a song."
+            args: concat_arg_descs(true, true, false, [
+                arg_desc("discoveredBy", "Backup track discoverer username if known", "viewer1")
+                arg_desc("credit", "Formatted requester or discovery credit", "Requested by @viewer1")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_TRACK_ENDED
+            name: "Track Ended"
+            category: "CrowdDJ"
+            description: "Fires when a song finishes naturally (stoppedAfterCurrent indicates whether playback stopped afterward)."
+            args: concat_arg_descs(true, true, false, [
+                arg_desc("stoppedAfterCurrent", "Whether Stop After Current Song halted playback afterward (true/false)", "false")
+            ])
+        }
+        TriggerDescriptor {
+            id: TRIGGER_PLAYBACK_STOPPED
+            name: "Playback Stopped"
+            category: "CrowdDJ"
+            description: "Fires when CrowdDJ playback stops (manual, stop_after_current, queue_empty, autoplay_off, or error)."
+            args: concat_arg_descs(true, true, false, [
+                arg_desc("reason", "Stop reason (manual, stop_after_current, queue_empty, autoplay_off, error)", "manual")
+            ])
+        }
+    ]
+}
+
+pub fn bot_action_descriptors() -> Vec<ActionDescriptor> {
+    [
+        ActionDescriptor {
+            id: ACTION_REQUEST_SONG
+            name: "Request Song"
+            category: "CrowdDJ"
+            description: "Resolve and enqueue a song request (sets status, outcome, success, reason, reply, queuePosition, and track fields, and emits crowddj_song_request)."
+            params_schema: [
+                SettingField {
+                    key: "query"
+                    label: "Song Query or URL"
+                    field_type: SETTING_TYPE_TEXT
+                    section: "Parameters"
+                    placeholder: "%rawInput%"
+                    help: "Song title, artist, or YouTube URL (leave blank to use %rawInput% or %message%)."
+                }
+                SettingField {
+                    key: "paid"
+                    label: "Paid / Priority Request"
+                    field_type: SETTING_TYPE_BOOL
+                    section: "Parameters"
+                    default_value: .Bool(false)
+                    help: "Treat as a paid/priority request (bypasses approval queue and free per-user limits; defaults to true for Channel Point redemptions)."
+                }
+            ]
+        }
+        ActionDescriptor {
+            id: ACTION_CURRENT_SONG
+            name: "Get Current Song"
+            category: "CrowdDJ"
+            description: "Return the currently playing song (sets hasTrack, reply, title, artist, duration, url, requester, credit)."
+        }
+        ActionDescriptor {
+            id: ACTION_NEXT_SONG
+            name: "Get Next Song"
+            category: "CrowdDJ"
+            description: "Return the next queued song (sets hasTrack, reply, queueLength, title, artist, duration, url, requester, credit)."
+        }
+        ActionDescriptor {
+            id: ACTION_QUEUE_INFO
+            name: "Get Queue Summary"
+            category: "CrowdDJ"
+            description: "Return a summary of the current request queue (sets queueLength and reply)."
+        }
+        ActionDescriptor {
+            id: ACTION_WHEN_SONG
+            name: "Check User Queue Wait Time"
+            category: "CrowdDJ"
+            description: "Check queue position and estimated wait time for a user (sets found, queuePosition, waitMinutes, reply, and track fields)."
+            params_schema: [
+                SettingField {
+                    key: "user"
+                    label: "Username"
+                    field_type: SETTING_TYPE_TEXT
+                    section: "Parameters"
+                    placeholder: "%user%"
+                    help: "Viewer username (leave blank to use triggering %user%)."
+                }
+            ]
+        }
+        ActionDescriptor {
+            id: ACTION_REMOVE_USER_SONG
+            name: "Remove User's Last Request"
+            category: "CrowdDJ"
+            description: "Remove a user's most recent queued song (!wrongsong) and emit crowddj_request_removed."
+            params_schema: [
+                SettingField {
+                    key: "user"
+                    label: "Username"
+                    field_type: SETTING_TYPE_TEXT
+                    section: "Parameters"
+                    placeholder: "%user%"
+                    help: "Viewer username (leave blank to use triggering %user%)."
+                }
+            ]
+        }
+        ActionDescriptor {
+            id: ACTION_REMOVE_SONG
+            name: "Remove Song from Queue"
+            category: "CrowdDJ"
+            description: "Remove a queued song by position (#1), @username, or video ID and emit crowddj_request_removed."
+            params_schema: [
+                SettingField {
+                    key: "target"
+                    label: "Target (#pos, @user, or ID)"
+                    field_type: SETTING_TYPE_TEXT
+                    section: "Parameters"
+                    placeholder: "%rawInput%"
+                    help: "Position (#1), @username, or YouTube video ID (leave blank to use %rawInput%)."
+                }
+            ]
+        }
+        ActionDescriptor {
+            id: ACTION_CLEAR_QUEUE
+            name: "Clear Request Queue"
+            category: "CrowdDJ"
+            description: "Clear all queued song requests (sets clearedCount and reply)."
+        }
+        ActionDescriptor {
+            id: ACTION_VOTE_SKIP
+            name: "Vote to Skip Current Song"
+            category: "CrowdDJ"
+            description: "Cast a skip vote for the current song and emit crowddj_vote_skip (skips automatically if vote threshold passes)."
+            params_schema: [
+                SettingField {
+                    key: "user"
+                    label: "Username"
+                    field_type: SETTING_TYPE_TEXT
+                    section: "Parameters"
+                    placeholder: "%user%"
+                    help: "Voter username (leave blank to use triggering %user%)."
+                }
+            ]
+        }
+    ]
+}
+
+priv fn strip_leading_at(s: str) -> str {
+    let t = s.trim()
+    if (t.starts_with("@") && t.len() > 1u64) {
+        return t[1..t.len()].clone()
+    }
+    if (t == "@") { return "" }
+    t
+}
+
+pub fn attach_stream_origin(mut track: cdj_config.Track, ev: Option<StreamEvent>, query: str) {
+    let q = query.trim()
+    if (!q.is_empty() && track.request_query.is_empty()) {
+        track.request_query = q
+    }
+    let Some(e) = ev else { return }
+    track.origin_platform = e.platform.trim()
+    track.origin_channel = e.channel.trim()
+    track.origin_user_id = e.user_id.trim()
+    let disp = e.display_name.trim()
+    track.origin_display_name = if (disp.is_empty()) { e.user_name.trim() } else { disp }
+    track.origin_message_id = e.id.trim()
+    track.origin_reward_id = e.reward_id.trim()
+    track.origin_reward_title = e.reward_title.trim()
+    if (std.text.ascii_lower_str(e.kind.trim()) == "redemption") {
+        track.origin_redemption_id = e.id.trim()
+    }
+}
+
+pub fn populate_track_args(mut args: ActionArgs, track: cdj_config.Track) {
+    let req_raw = strip_leading_at(track.requester)
+    let requester = if (req_raw.is_empty() || track.is_backup) { "Backup Playlist" } else { req_raw }
+    action_args_set_str(mut args, "trackId", track.id)
+    action_args_set_str(mut args, "title", track.title)
+    action_args_set_str(mut args, "artist", track.artist)
+    action_args_set_str(mut args, "duration", track.duration_string())
+    action_args_set_int(mut args, "durationSec", track.duration_ms / 1000)
+    if (!track.webpage_url.is_empty()) {
+        action_args_set_str(mut args, "url", track.webpage_url)
+    }
+    if (!track.thumbnail_url.is_empty()) {
+        action_args_set_str(mut args, "thumbnailUrl", track.thumbnail_url)
+    }
+    action_args_set_str(mut args, "requester", requester)
+    let disc = strip_leading_at(track.discovered_by)
+    if (!disc.is_empty()) {
+        action_args_set_str(mut args, "discoveredBy", disc)
+    }
+    let credit = format_track_credit(track)
+    if (!credit.is_empty()) {
+        action_args_set_str(mut args, "credit", credit)
+    }
+    action_args_set_bool(mut args, "isBackup", track.is_backup)
+    action_args_set_bool(mut args, "paid", track.paid)
+}
+
+pub fn stream_event_from_action_args(args: ActionArgs) -> (StreamEvent, str, Vec<str>) {
+    let user = action_args_get_str(args, "user", "").trim()
+    if (user.is_empty()) {
+        user = action_args_get_str(args, "userName", "").trim()
+    }
+    let disp = action_args_get_str(args, "displayName", "").trim()
+    if (user.is_empty()) { user = disp.clone() }
+    if (disp.is_empty()) { disp = user.clone() }
+
+    let msg_id = action_args_get_str(args, "messageId", "").trim()
+    if (msg_id.is_empty()) {
+        msg_id = action_args_get_str(args, "msgId", "").trim()
+    }
+    let redemp_id = action_args_get_str(args, "redemptionId", "").trim()
+    let kind = std.text.ascii_lower_str(action_args_get_str(args, "kind", "").trim())
+    if (kind.is_empty() && !redemp_id.is_empty()) {
+        kind = "redemption"
+    }
+    if (msg_id.is_empty() && !redemp_id.is_empty()) {
+        msg_id = redemp_id
+    }
+
+    let roles: Vec<str> = []
+    let raw_roles = action_args_get_str(args, "roles", "").trim()
+    if (!raw_roles.is_empty()) {
+        for part in raw_roles.split(",") {
+            let clean = part.trim()
+            if (!clean.is_empty()) {
+                roles.push(clean)
+            }
+        }
+    }
+    if (roles.is_empty()) {
+        if (action_args_get_bool(args, "isBroadcaster") ?? false) { roles.push("broadcaster") }
+        if (action_args_get_bool(args, "isModerator") ?? false) { roles.push("moderator") }
+        if (action_args_get_bool(args, "isVip") ?? false) { roles.push("vip") }
+        if ((action_args_get_bool(args, "isSubscriber") ?? false) || (action_args_get_bool(args, "isSubscribed") ?? false)) {
+            roles.push("subscriber")
+        }
+    }
+
+    let ev = StreamEvent {
+        id: msg_id
+        platform: action_args_get_str(args, "platform", "").trim()
+        channel: action_args_get_str(args, "channel", "").trim()
+        kind: kind
+        user_id: action_args_get_str(args, "userId", "").trim()
+        user_name: user.clone()
+        display_name: disp
+        roles: roles.clone()
+        reward_id: action_args_get_str(args, "rewardId", "").trim()
+        reward_title: action_args_get_str(args, "rewardTitle", "").trim()
+    }
+    (ev, user, roles)
+}
+
+priv fn set_non_empty(mut args: ActionArgs, key: str, val: str) {
+    if (!val.is_empty()) {
+        action_args_set_str(mut args, key, val)
+    }
+}
+
+pub fn build_trigger_args(
+    ev: Option<StreamEvent>,
+    track: Option<cdj_config.Track>,
+    queue_len: u64,
+    extra: ActionArgs,
+) -> ActionArgs {
+    let args = action_args_new()
+    action_args_set_int(mut args, "queueLength", queue_len.to_i64())
+
+    let user = ""
+    let disp = ""
+    let user_id = ""
+    let plat = ""
+    let ch = ""
+    let msg_id = ""
+    let reward_id = ""
+    let reward_title = ""
+    let redemption_id = ""
+    let query = ""
+
+    if ev is .Some(e) {
+        user = e.user_name.trim()
+        disp = e.display_name.trim()
+        user_id = e.user_id.trim()
+        plat = e.platform.trim()
+        ch = e.channel.trim()
+        msg_id = e.id.trim()
+        reward_id = e.reward_id.trim()
+        reward_title = e.reward_title.trim()
+        if (std.text.ascii_lower_str(e.kind.trim()) == "redemption") {
+            redemption_id = msg_id.clone()
+        }
+    }
+    if track is .Some(t) {
+        if (user.is_empty() && !t.is_backup) {
+            user = strip_leading_at(t.requester)
+        }
+        if (disp.is_empty()) { disp = t.origin_display_name.trim() }
+        if (user_id.is_empty()) { user_id = t.origin_user_id.trim() }
+        if (plat.is_empty()) { plat = t.origin_platform.trim() }
+        if (ch.is_empty()) { ch = t.origin_channel.trim() }
+        if (msg_id.is_empty()) { msg_id = t.origin_message_id.trim() }
+        if (reward_id.is_empty()) { reward_id = t.origin_reward_id.trim() }
+        if (reward_title.is_empty()) { reward_title = t.origin_reward_title.trim() }
+        if (redemption_id.is_empty()) { redemption_id = t.origin_redemption_id.trim() }
+        query = t.request_query.trim()
+        populate_track_args(mut args, t)
+    }
+    if (disp.is_empty()) { disp = user.clone() }
+    if (user.is_empty()) { user = disp.clone() }
+
+    set_non_empty(mut args, "user", user)
+    set_non_empty(mut args, "userName", std.text.ascii_lower_str(user))
+    set_non_empty(mut args, "displayName", disp)
+    set_non_empty(mut args, "userId", user_id)
+    set_non_empty(mut args, "platform", plat)
+    set_non_empty(mut args, "channel", ch)
+    set_non_empty(mut args, "messageId", msg_id)
+    set_non_empty(mut args, "msgId", msg_id)
+    set_non_empty(mut args, "rewardId", reward_id)
+    set_non_empty(mut args, "rewardTitle", reward_title)
+    set_non_empty(mut args, "redemptionId", redemption_id)
+    set_non_empty(mut args, "query", query)
+
+    action_args_merge(args, extra)
+}
+
+pub struct SongRequestOutcome {
+    pub status: str = "queued"
+    pub outcome: str = "queued"
+    pub rejected: bool = false
+    pub needs_approval: bool = false
+    pub position: u64 = 0u64
+    pub reason: str = ""
+    pub query: str = ""
+    pub reply: str = ""
+    pub track: Option<cdj_config.Track> = .None
+}
+
+pub fn build_song_request_extra(source: str, paid: bool, res: SongRequestOutcome, queue_len: u64) -> ActionArgs {
+    let extra = action_args_new()
+    action_args_set_str(mut extra, "source", source)
+    action_args_set_bool(mut extra, "paid", paid)
+    action_args_set_str(mut extra, "status", res.status)
+    action_args_set_str(mut extra, "outcome", res.outcome)
+    action_args_set_bool(mut extra, "success", !res.rejected)
+    action_args_set_int(mut extra, "queueLength", queue_len.to_i64())
+    if (!res.query.is_empty()) { action_args_set_str(mut extra, "query", res.query) }
+    if (!res.reply.is_empty()) { action_args_set_str(mut extra, "reply", res.reply) }
+    if (res.rejected) {
+        action_args_set_str(mut extra, "reason", res.reason)
+    } else if (res.needs_approval) {
+        action_args_set_int(mut extra, "approvalPosition", res.position.to_i64())
+    } else if (res.track is .Some(_)) {
+        action_args_set_int(mut extra, "queuePosition", res.position.to_i64())
+    }
+    extra
+}
+
+pub fn build_song_request_triggers(
+    ev: Option<StreamEvent>,
+    source: str,
+    paid: bool,
+    res: SongRequestOutcome,
+    queue_len: u64,
+) -> Vec<EmitTriggerRequest> {
+    let extra = build_song_request_extra(source, paid, res, queue_len)
+    let args = build_trigger_args(ev, res.track, queue_len, extra)
+    let out: Vec<EmitTriggerRequest> = [
+        EmitTriggerRequest { trigger_id: TRIGGER_SONG_REQUEST, args: action_args_clone(args) }
+    ]
+    if (res.rejected) {
+        out.push(EmitTriggerRequest { trigger_id: TRIGGER_REQUEST_REJECTED, args: args })
+    } else if (res.needs_approval) {
+        out.push(EmitTriggerRequest { trigger_id: TRIGGER_REQUEST_PENDING, args: args })
+    } else if (res.track is .Some(_)) {
+        out.push(EmitTriggerRequest { trigger_id: TRIGGER_SONG_REQUESTED, args: args })
+    }
+    out
+}

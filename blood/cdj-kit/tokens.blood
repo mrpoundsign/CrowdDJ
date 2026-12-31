@@ -1,0 +1,174 @@
+namespace cdj_kit
+
+// CrowdDJ Dark Indigo Slate Design Tokens — matching internal/ui/theme.go
+// and docs/screenshots/*.png hex-for-hex.
+
+pub fn bg() -> ui.Color { ui.Color.from_rgb(0x12141Au32, 1.0) }
+pub fn surface() -> ui.Color { ui.Color.from_rgb(0x181B24u32, 1.0) }
+pub fn card_bg() -> ui.Color { ui.Color.from_rgb(0x1A1D26u32, 1.0) }
+pub fn card_elevated() -> ui.Color { ui.Color.from_rgb(0x1F2330u32, 1.0) }
+pub fn input_bg() -> ui.Color { ui.Color.from_rgb(0x1A1D26u32, 1.0) }
+pub fn btn_bg() -> ui.Color { ui.Color.from_rgb(0x222634u32, 1.0) }
+pub fn btn_hover() -> ui.Color { ui.Color.from_rgb(0x2D3347u32, 1.0) }
+pub fn btn_disabled() -> ui.Color { ui.Color.from_rgb(0x181A22u32, 1.0) }
+pub fn inset() -> ui.Color { ui.Color.from_rgb(0x14171Fu32, 1.0) }
+
+pub fn primary() -> ui.Color { ui.Color.from_rgb(0x646CFFu32, 1.0) }
+pub fn primary_hover() -> ui.Color { ui.Color.from_rgb(0x747BFFu32, 1.0) }
+pub fn primary_pressed() -> ui.Color { ui.Color.from_rgb(0x4F56D9u32, 1.0) }
+pub fn primary_tint() -> ui.Color { ui.Color.from_rgb(0x202448u32, 1.0) }
+
+pub fn fg() -> ui.Color { ui.Color.from_rgb(0xF0F2F5u32, 1.0) }
+pub fn fg_secondary() -> ui.Color { ui.Color.from_rgb(0xC4C9D6u32, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.from_rgb(0x70788Cu32, 1.0) }
+pub fn disabled_fg() -> ui.Color { ui.Color.from_rgb(0x606675u32, 1.0) }
+
+pub fn border() -> ui.Color { ui.Color.from_rgb(0x2A2F3Fu32, 1.0) }
+pub fn border_subtle() -> ui.Color { ui.Color.from_rgb(0x222633u32, 1.0) }
+pub fn border_strong() -> ui.Color { ui.Color.from_rgb(0x383F54u32, 1.0) }
+
+pub fn green() -> ui.Color { ui.Color.from_rgb(0x10B981u32, 1.0) }
+pub fn green_bg() -> ui.Color { ui.Color.from_rgb(0x0E2A22u32, 1.0) }
+pub fn green_border() -> ui.Color { ui.Color.from_rgb(0x16A34Au32, 1.0) }
+
+pub fn amber() -> ui.Color { ui.Color.from_rgb(0xF59E0Bu32, 1.0) }
+pub fn amber_hover() -> ui.Color { ui.Color.from_rgb(0xFBBF24u32, 1.0) }
+pub fn amber_pressed() -> ui.Color { ui.Color.from_rgb(0xD97706u32, 1.0) }
+pub fn amber_bg() -> ui.Color { ui.Color.from_rgb(0x2E220Du32, 1.0) }
+pub fn amber_border() -> ui.Color { ui.Color.from_rgb(0xB45309u32, 1.0) }
+
+pub fn red() -> ui.Color { ui.Color.from_rgb(0xEF4444u32, 1.0) }
+pub fn red_hover() -> ui.Color { ui.Color.from_rgb(0xF87171u32, 1.0) }
+pub fn red_pressed() -> ui.Color { ui.Color.from_rgb(0xB91C1Cu32, 1.0) }
+pub fn red_bg() -> ui.Color { ui.Color.from_rgb(0x2D1518u32, 1.0) }
+pub fn red_border() -> ui.Color { ui.Color.from_rgb(0x991B1Bu32, 1.0) }
+
+pub fn scrollbar() -> ui.Color { ui.Color.srgb(0x3Du8, 0x44u8, 0x5Au8, 0.53) }
+pub fn scrim() -> ui.Color { ui.Color.srgb(8u8, 10u8, 15u8, 0.72) }
+pub fn shadow_color() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 0.40) }
+
+// Typography scale
+pub fn font_heading() -> ui.Font { ui.Font.sized(17.0, ui.FACE_SEMIBOLD) }
+pub fn font_section_title() -> ui.Font { ui.Font.sized(14.5, ui.FACE_SEMIBOLD) }
+pub fn font_title() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+pub fn font_body() -> ui.Font { ui.Font.sized(12.5, ui.FACE_REGULAR) }
+pub fn font_label() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+pub fn font_muted() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
+pub fn font_caption() -> ui.Font { ui.Font.sized(11.0, ui.FACE_REGULAR) }
+pub fn font_badge() -> ui.Font { ui.Font.sized(10.5, ui.FACE_BOLD) }
+pub fn font_mono() -> ui.Font {
+    ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, tabular_digits: true }
+}
+
+// Reusable text style builders
+pub fn st_heading<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_heading(), color: .Some(fg()) })
+}
+
+pub fn st_section_title<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_section_title(), color: .Some(fg()) })
+}
+
+pub fn st_title<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_title(), color: .Some(fg()) })
+}
+
+pub fn st_body<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_body(), color: .Some(fg()) })
+}
+
+pub fn st_secondary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_body(), color: .Some(fg_secondary()) })
+}
+
+pub fn st_label<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(fg_secondary()) })
+}
+
+pub fn st_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_muted(), color: .Some(muted()) })
+}
+
+pub fn st_caption<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_caption(), color: .Some(muted()) })
+}
+
+pub fn st_badge<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_badge(), color: .Some(fg()) })
+}
+
+pub fn st_primary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(primary_hover()) })
+}
+
+pub fn st_green<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(green()) })
+}
+
+pub fn st_amber<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(amber()) })
+}
+
+pub fn st_red<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(red()) })
+}
+
+pub fn st_mono<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_mono(), color: .Some(fg_secondary()) })
+}
+
+pub fn st_mono_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_mono(), color: .Some(muted()) })
+}
+
+// Reusable container style builders
+pub fn st_card<Msg>(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(card_bg())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(pad)
+        shadow_blur: 12.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.22
+        clip_children: false
+    })
+}
+
+pub fn st_card_elevated<Msg>(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(card_elevated())
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(pad)
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.28
+        clip_children: false
+    })
+}
+
+pub fn st_surface<Msg>(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(surface())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: 8.0
+        pad: ui.Insets.all(pad)
+    })
+}
+
+pub fn st_input<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(input_bg())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.5)
+        color: .Some(fg())
+    })
+}

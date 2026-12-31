@@ -1,0 +1,1049 @@
+namespace cdj_platform
+
+// CrowdDJ CommandProcessor — full PR #13 parity with internal/platform/command.go.
+// Decoupled from cdj-media via a resolve closure so unit tests run 100% offline.
+
+// Canonical command action names.
+pub const ACTION_NONE: str = "none"
+pub const ACTION_PLAY: str = "play"
+pub const ACTION_PAUSE: str = "pause"
+pub const ACTION_RESUME: str = "resume"
+pub const ACTION_STOP: str = "stop"
+pub const ACTION_SKIP: str = "skip"
+pub const ACTION_CLEAR: str = "clear"
+pub const ACTION_ADD: str = "add"
+pub const ACTION_VOLUME: str = "volume"
+pub const ACTION_STOP_AFTER_CURRENT: str = "stop_after_current"
+pub const ACTION_OPEN_REQUESTS: str = "open_requests"
+pub const ACTION_CLOSE_REQUESTS: str = "close_requests"
+pub const ACTION_APPROVE: str = "approve"
+pub const ACTION_REJECT: str = "reject"
+pub const ACTION_BAN: str = "ban"
+pub const ACTION_BUMP: str = "bump"
+pub const ACTION_SHUFFLE: str = "shuffle"
+
+// Canonical PR #13 outcome strings for plugin triggers.
+pub const OUTCOME_QUEUED: str = "queued"
+pub const OUTCOME_PENDING_APPROVAL: str = "pending_approval"
+pub const OUTCOME_NOT_FOUND: str = "not_found"
+pub const OUTCOME_FILTERED: str = "filtered"
+pub const OUTCOME_QUEUE_FULL: str = "queue_full"
+pub const OUTCOME_USER_LIMIT: str = "user_limit"
+pub const OUTCOME_REQUESTS_CLOSED: str = "requests_closed"
+pub const OUTCOME_LEVEL_TOO_LOW: str = "level_too_low"
+pub const OUTCOME_MISSING_QUERY: str = "missing_query"
+pub const OUTCOME_ERROR: str = "error"
+
+// Canonical PR #13 unified status strings for crowddj_song_request.
+pub const STATUS_QUEUED: str = "queued"
+pub const STATUS_PENDING: str = "pending"
+pub const STATUS_NOT_FOUND: str = "not_found"
+pub const STATUS_REJECTED: str = "rejected"
+
+@derive(std.Eq, std.Show)
+pub struct OriginMeta {
+    pub platform: str = ""
+    pub channel: str = ""
+    pub user_id: str = ""
+    pub display_name: str = ""
+    pub message_id: str = ""
+    pub reward_id: str = ""
+    pub reward_title: str = ""
+    pub redemption_id: str = ""
+}
+
+pub fn empty_origin() -> OriginMeta {
+    OriginMeta {}
+}
+
+@derive(std.Eq, std.Show)
+pub struct FilterResult {
+    pub allowed: bool
+    pub reason: str
+}
+
+// Evaluates a track against CrowdDJ's content filters (parity with internal/media/filter.go).
+pub fn evaluate_track(track: cdj_config.Track, cfg: cdj_config.Config) -> FilterResult {
+    // 1. User ban
+    if (cdj_config.is_user_banned(cfg, track.requester)) {
+        return FilterResult {
+            allowed: false
+            reason: "user @${track.requester} is banned from requesting songs"
+        }
+    }
+
+    // 2. Video blacklist
+    if (cdj_config.is_video_blacklisted(cfg, track.id, track.webpage_url)) {
+        return FilterResult { allowed: false, reason: "this video is blacklisted" }
+    }
+
+    // 3. Max free duration (exempt if paid or requester role meets exempt_user_level)
+    let role_list: Vec<str> = if (track.requester_role.is_empty()) {
+        []
+    } else {
+        [track.requester_role.clone()]
+    }
+    let is_exempt = track.paid || (!track.requester_role.is_empty() && cdj_config.meets_user_level(role_list.view_of(), cfg.exempt_user_level))
+    if (!is_exempt) {
+        let max_dur = cdj_config.max_free_duration_ms(cfg)
+        if (max_dur > 0 && track.duration_ms > max_dur) {
+            return FilterResult {
+                allowed: false
+                reason: "song duration (${track.duration_string()}) exceeds maximum allowed duration (${cdj_config.format_time_ms(max_dur)})"
+            }
+        }
+    }
+
+    // 4. Limit to Music category
+    if (cfg.limit_to_music) {
+        let cat_trimmed = std.text.ascii_lower_str(track.category.trim())
+        if (!cat_trimmed.is_empty() && !(cat_trimmed == "music" || cat_trimmed.contains("music"))) {
+            return FilterResult {
+                allowed: false
+                reason: "video category \"${track.category}\" is not in YouTube's Music category"
+            }
+        }
+    }
+
+    // 5. Auto filter view count thresholds
+    let af = std.text.ascii_lower_str(cfg.auto_filter.trim())
+    if (af == cdj_config.AUTO_FILTER_LOW && track.view_count > 0 && track.view_count < 5000) {
+        return FilterResult {
+            allowed: false
+            reason: "video views (${track.view_count}) below minimum threshold (5,000)"
+        }
+    } else if (af == cdj_config.AUTO_FILTER_MEDIUM && track.view_count > 0 && track.view_count < 25000) {
+        return FilterResult {
+            allowed: false
+            reason: "video views (${track.view_count}) below medium threshold (25,000)"
+        }
+    } else if (af == cdj_config.AUTO_FILTER_HIGH && track.view_count > 0 && track.view_count < 100000) {
+        return FilterResult {
+            allowed: false
+            reason: "video views (${track.view_count}) below high threshold (100,000)"
+        }
+    }
+
+    // 6. Banned tags
+    let (has_banned, tag) = cdj_config.has_banned_tag(cfg, track.tags.view_of())
+    if (has_banned) {
+        return FilterResult {
+            allowed: false
+            reason: "video contains banned tag \"${tag}\""
+        }
+    }
+
+    FilterResult { allowed: true, reason: "passed" }
+}
+
+@derive(std.Eq)
+pub struct CommandResult {
+    pub handled: bool = false
+    pub command: str = ""
+    pub action: str = "none"
+    pub outcome: str = ""
+    pub status: str = ""
+    pub success: bool = false
+    pub reason: str = ""
+    pub reply: str = ""
+    pub queue_position: u64 = 0u64
+    pub approval_position: u64 = 0u64
+    pub track: Option<cdj_config.Track> = .None
+    pub volume_target: Option<f32> = .None
+    pub stop_after_current: Option<bool> = .None
+    pub needs_approval: bool = false
+    pub rejected: bool = false
+    pub query: str = ""
+    pub target_user: str = ""
+    pub votes: u64 = 0u64
+    pub votes_needed: i64 = 0
+    pub vote_passed: bool = false
+    pub removed: bool = false
+    pub cleared_count: u64 = 0u64
+    pub wait_minutes: i64 = 0
+}
+
+priv fn unhandled() -> CommandResult {
+    CommandResult {}
+}
+
+priv fn strip_leading_at(s: str) -> str {
+    let t = s.trim()
+    if (t.starts_with("@")) {
+        return t[1..t.len()].clone()
+    }
+    t.clone()
+}
+
+priv fn strip_leading_hash(s: str) -> str {
+    let t = s.trim()
+    if (t.starts_with("#")) {
+        return t[1..t.len()].clone()
+    }
+    t.clone()
+}
+
+priv fn format_track_credit(t: cdj_config.Track) -> str {
+    if (t.is_backup) {
+        if (!t.discovered_by.is_empty()) {
+            return "Discovered by: @${strip_leading_at(t.discovered_by)}"
+        }
+        return "Backup Playlist"
+    }
+    let req = if (t.requester.is_empty()) { "Backup Playlist" } else { t.requester.clone() }
+    "Requested by: @${strip_leading_at(req)}"
+}
+
+priv fn stamp_origin(mut track: cdj_config.Track, origin: OriginMeta, query: str) {
+    track.request_query = query.clone()
+    if (!origin.platform.is_empty()) { track.origin_platform = origin.platform.clone() }
+    if (!origin.channel.is_empty()) { track.origin_channel = origin.channel.clone() }
+    if (!origin.user_id.is_empty()) { track.origin_user_id = origin.user_id.clone() }
+    if (!origin.display_name.is_empty()) { track.origin_display_name = origin.display_name.clone() }
+    if (!origin.message_id.is_empty()) { track.origin_message_id = origin.message_id.clone() }
+    if (!origin.reward_id.is_empty()) { track.origin_reward_id = origin.reward_id.clone() }
+    if (!origin.reward_title.is_empty()) { track.origin_reward_title = origin.reward_title.clone() }
+    if (!origin.redemption_id.is_empty()) { track.origin_redemption_id = origin.redemption_id.clone() }
+}
+
+priv fn queue_error_outcome(err: cdj_queue.QueueError) -> (str, str) {
+    match (err) {
+        .RequestsDisabled => (OUTCOME_REQUESTS_CLOSED, "requests are currently closed")
+        .UserLevelTooLow => (OUTCOME_LEVEL_TOO_LOW, "user level too low")
+        .QueueFull => (OUTCOME_QUEUE_FULL, "request queue is full")
+        .UserLimitReached => (OUTCOME_USER_LIMIT, "user active request limit reached")
+        .TrackNotFound => (OUTCOME_NOT_FOUND, "track not found")
+    }
+}
+
+priv fn split_cmd_and_args(text: str) -> (str, str) {
+    let sp = text.find(" ") catch { NotFound => return (std.text.ascii_lower_str(text), "") }
+    let cmd = std.text.ascii_lower_str(text[0..sp].clone())
+    let args = if (sp + 1u64 < text.len()) { text[(sp + 1u64)..text.len()].trim() } else { "" }
+    (cmd, args)
+}
+
+priv fn find_approval_track_id(qm: cdj_queue.QueueManager, target: str) -> Option<str> {
+    let snap = qm.snapshot()
+    if (snap.approval_queue.is_empty()) {
+        return .None
+    }
+    let clean = target.trim()
+    if (clean.is_empty()) {
+        return .Some(snap.approval_queue[0u64].id.clone())
+    }
+    let num_s = strip_leading_hash(clean)
+    let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch {
+        std.Malformed => .None
+        std.Overflow => .None
+    }
+    if (idx_opt is .Some(idx)) {
+        if (idx >= 1u64 && idx <= snap.approval_queue.len()) {
+            return .Some(snap.approval_queue[idx - 1u64].id.clone())
+        }
+    }
+    let clean_low = std.text.ascii_lower_str(clean)
+    for t in snap.approval_queue {
+        if (std.text.ascii_lower_str(t.id) == clean_low) {
+            return .Some(t.id.clone())
+        }
+    }
+    let user_low = cdj_config.normalize_username(clean)
+    for t in snap.approval_queue {
+        if (cdj_config.normalize_username(t.requester) == user_low) {
+            return .Some(t.id.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_request_track_id(qm: cdj_queue.QueueManager, target: str) -> Option<str> {
+    let snap = qm.snapshot()
+    if (snap.request_queue.is_empty()) {
+        return .None
+    }
+    let clean = target.trim()
+    if (clean.is_empty()) {
+        return .None
+    }
+    let num_s = strip_leading_hash(clean)
+    let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch {
+        std.Malformed => .None
+        std.Overflow => .None
+    }
+    if (idx_opt is .Some(idx)) {
+        if (idx >= 1u64 && idx <= snap.request_queue.len()) {
+            return .Some(snap.request_queue[idx - 1u64].id.clone())
+        }
+    }
+    let clean_low = std.text.ascii_lower_str(clean)
+    for t in snap.request_queue {
+        if (std.text.ascii_lower_str(t.id) == clean_low) {
+            return .Some(t.id.clone())
+        }
+    }
+    let user_low = cdj_config.normalize_username(clean)
+    for t in snap.request_queue {
+        if (cdj_config.normalize_username(t.requester) == user_low) {
+            return .Some(t.id.clone())
+        }
+    }
+    .None
+}
+
+priv fn remove_specific_song(mut qm: cdj_queue.QueueManager, target: str) -> Option<cdj_config.Track> {
+    let snap = qm.snapshot()
+    let clean = std.text.ascii_lower_str(target.trim())
+    let num_s = strip_leading_hash(clean)
+    let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch {
+        std.Malformed => .None
+        std.Overflow => .None
+    }
+    if (idx_opt is .Some(idx)) {
+        if (idx >= 1u64 && idx <= snap.request_queue.len()) {
+            let tid = snap.request_queue[idx - 1u64].id.clone()
+            let rem: Option<cdj_config.Track> = try { .Some(qm.remove_request(tid)?) } catch {
+                cdj_queue.QueueError.QueueFull => .None
+                cdj_queue.QueueError.UserLimitReached => .None
+                cdj_queue.QueueError.TrackNotFound => .None
+                cdj_queue.QueueError.RequestsDisabled => .None
+                cdj_queue.QueueError.UserLevelTooLow => .None
+            }
+            if (rem is .Some(t)) {
+                return .Some(t)
+            }
+        }
+    }
+    let user_clean = strip_leading_at(clean)
+    let by_user: Option<cdj_config.Track> = try { .Some(qm.remove_user_last_request(user_clean)?) } catch {
+        cdj_queue.QueueError.QueueFull => .None
+        cdj_queue.QueueError.UserLimitReached => .None
+        cdj_queue.QueueError.TrackNotFound => .None
+        cdj_queue.QueueError.RequestsDisabled => .None
+        cdj_queue.QueueError.UserLevelTooLow => .None
+    }
+    if (by_user is .Some(t)) {
+        return .Some(t)
+    }
+    for t in snap.request_queue {
+        if (std.text.ascii_lower_str(t.id) == clean) {
+            let rm_res: Option<cdj_config.Track> = try { .Some(qm.remove_request(t.id)?) } catch {
+                cdj_queue.QueueError.QueueFull => .None
+                cdj_queue.QueueError.UserLimitReached => .None
+                cdj_queue.QueueError.TrackNotFound => .None
+                cdj_queue.QueueError.RequestsDisabled => .None
+                cdj_queue.QueueError.UserLevelTooLow => .None
+            }
+            return rm_res
+        }
+    }
+    .None
+}
+
+priv fn handle_song_request(
+    mut cfg: cdj_config.Config,
+    mut qm: cdj_queue.QueueManager,
+    username: str,
+    roles: [str],
+    query: str,
+    is_paid: bool,
+    origin: OriginMeta,
+    now_ms: i64,
+    resolve_fn: str -> Result<cdj_config.Track, str>,
+) -> CommandResult {
+    let q = query.trim()
+    if (q.is_empty()) {
+        return CommandResult {
+            handled: true
+            command: "!sr"
+            action: ACTION_NONE
+            outcome: OUTCOME_MISSING_QUERY
+            status: STATUS_REJECTED
+            success: false
+            reason: "missing song query"
+            reply: "@${username} Usage: !sr <song title, artist, or YouTube URL>"
+            rejected: true
+        }
+    }
+
+    let track = match (resolve_fn(q)) {
+        .Ok(t) => t
+        .Err(err_msg) => {
+            return CommandResult {
+                handled: true
+                command: "!sr"
+                action: ACTION_NONE
+                outcome: OUTCOME_NOT_FOUND
+                status: STATUS_NOT_FOUND
+                success: false
+                reason: err_msg.clone()
+                reply: "@${username} Sorry, could not find or resolve that song (${err_msg})."
+                rejected: true
+                query: q.clone()
+            }
+        }
+    }
+
+    track.requester = username.clone()
+    if (roles.len() > 0u64) {
+        track.requester_role = roles[0u64].clone()
+    }
+    track.paid = is_paid
+    stamp_origin(mut track, origin, q)
+
+    let eval = evaluate_track(track, cfg)
+    if (!eval.allowed) {
+        return CommandResult {
+            handled: true
+            command: "!sr"
+            action: ACTION_NONE
+            outcome: OUTCOME_FILTERED
+            status: STATUS_REJECTED
+            success: false
+            reason: eval.reason.clone()
+            reply: "@${username} Song rejected: ${eval.reason}"
+            track: .Some(track)
+            rejected: true
+            query: q.clone()
+        }
+    }
+
+    qm.set_config(cdj_config.clone_config(cfg))
+    let add_track = cdj_config.clone_track(track)
+    let add_res: Result<(u64, bool), cdj_queue.QueueError> = try {
+        .Ok(qm.add_request(move add_track, roles, now_ms)?)
+    } catch {
+        err => .Err(err)
+    }
+
+    match (add_res) {
+        .Err(qerr) => {
+            let (outcome, reason) = queue_error_outcome(qerr)
+            return CommandResult {
+                handled: true
+                command: "!sr"
+                action: ACTION_NONE
+                outcome: outcome
+                status: STATUS_REJECTED
+                success: false
+                reason: reason.clone()
+                reply: "@${username} Request failed: ${reason}"
+                track: .Some(track)
+                rejected: true
+                query: q.clone()
+            }
+        }
+        .Ok((pos, needs_approval)) => {
+            if (needs_approval) {
+                return CommandResult {
+                    handled: true
+                    command: "!sr"
+                    action: ACTION_NONE
+                    outcome: OUTCOME_PENDING_APPROVAL
+                    status: STATUS_PENDING
+                    success: true
+                    reason: ""
+                    reply: "@${username} \"${track.title}\" (${track.duration_string()}) has been submitted for streamer approval."
+                    approval_position: pos
+                    needs_approval: true
+                    track: .Some(track)
+                    query: q.clone()
+                }
+            }
+            let curr = qm.current_track()
+            let cut_in = match (curr) {
+                .None => cfg.requests_cut_in
+                .Some(c) => c.is_backup && cfg.requests_cut_in
+            }
+            let act = if (cut_in) { ACTION_PLAY } else { ACTION_ADD }
+            return CommandResult {
+                handled: true
+                command: "!sr"
+                action: act
+                outcome: OUTCOME_QUEUED
+                status: STATUS_QUEUED
+                success: true
+                reason: ""
+                reply: "@${username} \"${track.title}\" by ${track.artist} [${track.duration_string()}] was added to the queue at position #${pos}."
+                queue_position: pos
+                track: .Some(track)
+                query: q.clone()
+            }
+        }
+    }
+}
+
+// Evaluates a song request directly (used by plugin actions or Channel Points).
+pub fn request_song_with_origin(
+    mut cfg: cdj_config.Config,
+    mut qm: cdj_queue.QueueManager,
+    username: str,
+    roles: [str],
+    query: str,
+    is_paid: bool,
+    origin: OriginMeta,
+    now_ms: i64,
+    resolve_fn: str -> Result<cdj_config.Track, str>,
+) -> CommandResult {
+    handle_song_request(mut cfg, mut qm, username, roles, query, is_paid, origin, now_ms, resolve_fn)
+}
+
+// Evaluates a chat message or Channel Points redemption against all CrowdDJ commands.
+pub fn process_message_with_origin(
+    mut cfg: cdj_config.Config,
+    mut qm: cdj_queue.QueueManager,
+    mut vs: cdj_queue.VoteSkip,
+    username: str,
+    roles: [str],
+    text: str,
+    is_channel_points_redemption: bool,
+    origin: OriginMeta,
+    now_ms: i64,
+    resolve_fn: str -> Result<cdj_config.Track, str>,
+) -> CommandResult {
+    let clean_text = text.trim()
+    if (clean_text.is_empty()) {
+        return unhandled()
+    }
+
+    // 1. Channel Points custom reward redemption intake
+    if (is_channel_points_redemption) {
+        return handle_song_request(mut cfg, mut qm, username, roles, clean_text, true, origin, now_ms, resolve_fn)
+    }
+
+    // 2. Prefix command check
+    if (!clean_text.starts_with("!")) {
+        return unhandled()
+    }
+
+    let (cmd, args) = split_cmd_and_args(clean_text)
+    let is_mod = cdj_config.meets_user_level(roles, cdj_config.USER_LEVEL_MODERATOR)
+
+    // --- Viewer Commands ---
+    if (cmd == "!songrequest" || cmd == "!sr") {
+        return handle_song_request(mut cfg, mut qm, username, roles, args, false, origin, now_ms, resolve_fn)
+    }
+
+    if (cmd == "!song" || cmd == "!currentsong") {
+        let .Some(curr) = qm.current_track() else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: true
+                reply: "No song is currently playing."
+            }
+        }
+        let credit = format_track_credit(curr)
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            reply: "Now playing: \"${curr.title}\" by ${curr.artist} (${credit}) [${curr.duration_string()}]"
+            track: .Some(curr)
+        }
+    }
+
+    if (cmd == "!next" || cmd == "!nextsong") {
+        let .Some(next) = qm.next_up_track() else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: true
+                reply: "The queue is empty."
+            }
+        }
+        let credit = format_track_credit(next)
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            reply: "Next song: \"${next.title}\" by ${next.artist} (${credit}) [${next.duration_string()}]"
+            track: .Some(next)
+        }
+    }
+
+    if (cmd == "!when") {
+        let (pos, wait_ms, track_opt, found) = qm.get_estimated_wait_time(username)
+        if (!found) {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: false
+                reason: "no song waiting in queue"
+                reply: "@${username} You do not have any songs waiting in the queue."
+            }
+        }
+        let mins = wait_ms / 60000
+        let title = match (track_opt) {
+            .Some(t) => t.title.clone()
+            .None => "your song"
+        }
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            reply: "@${username} Your song \"${title}\" is #${pos} in queue (~${mins} minutes)."
+            queue_position: pos
+            wait_minutes: mins
+            track: track_opt
+        }
+    }
+
+    if (cmd == "!wrongsong") {
+        let removed_opt: Option<cdj_config.Track> = try {
+            .Some(qm.remove_user_last_request(username)?)
+        } catch {
+            cdj_queue.QueueError.QueueFull => .None
+            cdj_queue.QueueError.UserLimitReached => .None
+            cdj_queue.QueueError.TrackNotFound => .None
+            cdj_queue.QueueError.RequestsDisabled => .None
+            cdj_queue.QueueError.UserLevelTooLow => .None
+        }
+        let .Some(rem) = removed_opt else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: false
+                reason: "no song to remove"
+                reply: "@${username} You don't have any songs in the queue to remove."
+            }
+        }
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            reply: "@${username} Removed your last requested song: \"${rem.title}\"."
+            track: .Some(rem)
+            removed: true
+        }
+    }
+
+    if (cmd == "!voteskip" || cmd == "!skipsong") {
+        if (!cfg.enable_skip_voting) {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: false
+                reason: "skip voting disabled"
+                reply: "Skip voting is currently disabled."
+            }
+        }
+        let .Some(curr) = qm.current_track() else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: false
+                reason: "no song playing"
+                reply: "No song is currently playing."
+            }
+        }
+        let (votes, needed, passed) = vs.cast_vote(curr.id, username, cfg.votes_required)
+        if (passed) {
+            return CommandResult {
+                handled: true
+                command: cmd
+                action: ACTION_SKIP
+                success: true
+                reply: "Vote skip passed (${votes}/${needed} votes)! Skipping \"${curr.title}\"."
+                track: .Some(curr)
+                votes: votes
+                votes_needed: needed
+                vote_passed: true
+            }
+        }
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            reply: "@${username} voted to skip the current song (${votes}/${needed} votes required)."
+            track: .Some(curr)
+            votes: votes
+            votes_needed: needed
+            vote_passed: false
+        }
+    }
+
+    if (cmd == "!songqueue" || cmd == "!queue") {
+        let snap = qm.snapshot()
+        if (snap.request_queue.is_empty()) {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: true
+                reply: "Request queue is currently empty."
+            }
+        }
+        let parts: Vec<str> = []
+        let limit = if (snap.request_queue.len() < 3u64) { snap.request_queue.len() } else { 3u64 }
+        for i in 0..limit {
+            let t = snap.request_queue[i]
+            parts.push("#${i + 1u64} \"${t.title}\" (@${t.requester})")
+        }
+        if (snap.request_queue.len() > 3u64) {
+            parts.push("...and ${snap.request_queue.len() - 3u64} more")
+        }
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            reply: "Queue (${snap.request_queue.len()} songs): ${std.text.join(parts, ", ")}"
+        }
+    }
+
+    if (cmd == "!vol" || cmd == "!volume") {
+        if (!args.is_empty() && is_mod) {
+            let val_opt: Option<u64> = try { .Some(std.num.parse_u64(args)?) } catch {
+                std.Malformed => .None
+                std.Overflow => .None
+            }
+            if (val_opt is .Some(val)) {
+                if (val <= 100u64) {
+                    let vol_target = val.to_f32() / 100.0
+                    cfg.volume = vol_target.to_f64()
+                    return CommandResult {
+                        handled: true
+                        command: cmd
+                        action: ACTION_VOLUME
+                        success: true
+                        volume_target: .Some(vol_target)
+                        reply: "Volume set to ${val}%."
+                    }
+                }
+            }
+        }
+        let pct = (cfg.volume * 100.0).to_i64()
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            reply: "Current media volume is ${pct}%."
+        }
+    }
+
+    // --- Moderator Commands ---
+    if (cmd == "!skip") {
+        if (!is_mod) { return unhandled() }
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_SKIP
+            success: true
+            reply: "Song skipped by moderator."
+            track: qm.current_track()
+        }
+    }
+
+    if (cmd == "!pause") {
+        if (!is_mod) { return unhandled() }
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_PAUSE
+            success: true
+            reply: "Playback paused by moderator."
+        }
+    }
+
+    if (cmd == "!play" || cmd == "!resume") {
+        if (!is_mod) { return unhandled() }
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_RESUME
+            success: true
+            reply: "Playback resumed."
+        }
+    }
+
+    if (cmd == "!stop") {
+        if (!is_mod) { return unhandled() }
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_STOP
+            success: true
+            reply: "Playback stopped by moderator."
+        }
+    }
+
+    if (cmd == "!stopafter" || cmd == "!stopaftercurrent") {
+        if (!is_mod) { return unhandled() }
+        let alow = std.text.ascii_lower_str(args.trim())
+        let target: Option<bool> = .None
+        let reply = "Toggled stop after current song."
+        if (alow == "on" || alow == "true" || alow == "1" || alow == "enable") {
+            target = .Some(true)
+            reply = "Playback will stop after the current song ends."
+        } else if (alow == "off" || alow == "false" || alow == "0" || alow == "disable" || alow == "cancel") {
+            target = .Some(false)
+            reply = "Canceled stop after current song."
+        }
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_STOP_AFTER_CURRENT
+            success: true
+            stop_after_current: target
+            reply: reply
+        }
+    }
+
+    if (cmd == "!clearqueue" || cmd == "!srclear") {
+        if (!is_mod) { return unhandled() }
+        let cleared = qm.clear_requests()
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_CLEAR
+            success: true
+            cleared_count: cleared
+            reply: "Cleared ${cleared} songs from the media request queue."
+        }
+    }
+
+    if (cmd == "!open") {
+        if (!is_mod) { return unhandled() }
+        cfg.accepting_requests = true
+        qm.set_config(cdj_config.clone_config(cfg))
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_OPEN_REQUESTS
+            success: true
+            reply: "Song requests are now open!"
+        }
+    }
+
+    if (cmd == "!close") {
+        if (!is_mod) { return unhandled() }
+        cfg.accepting_requests = false
+        qm.set_config(cdj_config.clone_config(cfg))
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_CLOSE_REQUESTS
+            success: true
+            reply: "Song requests are now closed."
+        }
+    }
+
+    if (cmd == "!approve") {
+        if (!is_mod) { return unhandled() }
+        let .Some(tid) = find_approval_track_id(qm, args) else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                action: ACTION_APPROVE
+                outcome: OUTCOME_NOT_FOUND
+                success: false
+                reason: "no matching pending request"
+                reply: "No matching pending song request to approve."
+            }
+        }
+        let app_res: Result<cdj_config.Track, cdj_queue.QueueError> = try { .Ok(qm.approve(tid)?) } catch { err => .Err(err) }
+        match (app_res) {
+            .Ok(t) => {
+                let pos = qm.snapshot().total_request_count
+                return CommandResult {
+                    handled: true
+                    command: cmd
+                    action: ACTION_APPROVE
+                    outcome: OUTCOME_QUEUED
+                    status: STATUS_QUEUED
+                    success: true
+                    queue_position: pos
+                    track: .Some(t.clone())
+                    reply: "Approved \"${t.title}\" by ${t.artist} (@${t.requester}) — queued at #${pos}."
+                }
+            }
+            .Err(qerr) => {
+                let (outcome, reason) = queue_error_outcome(qerr)
+                return CommandResult {
+                    handled: true
+                    command: cmd
+                    action: ACTION_APPROVE
+                    outcome: outcome
+                    success: false
+                    reason: reason.clone()
+                    reply: "Could not approve request: ${reason}."
+                }
+            }
+        }
+    }
+
+    if (cmd == "!reject") {
+        if (!is_mod) { return unhandled() }
+        let .Some(tid) = find_approval_track_id(qm, args) else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                action: ACTION_REJECT
+                outcome: OUTCOME_NOT_FOUND
+                success: false
+                reason: "no matching pending request"
+                reply: "No matching pending song request to reject."
+            }
+        }
+        let rej_res: Result<cdj_config.Track, cdj_queue.QueueError> = try { .Ok(qm.reject(tid)?) } catch { err => .Err(err) }
+        match (rej_res) {
+            .Ok(t) => {
+                return CommandResult {
+                    handled: true
+                    command: cmd
+                    action: ACTION_REJECT
+                    outcome: OUTCOME_NOT_FOUND
+                    status: STATUS_REJECTED
+                    success: true
+                    rejected: true
+                    removed: true
+                    track: .Some(t.clone())
+                    reply: "Rejected \"${t.title}\" requested by @${t.requester}."
+                }
+            }
+            .Err(qerr) => {
+                let (outcome, reason) = queue_error_outcome(qerr)
+                return CommandResult {
+                    handled: true
+                    command: cmd
+                    action: ACTION_REJECT
+                    outcome: outcome
+                    success: false
+                    reason: reason.clone()
+                    reply: "Could not reject request: ${reason}."
+                }
+            }
+        }
+    }
+
+    if (cmd == "!ban") {
+        if (!is_mod) { return unhandled() }
+        let target = cdj_config.normalize_username(args)
+        if (target.is_empty()) {
+            return CommandResult {
+                handled: true
+                command: cmd
+                action: ACTION_BAN
+                success: false
+                reason: "missing username"
+                reply: "Usage: !ban <username>"
+            }
+        }
+        if (!cdj_config.is_user_banned(cfg, target)) {
+            cfg.banned_users.push(target.clone())
+            qm.set_config(cdj_config.clone_config(cfg))
+        }
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_BAN
+            success: true
+            target_user: target.clone()
+            reply: "Banned @${target} from requesting songs."
+        }
+    }
+
+    if (cmd == "!bump") {
+        if (!is_mod) { return unhandled() }
+        let .Some(tid) = find_request_track_id(qm, args) else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                action: ACTION_BUMP
+                outcome: OUTCOME_NOT_FOUND
+                success: false
+                reason: "no matching song in queue"
+                reply: "Could not find matching song in queue to bump for \"${args}\"."
+            }
+        }
+        let b_res: Result<(), cdj_queue.QueueError> = try {
+            qm.bump_to_top(tid)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        match (b_res) {
+            .Ok(()) => {
+                let top = qm.next_up_track()
+                let title = match (top) {
+                    .Some(t) => t.title.clone()
+                    .None => tid.clone()
+                }
+                return CommandResult {
+                    handled: true
+                    command: cmd
+                    action: ACTION_BUMP
+                    success: true
+                    queue_position: 1u64
+                    track: top
+                    reply: "Bumped \"${title}\" to the top of the queue (#1)."
+                }
+            }
+            .Err(qerr) => {
+                let (outcome, reason) = queue_error_outcome(qerr)
+                return CommandResult {
+                    handled: true
+                    command: cmd
+                    action: ACTION_BUMP
+                    outcome: outcome
+                    success: false
+                    reason: reason.clone()
+                    reply: "Could not bump song: ${reason}."
+                }
+            }
+        }
+    }
+
+    if (cmd == "!shuffle") {
+        if (!is_mod) { return unhandled() }
+        qm.shuffle_backup()
+        return CommandResult {
+            handled: true
+            command: cmd
+            action: ACTION_SHUFFLE
+            success: true
+            reply: "Backup playlist shuffled."
+        }
+    }
+
+    if (cmd == "!removesong") {
+        if (!is_mod || args.is_empty()) { return unhandled() }
+        let .Some(rem) = remove_specific_song(mut qm, args) else {
+            return CommandResult {
+                handled: true
+                command: cmd
+                success: false
+                reason: "no matching song in queue"
+                reply: "Could not find matching song in queue for \"${args}\"."
+            }
+        }
+        return CommandResult {
+            handled: true
+            command: cmd
+            success: true
+            removed: true
+            track: .Some(rem.clone())
+            reply: "Removed \"${rem.title}\" from the queue."
+        }
+    }
+
+    unhandled()
+}
+
+// Convenience wrapper matching Go ProcessMessage signature (empty OriginMeta, now_ms=0).
+pub fn process_message(
+    mut cfg: cdj_config.Config,
+    mut qm: cdj_queue.QueueManager,
+    mut vs: cdj_queue.VoteSkip,
+    username: str,
+    roles: [str],
+    text: str,
+    is_channel_points_redemption: bool,
+    resolve_fn: str -> Result<cdj_config.Track, str>,
+) -> CommandResult {
+    process_message_with_origin(
+        mut cfg, mut qm, mut vs,
+        username, roles, text,
+        is_channel_points_redemption,
+        empty_origin(), 0, resolve_fn,
+    )
+}

@@ -1,0 +1,536 @@
+namespace cdj_tls
+
+// RFC 6455 WebSocket client over NetStream (wss:// via OS-native TLS 1.2/1.3 and
+// plain ws:// via std.sys.Net for local tests).
+// Includes pure-Blood SHA-1 (RFC 3174), Base64, Sec-WebSocket-Accept validation,
+// masked client framing, ping/pong, close frame, and fragmented message reassembly.
+
+@overflow(wrap)
+fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+fn add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+pub fn sha1(data: [u8]) -> [u8; 20] {
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let bit_len: u64 = data.len() * 8u64
+    let pad = std.bytes.Bytes.with_capacity(data.len() + 72u64)
+    pad.push_bytes(data)
+    pad.push_byte(0x80u8)
+    while ((pad.len() % 64u64) != 56u64) {
+        pad.push_byte(0u8)
+    }
+    pad.push_u64_be(bit_len)
+
+    let pv = pad.view_of()
+    let blocks = pv.len() / 64u64
+    let w: Vec<u32> = Vec.filled(80u64, 0u32)
+
+    for bi in 0..blocks {
+        let base = bi * 64u64
+        for i in 0..16u64 {
+            let o = base + i * 4u64
+            w[i] = (pv[o].to_u32() << 24)
+                | (pv[o + 1u64].to_u32() << 16)
+                | (pv[o + 2u64].to_u32() << 8)
+                | pv[o + 3u64].to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = rotl32(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0..80u64 {
+            let (f, k) = if (i < 20u64) {
+                ((b & c) | ((b ^ 0xFFFFFFFFu32) & d), 0x5A827999u32)
+            } else if (i < 40u64) {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if (i < 60u64) {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            }
+            let tmp = add32(add32(add32(rotl32(a, 5u32), f), add32(e, k)), w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_u32_be(h0)
+    out.push_u32_be(h1)
+    out.push_u32_be(h2)
+    out.push_u32_be(h3)
+    out.push_u32_be(h4)
+    let ov = out.view_of()
+    [
+        ov[0], ov[1], ov[2], ov[3], ov[4], ov[5], ov[6], ov[7], ov[8], ov[9],
+        ov[10], ov[11], ov[12], ov[13], ov[14], ov[15], ov[16], ov[17], ov[18], ov[19],
+    ]
+}
+
+pub fn ws_base64_encode(data: [u8]) -> str {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    let n = data.len()
+    while (i < n) {
+        let b0 = data[i].to_u32()
+        let b1 = if (i + 1u64 < n) { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if (i + 2u64 < n) { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(tbl.byte(((triple >> 18) & 0x3Fu32).to_u64()))
+        out.push_byte(tbl.byte(((triple >> 12) & 0x3Fu32).to_u64()))
+        if (i + 1u64 < n) {
+            out.push_byte(tbl.byte(((triple >> 6) & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if (i + 2u64 < n) {
+            out.push_byte(tbl.byte((triple & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined = "${client_key.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let h = sha1(std.bytes.of_str(combined).view_of())
+    ws_base64_encode(h[0..20])
+}
+
+pub fn parse_ws_url(url: str) -> Result<ParsedUrl, str> {
+    let trimmed = url.trim()
+    let mapped = if (trimmed.starts_with("wss://")) {
+        "https://${trimmed[6..trimmed.len()]}"
+    } else if (trimmed.starts_with("ws://")) {
+        "http://${trimmed[5..trimmed.len()]}"
+    } else if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        trimmed.clone()
+    } else {
+        return .Err("expected ws:// or wss:// URL")
+    }
+    match (parse_url(mapped)) {
+        .Some(u) => .Ok(u)
+        .None => .Err("invalid WebSocket URL: ${url}")
+    }
+}
+
+pub fn parse_wss_url(url: str) -> Result<(str, u16, str), str> {
+    let u = parse_ws_url(url)?
+    if (!u.is_tls) {
+        return .Err("expected wss:// URL")
+    }
+    .Ok((u.host, u.port, u.path))
+}
+
+pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask: [u8; 4]) -> Vec<u8> {
+    let n = payload.len()
+    let b = std.bytes.Bytes.with_capacity(n + 14u64)
+    b.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if (n <= 125u64) {
+        b.push_byte(0x80u8 | n.to_u8())
+    } else if (n <= 65535u64) {
+        b.push_byte(0x80u8 | 126u8)
+        b.push_u16_be(n.to_u16())
+    } else {
+        b.push_byte(0x80u8 | 127u8)
+        b.push_u64_be(n)
+    }
+    b.push_byte(mask[0])
+    b.push_byte(mask[1])
+    b.push_byte(mask[2])
+    b.push_byte(mask[3])
+    for i in 0..n {
+        b.push_byte(payload[i] ^ mask[i % 4u64])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_ws_server_frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    let n = payload.len()
+    let b = std.bytes.Bytes.with_capacity(n + 10u64)
+    let fin_bit: u8 = if (fin) { 0x80u8 } else { 0x00u8 }
+    b.push_byte(fin_bit | (opcode & 0x0Fu8))
+    if (n <= 125u64) {
+        b.push_byte(n.to_u8())
+    } else if (n <= 65535u64) {
+        b.push_byte(126u8)
+        b.push_u16_be(n.to_u16())
+    } else {
+        b.push_byte(127u8)
+        b.push_u64_be(n)
+    }
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@derive(Eq, Show)
+pub enum WsEvent {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
+    Closed(str)
+    Timeout
+    Error(str)
+}
+
+pub struct RawWsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub masked: bool
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+// Attempts to parse a single RFC 6455 frame (unmasked or masked) from `buf`.
+pub fn try_decode_ws_frame(buf: [u8]) -> Option<RawWsFrame> {
+    let n = buf.len()
+    if (n < 2u64) {
+        return .None
+    }
+    let b0 = buf[0]
+    let b1 = buf[1]
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let pos: u64 = 2u64
+    let payload_len: u64 = if (len7 <= 125u64) {
+        len7
+    } else if (len7 == 126u64) {
+        if (n < 4u64) {
+            return .None
+        }
+        pos = 4u64
+        (buf[2].to_u64() << 8) | buf[3].to_u64()
+    } else {
+        if (n < 10u64) {
+            return .None
+        }
+        pos = 10u64
+        (buf[2].to_u64() << 56)
+            | (buf[3].to_u64() << 48)
+            | (buf[4].to_u64() << 40)
+            | (buf[5].to_u64() << 32)
+            | (buf[6].to_u64() << 24)
+            | (buf[7].to_u64() << 16)
+            | (buf[8].to_u64() << 8)
+            | buf[9].to_u64()
+    }
+    let mask_off: u64 = pos
+    if (masked) {
+        pos += 4u64
+    }
+    if (n < pos + payload_len) {
+        return .None
+    }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..payload_len {
+        let raw_b = buf[pos + i]
+        if (masked) {
+            payload.push(raw_b ^ buf[mask_off + (i % 4u64)])
+        } else {
+            payload.push(raw_b)
+        }
+    }
+    .Some(RawWsFrame {
+        fin: fin
+        opcode: opcode
+        masked: masked
+        payload: payload
+        consumed: pos + payload_len
+    })
+}
+
+fn find_ws_header_end(buf: [u8]) -> Option<u64> {
+    if (buf.len() < 4u64) {
+        return .None
+    }
+    for i in 0..(buf.len() - 3u64) {
+        if (buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn drop_prefix_bytes(buf: [u8], count: u64) -> Vec<u8> {
+    if (count >= buf.len()) {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(buf.len() - count)
+    for i in count..buf.len() {
+        out.push(buf[i])
+    }
+    out
+}
+
+pub fn ws_bytes_to_str(v: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0..v.len() {
+        b.push_byte(v[i])
+    }
+    b.to_str() ?? ""
+}
+
+fn make_mask_4(seq: u64) -> [u8; 4] {
+    let s = "cdjws-mask-${seq}"
+    let h = sha1(std.bytes.of_str(s).view_of())
+    [h[0], h[1], h[2], h[3]]
+}
+
+// Pure-Blood RFC 6455 message reassembler supporting fragmented data frames and
+// interleaved control frames (Ping/Pong/Close).
+pub struct WsAssembler {
+    priv rx_buf: Vec<u8>
+    priv frag_buf: Vec<u8>
+    priv frag_opcode: u8
+}
+
+pub fn WsAssembler.new(move initial: Vec<u8>) -> WsAssembler {
+    WsAssembler {
+        rx_buf: initial
+        frag_buf: []
+        frag_opcode: 0u8
+    }
+}
+
+pub fn WsAssembler.push_bytes(mut a: WsAssembler, data: [u8]) {
+    for i in 0..data.len() {
+        a.rx_buf.push(data[i])
+    }
+}
+
+pub fn WsAssembler.next_event(mut a: WsAssembler) -> Option<WsEvent> {
+    loop {
+        let .Some(fr) = try_decode_ws_frame(a.rx_buf.view_of()) else {
+            return .None
+        }
+        a.rx_buf = drop_prefix_bytes(a.rx_buf.view_of(), fr.consumed)
+        if (fr.opcode == 0x08u8) {
+            return .Some(.Closed("peer closed"))
+        }
+        if (fr.opcode == 0x09u8) {
+            return .Some(.Ping(fr.payload))
+        }
+        if (fr.opcode == 0x0Au8) {
+            return .Some(.Pong(fr.payload))
+        }
+        if (fr.opcode == 0x00u8) {
+            if (a.frag_opcode == 0u8) {
+                return .Some(.Error("unexpected continuation frame"))
+            }
+            for b in fr.payload {
+                a.frag_buf.push(b)
+            }
+            if (fr.fin) {
+                let full = std.mem.take(mut a.frag_buf)
+                let op = a.frag_opcode
+                a.frag_opcode = 0u8
+                if (op == 0x01u8) {
+                    return .Some(.Text(ws_bytes_to_str(full)))
+                }
+                return .Some(.Binary(full))
+            }
+            continue
+        }
+        if (!fr.fin) {
+            a.frag_opcode = fr.opcode
+            a.frag_buf = fr.payload
+            continue
+        }
+        if (fr.opcode == 0x01u8) {
+            return .Some(.Text(ws_bytes_to_str(fr.payload)))
+        }
+        if (fr.opcode == 0x02u8) {
+            return .Some(.Binary(fr.payload))
+        }
+    }
+}
+
+pub fn build_ws_upgrade_request(u: ParsedUrl, client_key: str, extra_headers: [(str, str)]) -> str {
+    let req = "GET ${u.path} HTTP/1.1\r\n"
+    req.push("Host: ${format_host_header(u)}\r\n")
+    req.push("Upgrade: websocket\r\n")
+    req.push("Connection: Upgrade\r\n")
+    req.push("Sec-WebSocket-Key: ${client_key}\r\n")
+    req.push("Sec-WebSocket-Version: 13\r\n")
+    req.push("User-Agent: CrowdDJ/0.4\r\n")
+    for (k, v) in extra_headers {
+        let kt = k.trim()
+        if (!kt.is_empty()) {
+            req.push("${kt}: ${v}\r\n")
+        }
+    }
+    req.push("\r\n")
+    req
+}
+
+pub fn validate_ws_upgrade_response(hdr_str: str, expected_accept: str) -> Result<(), str> {
+    let lines = hdr_str.split("\r\n")
+    if (lines.len() == 0u64 || !lines[0].contains(" 101 ")) {
+        let first = if (lines.len() > 0u64) { lines[0].clone() } else { "empty" }
+        return .Err("ws upgrade rejected: ${first}")
+    }
+    for li in 1..lines.len() {
+        let low = std.text.ascii_lower_str(lines[li])
+        if (low.starts_with("sec-websocket-accept:")) {
+            let val = lines[li][21..lines[li].len()].trim()
+            if (val == expected_accept) {
+                return .Ok(())
+            }
+            return .Err("ws Sec-WebSocket-Accept mismatch")
+        }
+    }
+    .Err("missing Sec-WebSocket-Accept header")
+}
+
+pub struct WsClient {
+    priv stream: NetStream
+    priv assembler: WsAssembler
+    priv mask_seq: u64
+}
+
+pub fn WsClient.connect(
+    url: str,
+    extra_headers: [(str, str)],
+    timeout_ms: i32,
+) -> Result<WsClient, str> needs { TlsSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let u = parse_ws_url(url)?
+    let stream = NetStream.connect(u.is_tls, u.host, u.port, timeout_ms)?
+    let nonce_seed = "cdj-ws-${std.sys.Clock.now()}-${u.host}:${u.port}${u.path}"
+    let h = sha1(std.bytes.of_str(nonce_seed).view_of())
+    let client_key = ws_base64_encode(h[0..16])
+    let expected_accept = ws_accept_key(client_key)
+
+    let req = build_ws_upgrade_request(u, client_key, extra_headers)
+    if (!stream.write_str(req)) {
+        NetStream.close(move stream)
+        return .Err("ws upgrade write failed")
+    }
+
+    let hdr_buf: Vec<u8> = []
+    let tmp: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let header_end_opt: Option<u64> = .None
+    for _ in 0..32 {
+        let got = stream.read_bytes_into(mut tmp, timeout_ms)
+        if (got < 0) {
+            NetStream.close(move stream)
+            return .Err("ws upgrade read failed")
+        }
+        if (got == 0) {
+            continue
+        }
+        for i in 0..got.to_u64() {
+            hdr_buf.push(tmp[i])
+        }
+        if (find_ws_header_end(hdr_buf.view_of()) is .Some(he)) {
+            header_end_opt = .Some(he)
+            break
+        }
+        if (hdr_buf.len() > 32768u64) {
+            NetStream.close(move stream)
+            return .Err("ws upgrade response headers too large")
+        }
+    }
+    let .Some(he) = header_end_opt else {
+        NetStream.close(move stream)
+        return .Err("ws upgrade handshake timed out")
+    }
+    let hdr_b = std.bytes.Bytes.with_capacity(he)
+    for i in 0..he {
+        hdr_b.push_byte(hdr_buf[i])
+    }
+    let hdr_str = hdr_b.to_str() ?? ""
+    if (validate_ws_upgrade_response(hdr_str, expected_accept) is .Err(e)) {
+        NetStream.close(move stream)
+        return .Err(e)
+    }
+    let leftover = drop_prefix_bytes(hdr_buf.view_of(), he + 4u64)
+    .Ok(WsClient {
+        stream: move stream
+        assembler: WsAssembler.new(move leftover)
+        mask_seq: std.sys.Clock.now()
+    })
+}
+
+pub fn WsClient.send_frame(mut ws: WsClient, opcode: u8, payload: [u8]) -> bool needs { TlsSys, std.sys.Net } {
+    ws.mask_seq += 1u64
+    let mask = make_mask_4(ws.mask_seq)
+    let frame = encode_ws_client_frame(opcode, payload, mask)
+    ws.stream.write_all(frame.view_of())
+}
+
+pub fn WsClient.send_text(mut ws: WsClient, text: str) -> bool needs { TlsSys, std.sys.Net } {
+    let b = std.bytes.of_str(text)
+    ws.send_frame(0x01u8, b.view_of())
+}
+
+pub fn WsClient.send_binary(mut ws: WsClient, data: [u8]) -> bool needs { TlsSys, std.sys.Net } {
+    ws.send_frame(0x02u8, data)
+}
+
+pub fn WsClient.send_ping(mut ws: WsClient, data: [u8]) -> bool needs { TlsSys, std.sys.Net } {
+    ws.send_frame(0x09u8, data)
+}
+
+pub fn WsClient.send_pong(mut ws: WsClient, data: [u8]) -> bool needs { TlsSys, std.sys.Net } {
+    ws.send_frame(0x0Au8, data)
+}
+
+pub fn WsClient.close(move ws: WsClient) needs { TlsSys, std.sys.Net } {
+    // RFC 6455 normal closure code 1000 (0x03, 0xE8).
+    let code: Vec<u8> = [0x03u8, 0xE8u8]
+    let _ = ws.send_frame(0x08u8, code.view_of())
+    NetStream.close(move ws.stream)
+}
+
+pub fn WsClient.recv(mut ws: WsClient, timeout_ms: i32) -> WsEvent needs { TlsSys, std.sys.Net } {
+    let tmp: Vec<u8> = Vec.filled(8192u64, 0u8)
+    for _ in 0..64 {
+        if (ws.assembler.next_event() is .Some(ev)) {
+            match (ev) {
+                .Ping(payload) => {
+                    let _ = ws.send_pong(payload.view_of())
+                    return .Ping(payload)
+                }
+                other => return other
+            }
+        }
+        let got = ws.stream.read_bytes_into(mut tmp, timeout_ms)
+        if (got == 0) {
+            return .Timeout
+        }
+        if (got < 0) {
+            return .Closed("connection closed")
+        }
+        ws.assembler.push_bytes(tmp.view_of()[0..got.to_u64()])
+    }
+    .Timeout
+}

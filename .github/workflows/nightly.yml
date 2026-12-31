@@ -90,13 +90,28 @@ jobs:
           go-version: '1.27'
           cache: true
 
-      - name: Install Linux GUI & Audio Dependencies
+      - name: Install Clang & Linux GUI/Audio Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
-            libxinerama-dev libxi-dev libxxf86vm-dev libwayland-dev \
-            libxkbcommon-dev libasound2-dev fonts-dejavu-core
+            clang lld pkg-config libvulkan-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxinerama-dev libwayland-dev \
+            libxkbcommon-dev libasound2-dev libgl1-mesa-dev xorg-dev \
+            libxxf86vm-dev fonts-dejavu-core
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run Blood Linux Gate (Check, Test, Lint)
+        run: |
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test --timeout 60
+          blood lint
 
       - name: Check Go Modernization
         run: |
@@ -114,12 +129,53 @@ jobs:
         with:
           version: v2.14.0
 
-      - name: Run Full Test Suite
+      - name: Run Go Installer Test Suite
         run: CGO_ENABLED=1 go test -race -count=1 ./...
 
-  build-windows:
-    name: Build & Package Desktop GUI (Windows)
+  build-windows-blood:
+    name: Build Blood Desktop Binary (Windows)
     needs: [meta, test]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+
+      - name: Install Blood 0.0.28
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:TEMP "blood-install.ps1"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $p
+          & $p -Version 0.0.28
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+          }
+
+      - name: Build & Smoke Test Windows Blood Binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build\bin | Out-Null
+          cd blood
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build --release cdj-desktop -o ..\build\bin\CrowdDJ.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ..\build\bin\CrowdDJ.exe --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows Blood Binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: win-blood-bin
+          path: build/bin/CrowdDJ.exe
+
+  build-windows:
+    name: Package Windows Installer & ZIP
+    needs: [meta, test, build-windows-blood]
     if: needs.meta.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     env:
@@ -130,13 +186,19 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
+      - name: Download Windows Blood Binary
+        uses: actions/download-artifact@v8
+        with:
+          name: win-blood-bin
+          path: build/bin
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
 
-      - name: Install Cross-Compilation Dependencies
+      - name: Install Cross-Compilation & Packaging Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
@@ -147,8 +209,9 @@ jobs:
 
       - name: Build & Package Windows Distribution & Installer
         run: |
+          test -f "$PWD/build/bin/CrowdDJ.exe"
           chmod +x ./build.sh
-          ./build.sh package
+          PREBUILT_WIN_BIN="$PWD/build/bin/CrowdDJ.exe" VERSION="${{ needs.meta.outputs.version }}" ./build.sh package
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v7
@@ -169,24 +232,26 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.27'
-          cache: true
-
-      - name: Install Linux GUI & Audio Dependencies
+      - name: Install Clang & Linux GUI/Audio Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
-            libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
-            libwayland-dev libxkbcommon-dev fonts-dejavu-core
+            clang lld pkg-config libvulkan-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxinerama-dev libwayland-dev \
+            libxkbcommon-dev libasound2-dev libgl1-mesa-dev xorg-dev \
+            fonts-dejavu-core
 
-      - name: Build & Package Linux Distribution
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build, Package & Smoke Test Linux Distribution
         run: |
           chmod +x ./build.sh
-          ./build.sh package-linux
+          VERSION="${{ needs.meta.outputs.version }}" ./build.sh package-linux
+          ./build/bin/crowddj --smoke
 
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v7
@@ -213,16 +278,17 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.27'
-          cache: true
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Build & Package macOS Distribution
+      - name: Check, Test, Build, Package & Smoke Test (macOS)
         run: |
           chmod +x ./build.sh
-          ./build.sh package-mac
+          cd blood && blood pkg fetch && blood check && blood test --timeout 60
+          cd .. && VERSION="${{ needs.meta.outputs.version }}" ./build.sh package-mac && ./build/bin/crowddj --smoke
 
       - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v7
@@ -254,16 +320,17 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.27'
-          cache: true
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Build & Package macOS Distribution
+      - name: Check, Test, Build, Package & Smoke Test (macOS Fallback)
         run: |
           chmod +x ./build.sh
-          ./build.sh package-mac
+          cd blood && blood pkg fetch && blood check && blood test --timeout 60
+          cd .. && VERSION="${{ needs.meta.outputs.version }}" ./build.sh package-mac && ./build/bin/crowddj --smoke
 
       - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v7

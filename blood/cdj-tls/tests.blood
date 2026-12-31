@@ -1,0 +1,552 @@
+namespace cdj_tls
+
+fn hex20(h: [u8; 20]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0..20u64 {
+        let b = h[i].to_u64()
+        out.push_byte(digits.byte(b >> 4))
+        out.push_byte(digits.byte(b & 0x0Fu64))
+    }
+    out.to_str() ?? ""
+}
+
+test "parse_url supports http/https, ports, ipv4, ipv6, queries, fragments" {
+    let .Some(u1) = parse_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=10") else {
+        assert false
+        return
+    }
+    assert u1.is_tls
+    assert u1.host == "www.youtube.com"
+    assert u1.port == 443u16
+    assert u1.path == "/watch?v=dQw4w9WgXcQ"
+
+    let .Some(u2) = parse_url("http://127.0.0.1:8766/api/state") else {
+        assert false
+        return
+    }
+    assert !u2.is_tls
+    assert u2.host == "127.0.0.1"
+    assert u2.port == 8766u16
+    assert u2.path == "/api/state"
+
+    let .Some(u3) = parse_url("https://example.com?foo=bar") else {
+        assert false
+        return
+    }
+    assert u3.host == "example.com"
+    assert u3.port == 443u16
+    assert u3.path == "/?foo=bar"
+
+    let .Some(u4) = parse_url("http://[::1]:8080/ws") else {
+        assert false
+        return
+    }
+    assert !u4.is_tls
+    assert u4.host == "::1"
+    assert u4.port == 8080u16
+    assert u4.path == "/ws"
+    assert format_host_header(u4) == "[::1]:8080"
+
+    assert parse_url("ftp://example.com/file") is .None
+    assert parse_url("https://example.com:99999/") is .None
+    assert parse_url("https://example.com:abc/") is .None
+    assert parse_url("https:///only-path") is .None
+}
+
+test "response header parsing and case-insensitive lookup" {
+    let raw = "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/webm; codecs=\"opus\"\r\nContent-Length: 4096\r\nContent-Range: bytes 0-4095/100000\r\nAccept-Ranges: bytes\r\nX-Custom: Hello\r\n\r\n"
+    let p = parse_response_headers(raw)
+    assert p.status == 206
+    assert p.content_length == 4096i64
+    assert !p.chunked
+    assert p.content_type == "audio/webm; codecs=\"opus\""
+    assert p.content_range == "bytes 0-4095/100000"
+    assert p.accept_ranges == "bytes"
+    assert (find_header_value(p.headers.view_of(), "X-CUSTOM") ?? "") == "Hello"
+    assert (find_header_value(p.headers.view_of(), "missing")) is .None
+
+    let chunked_raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nLocation: /next\r\n\r\n"
+    let pc = parse_response_headers(chunked_raw)
+    assert pc.status == 200
+    assert pc.chunked
+    assert pc.location == "/next"
+}
+
+test "build_http_request preserves custom headers and avoids duplicates" {
+    let .Some(u) = parse_url("https://api.twitch.tv/helix/users?login=test") else {
+        assert false
+        return
+    }
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", "Bearer tok123")
+        ("Client-Id", "cid456")
+        ("User-Agent", "CustomUA/1.0")
+    ]
+    let req = build_http_request("POST", u, hdrs.view_of(), "{\"a\":1}")
+    assert req.starts_with("POST /helix/users?login=test HTTP/1.1\r\n")
+    assert req.contains("Host: api.twitch.tv\r\n")
+    assert req.contains("Authorization: Bearer tok123\r\n")
+    assert req.contains("Client-Id: cid456\r\n")
+    assert req.contains("User-Agent: CustomUA/1.0\r\n")
+    assert !req.contains("User-Agent: CrowdDJ/0.4\r\n")
+    assert req.contains("Accept-Encoding: identity\r\n")
+    assert req.contains("Connection: close\r\n")
+    assert req.contains("Content-Length: 7\r\n")
+    assert req.ends_with("\r\n\r\n{\"a\":1}")
+
+    // Caller overrides for Accept-Encoding and Connection must be respected without duplication.
+    let override_hdrs: Vec<(str, str)> = [
+        ("Accept-Encoding", "gzip")
+        ("Connection", "keep-alive")
+    ]
+    let req2 = build_http_request("GET", u, override_hdrs.view_of(), "")
+    assert req2.contains("Accept-Encoding: gzip\r\n")
+    assert !req2.contains("Accept-Encoding: identity\r\n")
+    assert req2.contains("Connection: keep-alive\r\n")
+    assert !req2.contains("Connection: close\r\n")
+
+    // WebSocket upgrade request must NOT send Connection: close.
+    let ws_req = build_ws_upgrade_request(u, "dGhlIHNhbXBsZSBub25jZQ==", [])
+    assert ws_req.contains("Connection: Upgrade\r\n")
+    assert !ws_req.contains("Connection: close\r\n")
+}
+
+test "chunked transfer decoder bulk and incremental" {
+    let raw = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    let dec = decode_chunked_body(raw.view_of())
+    assert (slice_to_str(dec.view_of()) ?? "") == "hello world"
+
+    // Feed 3 bytes at a time into the incremental streaming decoder.
+    let stream_dec = ChunkedDecoder.new()
+    let acc = std.bytes.Bytes.new()
+    let rv = raw.view_of()
+    let pos: u64 = 0u64
+    let finished = false
+    while (pos < rv.len()) {
+        let end = std.num.min<u64>(pos + 3u64, rv.len())
+        let res = stream_dec.feed(rv[pos..end]) { sl =>
+            acc.push_bytes(sl)
+            true
+        }
+        assert res is .Ok(_)
+        if (res is .Ok(true)) {
+            finished = true
+        }
+        pos = end
+    }
+    assert finished
+    assert (acc.to_str() ?? "") == "hello world"
+
+    // Early abort stops immediately.
+    let abort_dec = ChunkedDecoder.new()
+    let chunks_seen: u64 = 0u64
+    let ares = abort_dec.feed(rv) { _sl =>
+        chunks_seen += 1u64
+        false
+    }
+    assert ares is .Ok(true)
+    assert chunks_seen == 1u64
+}
+
+test "redirect resolution, method preservation, and header filtering" {
+    let .Some(base) = parse_url("https://example.com/dir/page.html?x=1") else {
+        assert false
+        return
+    }
+    assert resolve_redirect(base, "https://other.test/a") == "https://other.test/a"
+    assert resolve_redirect(base, "//cdn.example.com/song.webm") == "https://cdn.example.com/song.webm"
+    assert resolve_redirect(base, "/root/path") == "https://example.com/root/path"
+    assert resolve_redirect(base, "next.html") == "https://example.com/dir/next.html"
+    assert resolve_redirect(base, "?y=2") == "https://example.com/dir/page.html?y=2"
+
+    let (m307, b307) = redirect_method_and_body(307, "POST", "payload")
+    assert m307 == "POST" && b307 == "payload"
+    let (m308, b308) = redirect_method_and_body(308, "PUT", "data")
+    assert m308 == "PUT" && b308 == "data"
+    let (m303, b303) = redirect_method_and_body(303, "POST", "payload")
+    assert m303 == "GET" && b303 == ""
+    let (m303h, _) = redirect_method_and_body(303, "HEAD", "")
+    assert m303h == "HEAD"
+    let (m302, b302) = redirect_method_and_body(302, "POST", "payload")
+    assert m302 == "GET" && b302 == ""
+    let (m301g, _) = redirect_method_and_body(301, "GET", "")
+    assert m301g == "GET"
+
+    let .Some(same) = parse_url("https://example.com/other") else { assert false; return }
+    let .Some(cross) = parse_url("https://rr1---sn.googlevideo.com/videoplayback") else { assert false; return }
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", "Bearer secret")
+        ("Cookie", "sid=1")
+        ("Range", "bytes=0-100")
+    ]
+    let kept_same = filter_headers_for_redirect(hdrs.view_of(), base, same)
+    assert kept_same.len() == 3u64
+    let kept_cross = filter_headers_for_redirect(hdrs.view_of(), base, cross)
+    assert kept_cross.len() == 1u64
+    assert kept_cross[0].0 == "Range"
+}
+
+test "youtube ALR redirect detection" {
+    let alr_url = std.bytes.of_str("https://rr3---sn-4g5e6nze.googlevideo.com/videoplayback?expire=123&alr=yes\n")
+    let .Some(target) = detect_alr_redirect(200, "text/plain; charset=utf-8", alr_url.view_of()) else {
+        assert false
+        return
+    }
+    assert target == "https://rr3---sn-4g5e6nze.googlevideo.com/videoplayback?expire=123&alr=yes"
+
+    // Non-text content type must not trigger ALR.
+    assert detect_alr_redirect(200, "audio/webm", alr_url.view_of()) is .None
+    // Non-200/206 status must not trigger ALR.
+    assert detect_alr_redirect(404, "text/plain", alr_url.view_of()) is .None
+    // Plain non-URL text must not trigger ALR.
+    let plain = std.bytes.of_str("hello world")
+    assert detect_alr_redirect(200, "text/plain", plain.view_of()) is .None
+    // Multi-line body must not trigger ALR.
+    let multi = std.bytes.of_str("https://example.com/a\nhttps://example.com/b")
+    assert detect_alr_redirect(200, "text/plain", multi.view_of()) is .None
+}
+
+test "sha1 rfc 3174, base64, and rfc 6455 accept key" {
+    let h = sha1(std.bytes.of_str("abc").view_of())
+    assert hex20(h) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert ws_base64_encode(std.bytes.of_str("foobar").view_of()) == "Zm9vYmFy"
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "ws url parser, handshake validation, and client/server framing" {
+    let .Ok(u1) = parse_ws_url("wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=10") else {
+        assert false
+        return
+    }
+    assert u1.is_tls && u1.host == "eventsub.wss.twitch.tv" && u1.port == 443u16
+    assert u1.path == "/ws?keepalive_timeout_seconds=10"
+
+    let .Ok(u2) = parse_ws_url("ws://127.0.0.1:8766/ws") else {
+        assert false
+        return
+    }
+    assert !u2.is_tls && u2.host == "127.0.0.1" && u2.port == 8766u16 && u2.path == "/ws"
+    assert parse_wss_url("ws://127.0.0.1:8766/ws") is .Err(_)
+
+    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert validate_ws_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${accept}", accept) is .Ok(_)
+    assert validate_ws_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong", accept) is .Err(_)
+    assert validate_ws_upgrade_response("HTTP/1.1 403 Forbidden\r\n", accept) is .Err(_)
+
+    // Masked client frame round-trip (7-bit length).
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let payload = std.bytes.of_str("Hello WebSocket!")
+    let frame = encode_ws_client_frame(0x01u8, payload.view_of(), mask)
+    let .Some(dec) = try_decode_ws_frame(frame.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.fin && dec.masked && dec.opcode == 0x01u8 && dec.consumed == frame.len()
+    assert ws_bytes_to_str(dec.payload) == "Hello WebSocket!"
+
+    // Extended 16-bit payload length (>125 bytes).
+    let big: Vec<u8> = Vec.filled(300u64, 0x42u8)
+    let big_fr = encode_ws_client_frame(0x02u8, big.view_of(), mask)
+    let .Some(bdec) = try_decode_ws_frame(big_fr.view_of()) else {
+        assert false
+        return
+    }
+    assert bdec.fin && bdec.opcode == 0x02u8 && bdec.payload.len() == 300u64
+
+    // Partial frame returns None until complete.
+    assert try_decode_ws_frame(frame.view_of()[0..5]) is .None
+}
+
+test "ws fragmented message reassembly with interleaved ping" {
+    let asm = WsAssembler.new([])
+    let f1 = encode_ws_server_frame(false, 0x01u8, std.bytes.of_str("Hel").view_of())
+    let ping = encode_ws_server_frame(true, 0x09u8, std.bytes.of_str("p1").view_of())
+    let f2 = encode_ws_server_frame(false, 0x00u8, std.bytes.of_str("lo ").view_of())
+    let f3 = encode_ws_server_frame(true, 0x00u8, std.bytes.of_str("World!").view_of())
+    let close = encode_ws_server_frame(true, 0x08u8, [])
+
+    asm.push_bytes(f1.view_of())
+    asm.push_bytes(ping.view_of())
+    asm.push_bytes(f2.view_of())
+    asm.push_bytes(f3.view_of())
+    asm.push_bytes(close.view_of())
+
+    let .Some(ev1) = asm.next_event() else { assert false; return }
+    assert ev1 is .Ping(_)
+    let .Some(ev2) = asm.next_event() else { assert false; return }
+    assert ev2 == .Text("Hello World!")
+    let .Some(ev3) = asm.next_event() else { assert false; return }
+    assert ev3 is .Closed(_)
+    assert asm.next_event() is .None
+
+    // Stray continuation frame reports error.
+    let bad = WsAssembler.new(encode_ws_server_frame(true, 0x00u8, std.bytes.of_str("oops").view_of()))
+    assert bad.next_event() is .Some(.Error(_))
+}
+
+test "irc line buffer handles partial chunks, crlf, and lf" {
+    let ib = IrcLineBuffer.new()
+    ib.push_str(":tmi.twitch.tv 001 ")
+    assert ib.next_line() is .None
+    ib.push_str("bot :Welcome\r\nPING :tmi.twitch.tv\r\nPRIVMSG #ch :hi\nPARTIAL")
+    assert (ib.next_line() ?? "") == ":tmi.twitch.tv 001 bot :Welcome"
+    assert (ib.next_line() ?? "") == "PING :tmi.twitch.tv"
+    assert (ib.next_line() ?? "") == "PRIVMSG #ch :hi"
+    assert ib.next_line() is .None
+    assert ib.pending() == "PARTIAL"
+    ib.clear()
+    assert ib.pending() == ""
+    assert format_irc_line("PING :abc\r\n") == "PING :abc\r\n"
+}
+
+test "http_stream_get_abortable aborts immediately when stop_flag is set" {
+    provide { TlsSys, std.sys.Net.Live, std.sys.Dns.Live } {
+        let stop = std.sync.Atomic.new(true)
+        let called = false
+        let res = http_stream_get_abortable("https://example.invalid/audio.webm", [], 2000, stop) { _chunk =>
+            called = true
+            true
+        }
+        assert !called
+        match (res) {
+            .Err(msg) => assert msg == "aborted"
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "chunked feed_into regression and plain streaming helper" {
+    let raw = std.bytes.of_str("4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n")
+    let dec = ChunkedDecoder.new()
+    let out = std.bytes.Bytes.new()
+    let rv = raw.view_of()
+    let pos: u64 = 0u64
+    let done = false
+    while (pos < rv.len()) {
+        let end = std.num.min<u64>(pos + 2u64, rv.len())
+        let r = dec.feed_into(rv[pos..end], mut out)
+        assert r is .Ok(_)
+        if (r is .Ok(true)) {
+            done = true
+        }
+        pos = end
+    }
+    assert done
+    assert dec.is_done()
+    assert (out.to_str() ?? "") == "abcdefg"
+}
+
+test "http_request_raw_bytes_abortable aborts immediately when stop_flag is set" {
+    provide { TlsSys, std.sys.Net.Live, std.sys.Dns.Live } {
+        let stop = std.sync.Atomic.new(true)
+        let payload: Vec<u8> = [0x08u8, 0xFFu8, 0xFEu8, 0x80u8, 0x00u8, 0x7Fu8]
+        let res = http_request_raw_bytes_abortable("POST", "https://example.invalid/sabr", [], payload.view_of(), 2000, stop)
+        match (res) {
+            .Err(msg) => assert msg == "aborted"
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "http_request_raw_bytes_abortable sends non-UTF-8 binary body intact over loopback" {
+    provide { TlsSys, std.sys.Host, std.tasks.PoolTasks } {
+        let payload: Vec<u8> = [0x08u8, 0xFFu8, 0xFEu8, 0x80u8, 0x00u8, 0x7Fu8]
+        let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = try {
+            std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            }
+        }
+        let received = std.sync.Shared.new_mutex<Vec<u8>>([])
+        scope {
+            let srv = fork {
+                let rec = received.share()
+                let accept_res: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match (move accept_res) {
+                    .Some(cli) => {
+                        let acc = std.bytes.Bytes.with_capacity(4096u64)
+                        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+                        let hdr_end: Option<u64> = .None
+                        let need_len: u64 = 0u64
+                        for _ in 0..32 {
+                            tmp.clear()
+                            let n = std.sys.Net.recv_upto(cli, mut tmp, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+                            if (n == 0u64) {
+                                break
+                            }
+                            acc.push_bytes(tmp.view_of())
+                            let av = acc.view_of()
+                            if (hdr_end is .None) {
+                                if (find_header_end(av) is .Some(he)) {
+                                    hdr_end = .Some(he)
+                                    let hdr_s = slice_to_str(av[0..he]) ?? ""
+                                    let p = parse_response_headers(hdr_s)
+                                    if (p.content_length > 0i64) {
+                                        need_len = p.content_length.to_u64()
+                                    }
+                                    if (av.len() >= he + need_len) {
+                                        break
+                                    }
+                                }
+                            } else if (hdr_end is .Some(he) && av.len() >= he + need_len) {
+                                break
+                            }
+                        }
+                        if (hdr_end is .Some(he)) {
+                            let av = acc.view_of()
+                            let end_i = std.num.min<u64>(he + need_len, av.len())
+                            let got_body = av[he..end_i]
+                            std.sync.Shared.with_mutex(rec) { mut out =>
+                                for i in 0..got_body.len() {
+                                    out.push(got_body[i])
+                                }
+                            }
+                            let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${got_body.len()}\r\nConnection: close\r\n\r\n"
+                            let head_ok = try {
+                                std.sys.Net.send(cli, std.bytes.of_str(resp_head).view_of())?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            if (head_ok) {
+                                let body_ok = try {
+                                    std.sys.Net.send(cli, got_body)?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false
+                                }
+                                assert body_ok
+                            }
+                        }
+                        std.sys.Net.close_quiet(move cli)
+                    }
+                    .None => ()
+                }
+                std.sync.Shared.release_mutex(move rec)
+            }
+
+            let hdrs: Vec<(str, str)> = [("Content-Type", "application/octet-stream")]
+            let stop = std.sync.Atomic.new(false)
+            let res = http_request_raw_bytes_abortable("POST", "http://127.0.0.1:${port}/sabr", hdrs.view_of(), payload.view_of(), 3000, stop)
+            let _ = std.tasks.Task.join_ok(move srv)
+            std.sys.Net.close_quiet(move listener)
+
+            let .Ok(resp) = res else {
+                assert false
+                std.sync.Shared.release_mutex(move received)
+                return
+            }
+            assert resp.status == 200
+            assert resp.body.len() == payload.len()
+            for i in 0..payload.len() {
+                assert resp.body[i] == payload[i]
+            }
+        }
+        let server_got = std.sync.Shared.with_mutex(received) { r => copy_vec(r.view_of()) }
+        std.sync.Shared.release_mutex(move received)
+        assert server_got.len() == payload.len()
+        for i in 0..payload.len() {
+            assert server_got[i] == payload[i]
+        }
+    }
+}
+
+test "http_request_raw_bytes_abortable stops on chunked terminator while socket stays open" {
+    provide { TlsSys, std.sys.Host, std.tasks.PoolTasks } {
+        let expected: Vec<u8> = [0x08u8, 0xFFu8, 0x01u8, 0xFEu8, 0x80u8, 0x7Fu8]
+        let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = try {
+            std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            }
+        }
+        let client_done = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork {
+                let accept_res: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match (move accept_res) {
+                    .Some(cli) => {
+                        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+                        let _ = std.sys.Net.recv_upto(cli, mut tmp, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+                        let wire = std.bytes.Bytes.new()
+                        wire.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n3\r\n")
+                        wire.push_bytes([0x08u8, 0xFFu8, 0x01u8])
+                        wire.push_str("\r\n3\r\n")
+                        wire.push_bytes([0xFEu8, 0x80u8, 0x7Fu8])
+                        wire.push_str("\r\n0\r\n\r\n")
+                        let sent = try {
+                            std.sys.Net.send(cli, wire.view_of())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        assert sent
+                        // Hold the socket open for up to 3.2s (longer than client timeout_ms=1000),
+                        // exiting early once the client returns immediately after 0\r\n\r\n.
+                        for _ in 0..64 {
+                            if (client_done.load(.Acquire)) {
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.millis(50))
+                        }
+                        std.sys.Net.close_quiet(move cli)
+                    }
+                    .None => ()
+                }
+            }
+
+            let stop = std.sync.Atomic.new(false)
+            let res = http_request_raw_bytes_abortable("POST", "http://127.0.0.1:${port}/sabr", [], [], 1000, stop)
+            client_done.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move srv)
+            std.sys.Net.close_quiet(move listener)
+
+            let .Ok(resp) = res else {
+                assert false
+                return
+            }
+            assert resp.status == 200
+            assert resp.body.len() == expected.len()
+            for i in 0..expected.len() {
+                assert resp.body[i] == expected[i]
+            }
+        }
+    }
+}
+
+test "cdj_tls version constant" {
+    assert version() == "0.5.0"
+}
