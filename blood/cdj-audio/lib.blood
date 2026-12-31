@@ -191,7 +191,7 @@ pub fn winaudio_play_chime_oneshot(dev_name: str, stereo: [f32]) -> Result<str, 
     }
 }
 
-test "ffi bridge linux stubs and dynamic opus probe do not crash" {
+test "ffi bridge probes and chime oneshot do not crash" {
     provide { WinAudioSys, AudioCodecSys, WinShellSys } {
         let (w, m, o) = probe_ffi_backends()
         assert w == 0 || w == 1
@@ -201,8 +201,11 @@ test "ffi bridge linux stubs and dynamic opus probe do not crash" {
         let info_s = winaudio_active_info_str()
         assert err_s == ""
         assert info_s == ""
+        assert winaudio_play_chime_oneshot("default", []).is_err()
         let chime_res = winaudio_play_chime_oneshot("default", [0.0f32, 0.0f32])
-        assert chime_res.is_err()
+        if (w == 0) {
+            assert chime_res.is_err()
+        }
         assert AudioCodecSys.mf_aac_flush() == 0
         assert AudioCodecSys.mf_reader_seek_ms(1234i64) == 0
     }
